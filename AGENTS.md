@@ -1,7 +1,7 @@
 # WebKVM — Contexto para desarrollo (AGENTS)
 
 > Documento vivo para agentes y humanos. Actualizar al cerrar cada fase.
-> Última actualización: 2026-11-16. Rama `feature/ssh-machines` (sobre `main` `def9cb3`); el trabajo F15/F15.1/F15.2/F15.3/F15.4/F15.5 está en el working tree, sin commitear.
+> Última actualización: 2026-11-16. Rama `feature/ssh-machines` con `main` upstream mergeada (`v0.1.12-fix02`): F15–F15.5 commiteados (`8bbcb7a`, retiro de F15.6 en `a3a3f56`) + HA clusters (`nodeDispatch`/`remote_routes`/`cluster.go`), lista federada de VMs (`localFirst` + `pendingVms`), `hostScheduler`, CLI `firewall`/`ha_deps`, bind `0.0.0.0` por defecto.
 
 ## 1. Qué es
 
@@ -18,11 +18,11 @@ Binario único Go ~14 MB, ~15 MB RAM en idle. Gestiona **QEMU/KVM + Incus/LXC** 
 
 ```
 webkvm/
-  backend/           Go (module webkvm, go 1.26.9). 509 .go, ~142k líneas (94k sin tests), 267 *_test.go
-    cmd/server/      main.go (1174L) + tls.go — único binario prod
-    cmd/cli/         main.go (2205L) — webkvm-cli
+  backend/           Go (module webkvm, go 1.27.0). 705 .go, ~194k líneas (~122k sin tests), 383 *_test.go
+    cmd/server/      main.go (1281L) + tls.go — único binario prod
+    cmd/cli/         main.go (2282L) — webkvm-cli
     cmd/migrate-disk-names/  one-shot renombrado discos
-    internal/        41 paquetes + subpaquetes compute/incus y sshmachines/zmodem (ver §3.2)
+    internal/        43 paquetes + subpaquetes compute/incus y sshmachines/zmodem (ver §3.2)
     internal/frontend/dist/  copia de ../frontend/dist (la hace make, no editar a mano)
   frontend/          Svelte 5 + Vite 6. 316 ficheros en src/ (213 .svelte, 41 *.test.js)
     src/routes/      25 componentes de ruta hash `#/...` (VmList, VmDetail, VmCreate, MachinesList, MachineDetail, MachineCreate, ...)
@@ -44,18 +44,21 @@ webkvm/
 ## 3. Backend (Go)
 
 ### 3.1 Entradas
+
 - `backend/cmd/server/main.go`: carga `config.Load` + `configstore`, TLS (`tls.go`: off/selfsigned/letsencrypt), abre libvirt, `EnsureDefaults + CleanupStaleImports`, inyecta todo en `api.NewRouter(...)` (sin globales salvo `libvirt.SetNetStore/SetNATChecker`, `compute.BindHelpers`). HTTP: 30s header / 30m write / 120s idle + `LimitListener` + `Cooldown`. Shutdown ordenado con `FlushAndWait()` y `hub.Close()` antes.
 - `backend/cmd/cli/main.go`: `--server/--token/--insecure/--json`, `login/logout`, zero-token local firmando HS256 con `/opt/webkvm/jwt.key` como admin. Subcomandos: `vms/images/storage/disks/networks/settings/audit/users/tokens/backup/snippets`.
 - `backend/internal/frontend/embed.go`: `//go:embed all:dist`. El frontend se sirve desde aquí.
 
-### 3.2 Paquetes `internal/` (41 + subpaquetes)
-`api appliances audit auth backupstore cloudinit compute(/incus) config configstore diskprobe diskstate events firewall frontend fsutil helperscripts hostcaps imgsafe libvirt libvirtbackup logging mdraid metrics models monitor netguard netstore nodes notify remotebrowse safego serialx smart sshmachines(/zmodem) sysutil telnet tokens user vmsched vzdump zvol`
+### 3.2 Paquetes `internal/` (43 + subpaquetes)
+
+`api appliances audit auth backupstore cloudinit compute(/incus) config configstore diskprobe diskstate events firewall frontend fsutil ha hainstall helperscripts hostcaps hostsched imgsafe incusremote libvirt libvirtbackup logging mdraid metrics models monitor netguard netstore nodes notify remotebrowse safego serialx smart sshmachines(/zmodem) sysutil telnet tokens user vmsched vzdump zvol`
 
 Ficheros grandes actuales (orientación; descomponer antes de editar a fondo):
 `backupstore/runner.go:2750 cmd/cli/main.go:2205 api/host_disks.go:1834 api/console.go:1427 monitor/host_monitor.go:1757 backupstore/store.go:1621 models/types.go:1529 libvirt/domain.go:1425 libvirt/storage.go:1399 compute/incus/incus_images.go:1312`
 Los monolitos históricos **ya están descompuestos**: `api/vms.go` (494L + 5 `vm_*.go`), `api/storage*.go` (7 submódulos), `libvirt/domain*.go`, `compute/incus/*` (5 submódulos), `routes/Storage.svelte` (542L + 14 comps).
 
 ### 3.3 Módulos clave
+
 - **Libvirt/KVM** `internal/libvirt/`: `domain.go` + `domain_{xml,lifecycle,devices,snapshots,pci,usb,shares,policy,export_import}.go`, `storage.go`, `network.go`, `guestagent.go`, `ova.go`, `secret.go`, `metrics.go`, etc.
 - **Compute seam** `internal/compute/`: `backend.go` interfaz `Backend` (~80 métodos). `kvm.go` adaptador delgado, `combined.go` KVM+Incus, `incus/` en 5 submódulos. Handlers **nunca** importan libvirt directo: van vía `compute.Backend`.
 - **Auth** `internal/auth/`: `jwt.go` (Manager, Claims epoch/jti/mcp, CSRF double-submit), `rbac.go`, `ticket.go` (ticket `?ticket=` 30s un solo uso para serial/host-PTY/SSE), `vnc_ticket.go` (`?vt=` 1h reutilizable acotado a VM), `cookie/ratelimit/blacklist/totp/webauthn/must_change.go`.
@@ -67,7 +70,7 @@ Los monolitos históricos **ya están descompuestos**: `api/vms.go` (494L + 5 `v
 - **WS/PTY** VNC/SPICE: `gorilla/websocket` en `console.go` (binario, ping 25s).
 
 ### 3.4 Patrones obligatorios
-1. **`sysutil.CommandRunner`** (`sysutil/runner.go`): `OSCommandRunner` en prod, `MockCommandRunner` en tests. Todo `exec` nuevo **debe** usarlo (inyectado). Ref: `smart/smart.go`, `mdraid/`, `zvol/`, `hostcaps/`.
+1. **`sysutil.CommandRunner`** (`sysutil/runner.go:9`): `OSCommandRunner` en prod, `MockCommandRunner` en tests. Todo `exec` nuevo **debe** usarlo (inyectado). Ref: `smart/smart.go`, `mdraid/`, `zvol/`, `hostcaps/`.
 2. **`context`**: `exec.CommandContext`, `RunWithTimeout`, timeout 15s en virsh guest-agent. Nada de `time.Sleep` rígido en backend: usar `<-ctx.Done()` / canales.
 3. **Tickets, no JWT en URL**: JWT solo en cookie HttpOnly o `Authorization: Bearer`. En URLs solo `?ticket=` (30s/1 uso) o `?vt=` (consola). Validar scope por path (`ticketAllowedPath` / `vncTicketAllowedPath`).
 4. **Seam `compute.Backend`**: handlers contra interfaz, no contra libvirt.
@@ -103,7 +106,7 @@ Los monolitos históricos **ya están descompuestos**: `api/vms.go` (494L + 5 `v
 
 ## 6. Estado actual
 
-Detalle completo por fase en `CHANGELOG.md` (`[Unreleased]` = F15/F15.1/F15.2/F15.3/F15.4/F15.5). F1–F15.5 cerradas; F15/F15.1/F15.2/F15.3/F15.4/F15.5 **sin commitear** en `feature/ssh-machines`.
+Detalle completo por fase en `CHANGELOG.md` (`[Unreleased]` = F15–F15.5 + merge de `main` upstream). F1–F15.5 cerradas y commiteadas en `feature/ssh-machines` (`8bbcb7a` F15–F15.5; `a3a3f56` retiro de F15.6).
 
 - **F1–F6 (base)**: bind `0.0.0.0:8080` + `build-in-docker.sh`; `VmDetail` 6479L→16 comps, i18n 100%; `domain.go` 4048→~1400L; sleeps→`ctx.Done()` + SSE consolidado; `CommandRunner` OS/Mock y sin `panic`; validado en systemd + `smoke.sh`.
 - **F7 (0.1.8-dev)**: RAID nativo por sysfs (`/sys/block/md*`), pools en arrays con formateo directo o `mode:"mount"` no destructivo, scrub/check en vivo + tarjetas UI.
@@ -120,7 +123,7 @@ Detalle completo por fase en `CHANGELOG.md` (`[Unreleased]` = F15/F15.1/F15.2/F1
 - **F15.4 (rama `feature/ssh-machines`)**: los 3 bugs del workspace Files tras F15.3 — (1) **copia/descarga-carpeta sin barra en vivo**: `runCopy`/`runDownloadDir` solo hacían `broadcast()` en fail/final (el cliente con `total=0` no pinta barra) → tras el plan se publica el denominador **antes** del primer byte (bifuración de un solo fichero de `planFor` ahora fija también `FilesTotal=1`/`Total=size` — contrato antiguo «ausente = 1 fichero», cliente lee `files_total ?? 1`, comportamiento equivalente) y un `tick()` con tope de 300 ms tras cada `noteProgress` en el loop de chunks (`copyOne`/`saveLocal` reciben `onBytes` inyectado); (2) **cola no limpiable/borrable**: el `remove` por fila fallaba en silencio (404 tras eviction del servidor) y un frame tardío de SSE revivía la fila → store `remove()` optimista + tombstone `removed` (Set; `upsert` intercepta la resurrección; 404 = éxito; otro error revierte la fila y rethrow para el toast) + endpoint por lote `POST /api/machine-transfers/clear` (grupo capability `console`) → `TransferManager.RemoveFinished() (int, []string)` (solo done/error/canceled; salta running/paused y `inFetch`; `LocalFile` fuera del lock; devuelve (count, máquinas) para auditar cada extremo de la copia) + `files.clearFinished()` (local primero, un solo pass servidor, fallo restaura filas + rethrow) + botón **Clear N finished** en la cabecera de `TransferQueue` (Eraser, `files.queueClearFinished` {n}, `clearing` anti-reentrada); (3) **destino no refresca al terminar**: nadie volvía a preguntar al pane receptor → `$effect` en `FilesWorkspace` sobre `files.allJobs` (plain Set `seen` que **solo** admite jobs terminales — es lo que hace observable la transición running→done; copy matchea `dst_machine_id`+`dst_dir`, upload `machine_id`+`dirOf(remote_path(s))`; se miran **ambos** panes: en split el destino suele ser el panel *otro*; regla de afectación = `pane.path === dir` o el pane es ancestro de `dir` o raiz; un solo `refresh()` por pane por ejecución — el loader es version-guarded pero no deduplica in-flight).
 - **F15.5 (rama `feature/ssh-machines`)**: los 2 bugs de «contador running caduco + render lento tras el tirón» — (1) **bucle de reconexión fantasma en `events.svelte.js`**: `_open()` cerraba la `EventSource` vieja antes de crear la nueva y `close()` dispara el `error` de la fuente muerta (contrato del navegador); el handler reaccionaba igual con su fuente muerta (`connected=false` + programar otro reconnect) que con la viva → ese reconnect cerraba el replacement sano 1 s después, cuyo fantasma programaba el siguiente… Como cada `open` reseteaba el backoff (`reconnectAttempts=0`), tras el primer tirón de red/servidor el cliente entraba en un ciclo permanente de ~1 s de cerrar/reabrir: cada gap perdía **para siempre** los eventos del momento (el hub no re-emite, buffer 16 non-blocking) — un `vm.state` shutoff perdido es el badge «1» que no se cura — y la chusma de sockets/handlers dejaba la UI pesada (el `open` repetido además re-corría `files.resync()` = 1 HTTP/s con el workspace abierto). Fix: el handler `error` ignora fuentes que ya no son `this._es` (`if (this._es !== es) return;`) y el `open` limpia el `_reconnectTimer` pendiente (el auto-reconnect del navegador ya lo tiene; el timer vivo le hubiera cerrado el socket sano nuevo); (2) **resync tras reconnect**: nada releía la lista de VMs en `open` (solo `files` lo hacía vía `onOpen`) → el `runningCount` del Sidebar (badge que **no** remonta al cambiar de ruta: Layout), la lista de VmList (nuevo `loadVMs({ silent: true })` — `loadVMs` ganó flag `silent` para que el resync no parpadee el spinner de página completa) y VmDetail (`load(true)`, ya silenciosa) registran `events.onOpen(resync)`; el fetch inicial del badge y el `onVmState` comparten ahora `refreshRunningCount()`. Tests: `eventsReconnect.dom.test.js` (4 tests con `EventSource` fake que replica el contrato `close()→error` asíncrono: el fantasma no programa, el `open` limpia el timer, `onOpen` dispara por cada (re)open y calla tras `off()`, disconnect deliberado sin timer colgado) + `routesMount.dom.test.js` precalienta los 23 chunks en `beforeAll` (el transform frío del grafo compartido — i18n 12k L, lucide, bits-ui — en una máquina cargada podía superar el timeout per-test de 30 s y fallar a las primeras rutas del fichero aunque el mount fuera sano). Queda pendiente (cosmético, no bloqueante): `stateToString` mapea `DOMAIN_EVENT_SHUTDOWN` a «shutoff» antes del `STOPPED` final.
 - **F15.6 (rama `feature/ssh-machines`)**: copiar/pegar bidireccional en la consola de VM — implementado y **luego retirado íntegro a petición del usuario** (barra flotante/toast/cajón de pegado manual/endpoints `GET`+`POST /api/vms/{id}/clipboard` con sus rutas, tickets y auditoría, más el Ctrl+V auto-paste y el banner guest→host que ya había en HEAD). Motivo: en despliegues por HTTP plano `navigator.clipboard` no existe (API solo de secure context), así que los botones no podían funcionar en principio. Los métodos QGA `GuestSetClipboard`/`GuestGetClipboard` quedan en `libvirt/guestagent.go` (ya existentes en HEAD), ahora sin llamador en la capa API. Alternativas evaluadas si se quiere reabrir: servir por TLS (cero código, reviviría la Clipboard API) o delivery de texto vía `guest-file-open/write/close` del QGA (independiente de https).
-- Último commit: `def9cb3 style(storage)` (punta de `main` y de la rama).
+- Punta: merge de `upstream/main` (`6e7eec1`, `v0.1.12-fix02`) en `feature/ssh-machines`; F15–F15.5 en `8bbcb7a`, retiro de F15.6 en `a3a3f56`, gitignore en `735972c`.
 
 Deuda conocida (no bloqueante): restos de `exec.Command` sin `CommandRunner` en la capa API/host (`host_disks`, `host_netplan`, `host_updates`, `image_hub`, `services`, `system`, `console_serial`, `backupstore/net_mount`, `xz` de `appliances.go`) y pollers `setInterval` puntuales (AuditLog, Backup, Firewall, MultiView, Nodes, Status, VmList, SecurityJailTab) para señales que SSE no cubre.
 
@@ -158,7 +161,6 @@ Actualizar este archivo (§6 + fecha) y `CHANGELOG.md` si hay cambio visible. No
 - Comandos útiles: `systemctl status webkvm` · `journalctl -u webkvm -f` · `curl -kfsS https://127.0.0.1:8080/api/health` · `webkvm-cli vms list` · `webkvm-cli --json vms list | jq .`
 
 ## 9. Archivos de referencia rápida
-
 - Entradas: `backend/cmd/server/main.go`, `backend/cmd/cli/main.go`, `frontend/src/main.js`, `frontend/src/App.svelte`
 - Router/API: `backend/internal/api/router.go`, `frontend/src/lib/router.svelte.js`
 - Auth/seguridad: `backend/internal/auth/jwt.go|ticket.go|vnc_ticket.go|rbac.go`, `SECURITY.md`, `docs/runbooks/SECURITY-MODEL.md`
@@ -206,3 +208,9 @@ When working on UI/UX components, visual design, transitions, or animations in W
   - Animate only `transform` and `opacity` to avoid layout thrashing and stay on the GPU compositor.
   - Duration budget: 150–250ms max for dropdowns and popovers; modals and drawers up to 300ms.
   - Popovers scale from their trigger origin (`transform-origin: var(--transform-origin)`).
+## Releases and updates
+
+- Release checklist: `docs/RELEASING.md` (ES: `docs/RELEASING.es.md`). Tag format: `v0.1.12-fix02`; release/Docker workflows trigger on `v*`.
+- Native installs update from `/#/status`. The backend requires `WEBKVM_ALLOW_UPDATE=1`, verifies `SHA256SUMS`, keeps `webkvm.previous` and health-checks with rollback. Docker pulls a new image instead.
+- The UI button updates only the node serving the panel. HA clusters must update every node through Pacemaker; see `docs/runbooks/HA-CLUSTER.md` section 12.11.
+- After an in-place update, existing VMs receive the AppArmor workaround lazily on the next start, revert or snapshot delete; `WEBKVM_DISABLE_APPARMOR=0` keeps AppArmor.

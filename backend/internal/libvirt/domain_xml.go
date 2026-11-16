@@ -333,10 +333,20 @@ func interfaceXML(net, model string) string {
 	return interfaceXMLWithVLAN(net, model, nil)
 }
 
+// interfaceXMLForBridge renders a bridge NIC whose existence was already
+// validated on the host that will run the domain (a remote connector).
+func interfaceXMLForBridge(net, model string, vlanTag *int) string {
+	return interfaceXMLBlock(net, model, vlanTag)
+}
+
 func interfaceXMLWithVLAN(net, model string, vlanTag *int) string {
 	if net == "" || !linuxBridgeCheck(net) {
 		net = mainBridgeCheck()
 	}
+	return interfaceXMLBlock(net, model, vlanTag)
+}
+
+func interfaceXMLBlock(net, model string, vlanTag *int) string {
 	var vlanBlock string
 	if vlanTag != nil && *vlanTag > 0 && *vlanTag <= 4094 {
 		vlanBlock = fmt.Sprintf("\n      <vlan><tag id='%d'/></vlan>", *vlanTag)

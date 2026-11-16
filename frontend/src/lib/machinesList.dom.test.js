@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
 import { mount, unmount, flushSync } from 'svelte';
 
 // The built-in host record (protocol "local") and one SSH machine —
@@ -74,6 +74,15 @@ const settle = async () => {
 
 describe('MachinesList with the built-in host machine', () => {
   let target, app;
+
+  // Pay the one-time transform+eval cost of the route's shared graph up
+  // front: on a loaded machine the cold import of that graph can exceed a
+  // single test's 30 s budget, which would fail the first test of the file
+  // for nothing to do with mounting. With the module warm, the per-test
+  // timeout guards mount+settle only, as intended.
+  beforeAll(async () => {
+    await import('../routes/MachinesList.svelte');
+  }, 120000);
 
   beforeEach(() => {
     target = document.createElement('div');

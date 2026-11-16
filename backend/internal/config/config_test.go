@@ -125,8 +125,8 @@ func TestLoadNoDotEnvFile(t *testing.T) {
 	if cfg.Port != 8080 {
 		t.Errorf("default Port: want 8080, got %d", cfg.Port)
 	}
-	if cfg.BindAddr != "127.0.0.1" {
-		t.Errorf("default BindAddr: want 127.0.0.1, got %q", cfg.BindAddr)
+	if cfg.BindAddr != "0.0.0.0" {
+		t.Errorf("default BindAddr: want 0.0.0.0, got %q", cfg.BindAddr)
 	}
 }
 
@@ -188,8 +188,8 @@ func TestLoadMissingFieldsDotEnv(t *testing.T) {
 	if cfg.Port != 8080 {
 		t.Errorf("Port: want 8080, got %d", cfg.Port)
 	}
-	if cfg.BindAddr != "127.0.0.1" {
-		t.Errorf("BindAddr: want 127.0.0.1, got %q", cfg.BindAddr)
+	if cfg.BindAddr != "0.0.0.0" {
+		t.Errorf("BindAddr: want 0.0.0.0, got %q", cfg.BindAddr)
 	}
 }
 
@@ -268,5 +268,42 @@ func TestLoadCORSDefaultsToSameOrigin(t *testing.T) {
 	}
 	if cfg.CORSOrigin != "" {
 		t.Fatalf("CORSOrigin default = %q, want empty", cfg.CORSOrigin)
+	}
+}
+
+func TestPoolsDirOverride(t *testing.T) {
+	cfg := &Config{DataDir: "/opt/webkvm", PoolsRoot: "/var/lib/webkvm/pools"}
+	if got := cfg.PoolsDir(); got != "/var/lib/webkvm/pools" {
+		t.Fatalf("PoolsDir = %q", got)
+	}
+	if got := cfg.DiskPoolPath(); got != "/var/lib/webkvm/pools/webkvm-disks" {
+		t.Fatalf("DiskPoolPath = %q", got)
+	}
+	cfg.PoolsRoot = ""
+	if got := cfg.PoolsDir(); got != "/opt/webkvm/pools" {
+		t.Fatalf("fallback PoolsDir = %q", got)
+	}
+}
+
+func TestLoadDisableAppArmor(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("DATA_DIR", dir)
+
+	t.Setenv("WEBKVM_DISABLE_APPARMOR", "0")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.DisableAppArmor {
+		t.Fatal("DisableAppArmor should be false with WEBKVM_DISABLE_APPARMOR=0")
+	}
+
+	t.Setenv("WEBKVM_DISABLE_APPARMOR", "1")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.DisableAppArmor {
+		t.Fatal("DisableAppArmor should be true with WEBKVM_DISABLE_APPARMOR=1")
 	}
 }

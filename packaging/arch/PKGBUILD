@@ -1,9 +1,11 @@
-# Maintainer: WebKVM <Slaker19@users.noreply.github.com>
-# webkvm-bin: precompiled upstream binary + systemd unit (no toolchain needed).
-# The -bin suffix follows AUR convention for repackaged upstream binaries.
-# Tag stays v0.0.1; pkgver uses underscore (hyphens are illegal in pkgver).
+# Reference PKGBUILD for a local build — NOT the AUR package.
+# The AUR `webkvm-bin` is maintained by a third party and is not
+# endorsed or audited by WebKVM.
+# Maintainer of this reference file: WebKVM <Slaker19@users.noreply.github.com>
+# Precompiled upstream binary + systemd unit (no toolchain needed).
+# Tag stays v0.1.12-fix02; pkgver uses underscore (hyphens are illegal in pkgver).
 pkgname=webkvm-bin
-_pkgver=0.0.1
+_pkgver=0.1.12_fix02
 pkgver=${_pkgver}
 pkgrel=1
 pkgdesc="Native libvirt+QEMU/KVM manager — Go backend with embedded Svelte UI (precompiled)"
@@ -21,10 +23,9 @@ provides=('webkvm')
 conflicts=('webkvm')
 backup=('etc/default/webkvm')
 install=webkvm-bin.install
-source=("https://github.com/Slaker19/webkvm/releases/download/v0.0.1/webkvm-0.0.1.tar.gz")
-# Published release tarball hash goes here (updpkgsums after `make dist`
-# from the tagged tree, or when the release is cut):
-sha256sums=('SKIP')
+source=("https://github.com/Slaker19/webkvm/releases/download/v0.1.12-fix02/webkvm-0.1.12-fix02.tar.gz")
+# SHA-256 of the published v0.1.12-fix02 tarball (from the release SHA256SUMS).
+sha256sums=('a857c50c6fc251680ce3cef7d3908b6b1c777aa9949f23d81a7a2ddc291e7e73')
 
 package() {
   # Upstream tarball layout: backend/webkvm (+webkvm-cli), scripts, install.sh, ...
@@ -33,6 +34,8 @@ package() {
   # Packaged units live in /usr/lib on Arch (not /etc like the .deb).
   install -Dm0644 scripts/webkvm.service "${pkgdir}/usr/lib/systemd/system/webkvm.service"
   install -Dm0644 packaging/nfpm/webkvm.default "${pkgdir}/etc/default/webkvm"
+  # OCF agent ocf:webkvm:incus (inert until a Pacemaker resource uses it).
+  install -Dm755 packaging/ocf/incus "${pkgdir}/usr/lib/ocf/resource.d/webkvm/incus"
   install -Dm0644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
   install -Dm0644 CHANGELOG.md "${pkgdir}/usr/share/doc/${pkgname}/CHANGELOG.md"
 }
