@@ -628,6 +628,7 @@ export const api = {
       xhr.send(formData);
     });
   },
+  getOIDCStatus: () => request('/auth/oidc/status'),
   // force=true deletes an image even when something still points at it.
   // Without it the backend answers 409 and lists the usages, so the user
   // can be told what will break before it breaks.
@@ -1441,6 +1442,23 @@ export const api = {
     }),
   getNode: (id) => request(`/nodes/${id}`),
   pingNode: (id) => request(`/nodes/${id}/ping`, { method: 'POST' }),
+  getWebPushKey: () => request('/push/vapid-key'),
+  subscribeWebPush: (sub) =>
+    request('/push/subscribe', { method: 'POST', body: JSON.stringify(sub) }),
+  unsubscribeWebPush: (endpoint) =>
+    request('/push/subscribe', { method: 'DELETE', body: JSON.stringify({ endpoint }) }),
+  testWebPush: (locale) =>
+    request('/push/test', { method: 'POST', body: JSON.stringify({ locale }) }),
+  setNodeDraining: (id, draining) =>
+    request(`/nodes/${encodeURIComponent(id)}/${draining ? 'drain' : 'undrain'}`, {
+      method: 'POST',
+    }),
+  getNodeDrainPlan: (id) => request(`/nodes/${encodeURIComponent(id)}/drain-plan`),
+  evacuateNode: (id, body) =>
+    request(`/nodes/${encodeURIComponent(id)}/evacuate`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
   pingAllNodes: () => request('/nodes/ping-all', { method: 'POST' }),
   getClusterSummary: () => request('/nodes/summary'),
   createNode: (name, uri, backend = 'libvirt', project = '', trustToken = '', uiUrl = '') =>

@@ -224,6 +224,9 @@ func NewRouter(
 
 	r.Route("/api/auth", func(r chi.Router) {
 		r.Post("/login", h.Login)
+		r.Get("/oidc/status", h.GetOIDCStatus)
+		r.Get("/oidc/login", h.OIDCLogin)
+		r.Get("/oidc/callback", h.OIDCCallback)
 		r.Post("/login/2fa", h.Login2FA)
 		r.Post("/webauthn/login/begin", h.WebAuthnLoginBegin)
 		r.Post("/webauthn/login/finish", h.WebAuthnLoginFinish)
@@ -640,6 +643,16 @@ func NewRouter(
 		})
 	})
 
+	// Browser push subscriptions are per authenticated user. The VAPID
+	// public key is public by design; subscription mutations only touch
+	// the caller's own endpoints.
+	r.Route("/api/push", func(r chi.Router) {
+		r.Get("/vapid-key", h.GetWebPushKey)
+		r.Post("/subscribe", h.SubscribeWebPush)
+		r.Delete("/subscribe", h.UnsubscribeWebPush)
+		r.Post("/test", h.TestWebPush)
+	})
+
 	// Cloud-Init Studio & Snippets.
 	r.Route("/api/cloudinit", func(r chi.Router) {
 		r.Use(auth.RequireAtLeast("viewer"))
@@ -679,6 +692,10 @@ func NewRouter(
 		r.Get("/{id}/incus-inventory", h.GetNodeIncusInventory)
 		r.Get("/{id}", h.GetNode)
 		r.Post("/{id}/ping", h.PingNode)
+		r.Post("/{id}/drain", h.DrainNode)
+		r.Post("/{id}/undrain", h.UndrainNode)
+		r.Get("/{id}/drain-plan", h.GetNodeDrainPlan)
+		r.Post("/{id}/evacuate", h.EvacuateNode)
 		r.Group(func(r chi.Router) {
 			r.Post("/", h.CreateNode)
 			r.Put("/{id}", h.UpdateNode)

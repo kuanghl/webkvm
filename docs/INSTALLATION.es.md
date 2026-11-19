@@ -290,13 +290,13 @@ sudo webkvm-update            # modo release (descarga el binario verificado)
 sudo webkvm-update --source   # modo source (recompila el repositorio local)
 
 # O reejecutando el instalador con un binario descargado:
-sudo WEBKVM_BINARY=/ruta/a/webkvm-0.1.12-fix02-linux_amd64 bash packaging/standalone/install.sh --yes
+sudo WEBKVM_BINARY=/ruta/a/webkvm-0.1.13-linux_amd64 bash packaging/standalone/install.sh --yes
 ```
 
-Los artefactos oficiales de la release **v0.1.12-fix02** se publican en GitHub Releases:
-- `webkvm-0.1.12-fix02-linux_amd64` (binario del servidor independiente)
-- `webkvm-cli-0.1.12-fix02-linux_amd64` (binario de CLI independiente)
-- `webkvm-0.1.12-fix02.tar.gz` (código fuente y binario empaquetado)
+Los artefactos oficiales de la release **v0.1.13** se publican en GitHub Releases:
+- `webkvm-0.1.13-linux_amd64` (binario del servidor independiente)
+- `webkvm-cli-0.1.13-linux_amd64` (binario de CLI independiente)
+- `webkvm-0.1.13.tar.gz` (código fuente y binario empaquetado)
 - Paquetes para distribuciones `.deb` (Debian/Ubuntu) y `.rpm` (RHEL/Fedora)
 - `SHA256SUMS` (sumas de verificación criptográfica)
 
@@ -424,6 +424,14 @@ Tres planos:
 | `PORT` | `8080` | Puerto HTTP/HTTPS del backend. |
 | `BIND_ADDR` | `0.0.0.0` | Persiste como `server.bind_addr`. Sin TLS, el servidor cae a `127.0.0.1` salvo que uses `WEBKVM_ALLOW_INSECURE_HTTP=1`. |
 | `WEBKVM_ALLOW_INSECURE_HTTP` | sin definir | Permite escuchar sin TLS en una interfaz de red (solo lab). |
+| `WEBKVM_OIDC_ENABLED` | sin definir | Activa el login SSO/OIDC. Consulta `.env.example` para el resto. |
+| `WEBKVM_OIDC_ISSUER` | — | URL del emisor OIDC. |
+| `WEBKVM_OIDC_CLIENT_ID` | — | Client ID de OIDC. |
+| `WEBKVM_OIDC_CLIENT_SECRET` | — | Client secret de OIDC (solo entorno; la API nunca lo devuelve). |
+| `WEBKVM_OIDC_REDIRECT_URL` | — | URL de callback registrada. |
+| `WEBKVM_OIDC_AUTO_PROVISION` | `false` | Crea usuarios SSO desconocidos con el rol por defecto. |
+| `WEBKVM_OIDC_DISABLE_LOCAL_LOGIN` | `false` | Desactiva el login local salvo para `admin`. |
+| `WEBKVM_VAPID_SUBJECT` | `mailto:webkvm@localhost` | Contacto usado en los tokens VAPID de notificaciones push. |
 | `LIBVIRT_URI` | `qemu:///system` | URI de libvirt. |
 | `DATA_DIR` | `/opt/webkvm` | Directorio de datos persistentes. |
 | `JWT_SECRET` | autogenerado | Se guarda en `{DATA_DIR}/jwt.key` (0600); los secretos débiles se rechazan. |
