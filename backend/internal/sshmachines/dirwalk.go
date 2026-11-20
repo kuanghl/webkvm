@@ -57,10 +57,10 @@ type WalkLimits struct {
 	MaxTotalBytes int64
 }
 
-// DefaultWalkLimits is the production ceiling: 20k entries is far past
+// defaultWalkLimits is the production ceiling: 20k entries is far past
 // any legitimate home-directory download and well inside what a
 // sequential SFTP stream can finish before a user gives up.
-var DefaultWalkLimits = WalkLimits{MaxDepth: 32, MaxFiles: 20000}
+var defaultWalkLimits = WalkLimits{MaxDepth: 32, MaxFiles: 20000}
 
 type WalkResult struct {
 	Files      []FileSpec // files and symlinks, deterministic order
@@ -77,10 +77,10 @@ type WalkResult struct {
 // the link.
 func expandTree(ctx context.Context, fs sftpFS, root string, lim WalkLimits) (*WalkResult, error) {
 	if lim.MaxDepth <= 0 {
-		lim.MaxDepth = DefaultWalkLimits.MaxDepth
+		lim.MaxDepth = defaultWalkLimits.MaxDepth
 	}
 	if lim.MaxFiles <= 0 {
-		lim.MaxFiles = DefaultWalkLimits.MaxFiles
+		lim.MaxFiles = defaultWalkLimits.MaxFiles
 	}
 	rootFI, err := fs.Stat(root)
 	if err != nil {

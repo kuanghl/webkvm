@@ -42,7 +42,7 @@ func TestExpandTreeNested(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	res := walkTree(t, fs, "/src", DefaultWalkLimits)
+	res := walkTree(t, fs, "/src", defaultWalkLimits)
 
 	want := []string{"a/b.txt", "a/c/d.txt", "e.txt"}
 	got := relPaths(res)
@@ -79,7 +79,7 @@ func TestExpandTreeCarriesModeAndMtime(t *testing.T) {
 	fs := newMemFS()
 	mod := fs.writeFile(t, "/src/run.sh", "#!/bin/sh\n", 0o750)
 
-	res := walkTree(t, fs, "/src", DefaultWalkLimits)
+	res := walkTree(t, fs, "/src", defaultWalkLimits)
 	if len(res.Files) != 1 {
 		t.Fatalf("files = %v", relPaths(res))
 	}
@@ -164,7 +164,7 @@ func TestExpandTreeSkipsSpecialFiles(t *testing.T) {
 	fs.writeRaw("/dev/null", &memNode{mode: os.ModeDevice | 0o666})
 	fs.writeRaw("/src/dev", &memNode{mode: os.ModeCharDevice | 0o666})
 
-	res := walkTree(t, fs, "/src", DefaultWalkLimits)
+	res := walkTree(t, fs, "/src", defaultWalkLimits)
 	if len(res.Files) != 1 || res.Files[0].RelPath != "ok.txt" {
 		t.Fatalf("files = %v, want only ok.txt", relPaths(res))
 	}
@@ -189,7 +189,7 @@ func TestExpandTreeDoesNotFollowNestedSymlinks(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	res := walkTree(t, fs, "/src", DefaultWalkLimits)
+	res := walkTree(t, fs, "/src", defaultWalkLimits)
 	if len(res.Files) != 3 {
 		t.Fatalf("files = %v, want keep.txt plus both links", relPaths(res))
 	}
@@ -217,7 +217,7 @@ func TestExpandTreeFollowsTheRootLink(t *testing.T) {
 	if err := fs.Symlink("/real", "/link"); err != nil {
 		t.Fatal(err)
 	}
-	res := walkTree(t, fs, "/link", DefaultWalkLimits)
+	res := walkTree(t, fs, "/link", defaultWalkLimits)
 	if !contains(relPaths(res), "inner.txt") {
 		t.Fatalf("files = %v, want inner.txt through the root link", relPaths(res))
 	}
@@ -229,7 +229,7 @@ func TestExpandTreeSurvivesAnUnreadableSubdir(t *testing.T) {
 	fs.writeFile(t, "/src/rooty/secret.txt", "x", 0o644)
 	fs.dirErr["/src/rooty"] = &os.PathError{Op: "readdir", Path: "/src/rooty", Err: errors.New("permission denied")}
 
-	res := walkTree(t, fs, "/src", DefaultWalkLimits)
+	res := walkTree(t, fs, "/src", defaultWalkLimits)
 	if !contains(relPaths(res), "good.txt") {
 		t.Fatalf("one unreadable directory aborted the tree: %v", relPaths(res))
 	}
@@ -251,7 +251,7 @@ func TestExpandTreeReportsUnstatableEntry(t *testing.T) {
 	// Something deleted between the listing and the lstat.
 	fs.lstatErr["/src/gone.txt"] = &os.PathError{Op: "lstat", Path: "/src/gone.txt", Err: os.ErrNotExist}
 
-	res := walkTree(t, fs, "/src", DefaultWalkLimits)
+	res := walkTree(t, fs, "/src", defaultWalkLimits)
 	if len(res.Files) != 1 || res.Files[0].RelPath != "a.txt" {
 		t.Fatalf("files = %v, want only a.txt", relPaths(res))
 	}
@@ -263,7 +263,7 @@ func TestExpandTreeReportsUnstatableEntry(t *testing.T) {
 func TestExpandTreeSingleFileRoot(t *testing.T) {
 	fs := newMemFS()
 	fs.writeFile(t, "/src/one.txt", "hello", 0o644)
-	res := walkTree(t, fs, "/src/one.txt", DefaultWalkLimits)
+	res := walkTree(t, fs, "/src/one.txt", defaultWalkLimits)
 	if len(res.Files) != 1 || res.Files[0].RelPath != "one.txt" {
 		t.Fatalf("files = %+v, want one entry relpath one.txt", res.Files)
 	}
@@ -277,7 +277,7 @@ func TestExpandTreeSingleFileRoot(t *testing.T) {
 
 func TestExpandTreeMissingRoot(t *testing.T) {
 	fs := newMemFS()
-	if _, err := expandTree(context.Background(), fs, "/nope", DefaultWalkLimits); err == nil {
+	if _, err := expandTree(context.Background(), fs, "/nope", defaultWalkLimits); err == nil {
 		t.Fatalf("want an error for a missing root")
 	}
 }
@@ -290,7 +290,7 @@ func TestExpandTreeHonorsContext(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, err := expandTree(ctx, fs, "/src", DefaultWalkLimits)
+	_, err := expandTree(ctx, fs, "/src", defaultWalkLimits)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v, want context.Canceled", err)
 	}
@@ -317,10 +317,10 @@ func TestSortFilesFirstPutsDirsFirst(t *testing.T) {
 func TestDefaultWalkLimitsAreBounded(t *testing.T) {
 	// Guards the ceiling the plan settled on: a runaway tree is the one
 	// failure mode a "download my configs" click should never produce.
-	if DefaultWalkLimits.MaxDepth != 32 || DefaultWalkLimits.MaxFiles != 20000 {
-		t.Fatalf("DefaultWalkLimits = %+v", DefaultWalkLimits)
+	if defaultWalkLimits.MaxDepth != 32 || defaultWalkLimits.MaxFiles != 20000 {
+		t.Fatalf("defaultWalkLimits = %+v", defaultWalkLimits)
 	}
-	if DefaultWalkLimits.MaxTotalBytes != 0 {
-		t.Fatalf("byte ceiling must stay off by default, got %d", DefaultWalkLimits.MaxTotalBytes)
+	if defaultWalkLimits.MaxTotalBytes != 0 {
+		t.Fatalf("byte ceiling must stay off by default, got %d", defaultWalkLimits.MaxTotalBytes)
 	}
 }

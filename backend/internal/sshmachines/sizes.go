@@ -37,11 +37,11 @@ type SizeLimits struct {
 	MaxEntries int
 }
 
-// DefaultSizeLimits is the endpoint's answer. Depth 12 and 2000 entries
+// defaultSizeLimits is the endpoint's answer. Depth 12 and 2000 entries
 // cover a home directory's ordinary shape (a few levels of subfolders,
 // a few thousand files) and stop well inside the request's deadline on
 // a slow link.
-var DefaultSizeLimits = SizeLimits{MaxDepth: 12, MaxEntries: 2000}
+var defaultSizeLimits = SizeLimits{MaxDepth: 12, MaxEntries: 2000}
 
 // sizeWorkers is how many directories are listed in parallel per level.
 // pkg/sftp multiplexes requests on one connection, so the gain is
@@ -75,10 +75,10 @@ func FolderSize(ctx context.Context, fs SizeFS, root string, lim SizeLimits) (si
 		return fi.Size(), false, nil
 	}
 	if lim.MaxDepth <= 0 {
-		lim.MaxDepth = DefaultSizeLimits.MaxDepth
+		lim.MaxDepth = defaultSizeLimits.MaxDepth
 	}
 	if lim.MaxEntries <= 0 {
-		lim.MaxEntries = DefaultSizeLimits.MaxEntries
+		lim.MaxEntries = defaultSizeLimits.MaxEntries
 	}
 
 	type dirJob struct {

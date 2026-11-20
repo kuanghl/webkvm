@@ -280,7 +280,7 @@ func (m *TransferManager) planFor(ctx context.Context, t *Transfer, fs sftpFS) (
 	if err != nil {
 		return nil, fmt.Errorf("stat %s: %w", t.RemotePath, err)
 	}
-	lim := DefaultWalkLimits
+	lim := defaultWalkLimits
 	if !fi.IsDir() {
 		// A file "tree" is one entry; keep the caller loop uniform.
 		// Publish the denominator like the directory branch does: a
@@ -365,7 +365,7 @@ const batchPlanDeadline = 10 * time.Minute
 //
 // The merge carries the batch budget (batchPlanMaxEntries,
 // batchPlanDeadline) on top of each root's own walk caps: a single root
-// is bounded by DefaultWalkLimits, but the union of 64 of them is not.
+// is bounded by defaultWalkLimits, but the union of 64 of them is not.
 func (m *TransferManager) planForBatch(ctx context.Context, t *Transfer, fs sftpFS) (*WalkResult, error) {
 	planCtx, cancel := context.WithTimeout(ctx, batchPlanDeadline)
 	defer cancel()
@@ -416,8 +416,8 @@ func (m *TransferManager) planForBatch(ctx context.Context, t *Transfer, fs sftp
 		}
 		// Each root walks within its share of the batch budget, so the
 		// merged tree can never exceed batchPlanMaxEntries even though
-		// one root's own cap is DefaultWalkLimits.
-		lim := WalkLimits{MaxDepth: DefaultWalkLimits.MaxDepth, MaxFiles: budget}
+		// one root's own cap is defaultWalkLimits.
+		lim := WalkLimits{MaxDepth: defaultWalkLimits.MaxDepth, MaxFiles: budget}
 		tree, err := expandTree(planCtx, fs, root, lim)
 		if err != nil {
 			if errors.Is(planCtx.Err(), context.DeadlineExceeded) {

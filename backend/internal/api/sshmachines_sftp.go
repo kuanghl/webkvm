@@ -548,7 +548,7 @@ func folderSizeEntries(ctx context.Context, fs sshmachines.SizeFS, paths []strin
 			// The window is gone before this walk could start: a
 			// partial sum of zero would read as "empty folder".
 			entry["error"] = "size walk timed out"
-		} else if size, truncated, err := sshmachines.FolderSize(ctx, fs, p, sshmachines.DefaultSizeLimits); err != nil {
+		} else if size, truncated, err := sshmachines.FolderSize(ctx, fs, p, sshmachines.SizeLimits{}); err != nil {
 			entry["error"] = err.Error()
 		} else {
 			entry["size"] = size

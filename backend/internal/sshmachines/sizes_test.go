@@ -36,7 +36,7 @@ func TestFolderSizeSumsRegularFilesOnly(t *testing.T) {
 	}
 	fs.writeRaw("/d/pipe", &memNode{mode: os.ModeNamedPipe | 0o644})
 
-	size, truncated, err := FolderSize(context.Background(), fs, "/d", DefaultSizeLimits)
+	size, truncated, err := FolderSize(context.Background(), fs, "/d", defaultSizeLimits)
 	if err != nil {
 		t.Fatalf("FolderSize: %v", err)
 	}
@@ -52,7 +52,7 @@ func TestFolderSizeSumsRegularFilesOnly(t *testing.T) {
 // errors, and a silent 0 would read as "empty folder".
 func TestFolderSizeMissingRootIsAnError(t *testing.T) {
 	fs := newMemFS()
-	if _, _, err := FolderSize(context.Background(), fs, "/nope", DefaultSizeLimits); err == nil {
+	if _, _, err := FolderSize(context.Background(), fs, "/nope", defaultSizeLimits); err == nil {
 		t.Fatal("FolderSize(/nope) = no error, want one")
 	}
 }
@@ -62,7 +62,7 @@ func TestFolderSizeMissingRootIsAnError(t *testing.T) {
 func TestFolderSizeOnAFileReturnsItsOwnSize(t *testing.T) {
 	fs := newMemFS()
 	fs.writeFile(t, "/f", "12345678", 0o644)
-	size, truncated, err := FolderSize(context.Background(), fs, "/f", DefaultSizeLimits)
+	size, truncated, err := FolderSize(context.Background(), fs, "/f", defaultSizeLimits)
 	if err != nil || size != 8 || truncated {
 		t.Fatalf("FolderSize(/f) = %d, %v, %v; want 8, false, nil", size, truncated, err)
 	}
@@ -106,7 +106,7 @@ func TestFolderSizeDepthCapTruncates(t *testing.T) {
 	}
 
 	// The default depth covers the whole tree.
-	size, truncated, err = FolderSize(context.Background(), fs, "/d", DefaultSizeLimits)
+	size, truncated, err = FolderSize(context.Background(), fs, "/d", defaultSizeLimits)
 	if err != nil || size != 18 || truncated {
 		t.Fatalf("full walk = %d, %v, %v; want 18, false, nil", size, truncated, err)
 	}
@@ -120,7 +120,7 @@ func TestFolderSizeUnreadableDirTruncates(t *testing.T) {
 	fs.writeFile(t, "/d/locked/b.bin", "abcdef", 0o644)
 	fs.dirErr["/d/locked"] = errors.New("permission denied")
 
-	size, truncated, err := FolderSize(context.Background(), fs, "/d", DefaultSizeLimits)
+	size, truncated, err := FolderSize(context.Background(), fs, "/d", defaultSizeLimits)
 	if err != nil {
 		t.Fatalf("an unreadable subfolder must not fail the walk: %v", err)
 	}
@@ -138,7 +138,7 @@ func TestFolderSizeExpiredContextReturnsPartial(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	size, truncated, err := FolderSize(ctx, fs, "/d", DefaultSizeLimits)
+	size, truncated, err := FolderSize(ctx, fs, "/d", defaultSizeLimits)
 	if err != nil {
 		t.Fatalf("an expired ctx must not surface as an error: %v", err)
 	}
