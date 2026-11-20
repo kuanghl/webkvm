@@ -3,7 +3,6 @@ package remotebrowse
 import (
 	"context"
 	"fmt"
-	"os/exec"
 	"regexp"
 	"strings"
 )
@@ -41,7 +40,7 @@ func browseSMB(ctx context.Context, req Request) ([]Entry, error) {
 	}
 	args = append(args, "-c", script)
 
-	out, err := exec.CommandContext(ctx, "smbclient", args...).CombinedOutput()
+	out, err := runner.Run(ctx, "smbclient", args...)
 	text := string(out)
 
 	if browseErr := classifySMBError(text, err); browseErr != nil {

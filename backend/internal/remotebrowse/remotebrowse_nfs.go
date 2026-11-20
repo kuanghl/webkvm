@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"strings"
@@ -17,7 +16,9 @@ import (
 // PERSISTENT credentials and unit files — a browse mount has no
 // persistent state at all, it lives only for the duration of one HTTP
 // request.
-const runDir = "/run/webkvm"
+// Var (not const) so tests can repoint it at a temp dir instead of the
+// real tmpfs path.
+var runDir = "/run/webkvm"
 
 // browseNFS mounts req.Host:req.SourceDir read-only under a throwaway
 // tmpfs directory, lists req.Subpath within it, and unmounts. A plain
@@ -39,7 +40,9 @@ func browseNFS(ctx context.Context, req Request) ([]Entry, error) {
 	defer os.Remove(tmp)
 	// Lazy-unmount safety net in case the explicit umount below is never
 	// reached (panic, early return) — never leaves a stray live mount.
-	defer func() { _ = exec.Command("umount", "-l", tmp).Run() }()
+	// context.Background: the safety net must outlive the request's
+	// (possibly already cancelled) context.
+	defer func() { _, _ = runner.Run(context.Background(), "umount", "-l", tmp) }()
 
 	ctx, cancel := context.WithTimeout(ctx, DefaultTimeout)
 	defer cancel()
@@ -51,7 +54,7 @@ func browseNFS(ctx context.Context, req Request) ([]Entry, error) {
 	// call, so the context deadline alone cannot be relied on to bound
 	// this against an unreachable/firewalled server.
 	mountArgs := []string{"-t", "nfs", "-o", "ro,soft,timeo=50,retrans=1", what, tmp}
-	out, err := exec.CommandContext(ctx, "mount", mountArgs...).CombinedOutput()
+	out, err := runner.Run(ctx, "mount", mountArgs...)
 	if err != nil {
 		return nil, fmt.Errorf("mount %s: %v (%s)", what, err, strings.TrimSpace(string(out)))
 	}
@@ -62,7 +65,7 @@ func browseNFS(ctx context.Context, req Request) ([]Entry, error) {
 	}
 	entries, readErr := os.ReadDir(listDir)
 
-	umountOut, umErr := exec.CommandContext(ctx, "umount", tmp).CombinedOutput()
+	umountOut, umErr := runner.Run(ctx, "umount", tmp)
 	if umErr != nil {
 		// Non-fatal for the caller if the listing already succeeded — the
 		// deferred lazy unmount above is the real safety net.

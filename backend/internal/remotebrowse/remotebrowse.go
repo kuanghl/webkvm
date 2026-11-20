@@ -12,11 +12,28 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"webkvm/internal/sysutil"
 )
 
 // DefaultTimeout bounds a single browse operation (mount/list/unmount for
 // NFS, or the smbclient round trip for SMB).
 const DefaultTimeout = 8 * time.Second
+
+// runner executes the mount/umount/smbclient commands behind both browse
+// paths (same package-level seam as mdraid/smart/zvol; SetRunner is for
+// tests, production keeps the OS runner).
+var runner sysutil.CommandRunner = sysutil.DefaultRunner
+
+// SetRunner overrides the command runner for testing. nil restores the
+// OS runner.
+func SetRunner(r sysutil.CommandRunner) {
+	if r == nil {
+		runner = sysutil.DefaultRunner
+	} else {
+		runner = r
+	}
+}
 
 // Request describes what to list. Subpath is always relative to
 // SourceDir, with no leading or trailing slash; empty means "the top of
