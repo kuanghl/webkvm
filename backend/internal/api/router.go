@@ -37,35 +37,119 @@ import (
 	"github.com/go-chi/cors"
 )
 
-func NewRouter(
-	cfg *config.Config,
-	lv *libvirt.Connector,
-	compute compute.Backend,
-	authMgr *auth.Manager,
-	globalRateLimiter *auth.GlobalRateLimiter,
-	loginLimiter *auth.LoginRateLimiter,
-	jail *netguard.Jail,
-	us *user.Store,
-	hub *events.Hub,
-	metrics *libvirt.MetricsCollector,
-	hostMetrics *libvirt.HostMetricsCollector,
-	auditLogger *audit.Logger,
-	settings *configstore.Store,
-	tokensStore *tokens.Store,
-	nodesReg *nodes.Registry,
-	backupStore *backupstore.Store,
-	backupRunner *backupstore.Runner,
-	notifier *notify.Notifier,
-	fwStore *firewall.Store,
-	fwMgr *firewall.Manager,
-	vmSchedStore *vmsched.Store,
-	vmScheduler *vmsched.Scheduler,
-	hostSchedStore *hostsched.Store,
-	hostScheduler *hostsched.Scheduler,
-	metricHist *metrics.TimeSeriesStore,
-	alerter *metrics.AlertEngine,
-	incusMetrics *incus.MetricsCollector,
-) (*chi.Mux, *Handler) {
+// RouterDeps is the registry of subsystems the HTTP surface needs: one
+// named field per collaborator, in dependency order. It replaces a
+// 27-argument call — a wall of positionally-typed values that no eye or
+// compiler can check against the caller — with a list in which every
+// subsystem is named at both ends.
+type RouterDeps struct {
+	Cfg               *config.Config
+	Libvirt           *libvirt.Connector
+	Compute           compute.Backend
+	Auth              *auth.Manager
+	GlobalRateLimiter *auth.GlobalRateLimiter
+	LoginLimiter      *auth.LoginRateLimiter
+	Jail              *netguard.Jail
+	Users             *user.Store
+	Events            *events.Hub
+	VMMetrics         *libvirt.MetricsCollector
+	HostMetrics       *libvirt.HostMetricsCollector
+	Audit             *audit.Logger
+	Settings          *configstore.Store
+	Tokens            *tokens.Store
+	Nodes             *nodes.Registry
+	BackupStore       *backupstore.Store
+	BackupRunner      *backupstore.Runner
+	Notifier          *notify.Notifier
+	FirewallStore     *firewall.Store
+	FirewallMgr       *firewall.Manager
+	VMSchedStore      *vmsched.Store
+	VMScheduler       *vmsched.Scheduler
+	HostSchedStore    *hostsched.Store
+	HostScheduler     *hostsched.Scheduler
+	MetricHistory     *metrics.TimeSeriesStore
+	Alerter           *metrics.AlertEngine
+	IncusMetrics      *incus.MetricsCollector
+}
+
+// newHandler builds the API Handler and every derived collaborator from
+// the subsystems NewRouter receives, and runs the one-shot wiring that
+// needs a Handler to exist (scheduled-upgrade callback, media dirs, the
+// SFTP session registry and the transfer manager). NewRouter stays the
+// thin composition root: middleware + route table + this construction.
+func newHandler(deps RouterDeps) *Handler {
+	cfg := deps.Cfg
+	snippetsStore, _ := cloudinit.NewSnippetStore(cfg.DataDir)
+
+	var clusterFW *firewall.ClusterManager
+	if deps.FirewallStore != nil {
+		if manager, err := firewall.NewClusterManager(deps.FirewallStore.ClusterProfilePath(), nil); err == nil {
+			clusterFW = manager
+		}
+	}
+
+	h := &Handler{
+		lv:            deps.Libvirt,
+		compute:       deps.Compute,
+		auth:          deps.Auth,
+		loginLimiter:  deps.LoginLimiter,
+		jail:          deps.Jail,
+		userStore:     deps.Users,
+		cfg:           cfg,
+		hub:           deps.Events,
+		gs:            newGroupsStore(cfg.GroupsFile()),
+		appStore:      appliances.NewStore(cfg.AppliancesFile()),
+		helperScripts: helperscripts.NewStore(cfg.HelperScriptsFile()),
+		metrics:       deps.VMMetrics,
+		hostMetrics:   deps.HostMetrics,
+		audit:         deps.Audit,
+		settings:      deps.Settings,
+		tokens:        deps.Tokens,
+		nodes:         deps.Nodes,
+		sshKeys:       nodes.SharedSSHKeyStore(cfg.DataDir),
+		libvirtPool:   libvirt.DefaultPool(),
+		backupStore:   deps.BackupStore,
+		backupRunner:  deps.BackupRunner,
+		notifier:      deps.Notifier,
+		fwStore:       deps.FirewallStore,
+		fwMgr:         deps.FirewallMgr,
+		clusterFW:     clusterFW,
+		haInstall:     hainstall.New(cfg.DataDir, sysutil.DefaultRunner),
+		vmSchedStore:  deps.VMSchedStore,
+		vmScheduler:   deps.VMScheduler,
+		hostSched:     deps.HostSchedStore,
+		hostScheduler: deps.HostScheduler,
+		snippets:      snippetsStore,
+		metricHist:    deps.MetricHistory,
+		alerter:       deps.Alerter,
+		incusMetrics:  deps.IncusMetrics,
+		webauthn:      auth.NewWebAuthnManager(cfg),
+		workloads:     newWorkloadStore(cfg.DataDir),
+		StartedAt:     time.Now(),
+		hostMonitor:   monitor.NewHostMonitor(),
+		machines:      sshmachines.NewStore(cfg.SSHMachinesFile(), cfg.SSHMachineSecretsFile()),
+	}
+	h.sftpSessions = sshmachines.NewSFTPSessionRegistry(h.machines)
+	h.transfers = sshmachines.NewTransferManager(h.machines, h.sftpSessions, deps.Events, cfg.DataDir)
+
+	// Wire the scheduled-upgrade callback now that the Handler exists.
+	if deps.HostScheduler != nil {
+		deps.HostScheduler.SetRun(h.runScheduledUpgrade)
+	}
+
+	h.EnsureMediaDirs()
+	return h
+}
+
+func NewRouter(deps RouterDeps) (*chi.Mux, *Handler) {
+	// Everything else the route table touches comes in through the
+	// Handler (newHandler); only the middleware chain needs a few of the
+	// subsystems directly.
+	cfg := deps.Cfg
+	authMgr := deps.Auth
+	globalRateLimiter := deps.GlobalRateLimiter
+	us := deps.Users
+
 	r := chi.NewRouter()
 
 	r.Use(middleware.Recoverer)
@@ -119,65 +203,7 @@ func NewRouter(
 		"/api/alerts/webhook",
 	))
 
-	snippetsStore, _ := cloudinit.NewSnippetStore(cfg.DataDir)
-
-	var clusterFW *firewall.ClusterManager
-	if fwStore != nil {
-		if manager, err := firewall.NewClusterManager(fwStore.ClusterProfilePath(), nil); err == nil {
-			clusterFW = manager
-		}
-	}
-
-	h := &Handler{
-		lv:            lv,
-		compute:       compute,
-		auth:          authMgr,
-		loginLimiter:  loginLimiter,
-		jail:          jail,
-		userStore:     us,
-		cfg:           cfg,
-		hub:           hub,
-		gs:            newGroupsStore(cfg.GroupsFile()),
-		appStore:      appliances.NewStore(cfg.AppliancesFile()),
-		helperScripts: helperscripts.NewStore(cfg.HelperScriptsFile()),
-		metrics:       metrics,
-		hostMetrics:   hostMetrics,
-		audit:         auditLogger,
-		settings:      settings,
-		tokens:        tokensStore,
-		nodes:         nodesReg,
-		sshKeys:       nodes.SharedSSHKeyStore(cfg.DataDir),
-		libvirtPool:   libvirt.DefaultPool(),
-		backupStore:   backupStore,
-		backupRunner:  backupRunner,
-		notifier:      notifier,
-		fwStore:       fwStore,
-		fwMgr:         fwMgr,
-		clusterFW:     clusterFW,
-		haInstall:     hainstall.New(cfg.DataDir, sysutil.DefaultRunner),
-		vmSchedStore:  vmSchedStore,
-		vmScheduler:   vmScheduler,
-		hostSched:     hostSchedStore,
-		hostScheduler: hostScheduler,
-		snippets:      snippetsStore,
-		metricHist:    metricHist,
-		alerter:       alerter,
-		incusMetrics:  incusMetrics,
-		webauthn:      auth.NewWebAuthnManager(cfg),
-		workloads:     newWorkloadStore(cfg.DataDir),
-		StartedAt:     time.Now(),
-		hostMonitor:   monitor.NewHostMonitor(),
-		machines:      sshmachines.NewStore(cfg.SSHMachinesFile(), cfg.SSHMachineSecretsFile()),
-	}
-	h.sftpSessions = sshmachines.NewSFTPSessionRegistry(h.machines)
-	h.transfers = sshmachines.NewTransferManager(h.machines, h.sftpSessions, hub, cfg.DataDir)
-
-	// Wire the scheduled-upgrade callback now that the Handler exists.
-	if hostScheduler != nil {
-		hostScheduler.SetRun(h.runScheduledUpgrade)
-	}
-
-	h.EnsureMediaDirs()
+	h := newHandler(deps)
 
 	r.Get("/console/{id}", h.ConsolePage)
 	r.Mount("/static", staticRouter())

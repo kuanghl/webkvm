@@ -76,12 +76,12 @@ func liveRouter(t *testing.T, username, role string, perms *models.UserPermissio
 		t.Fatalf("token: %v", err)
 	}
 
-	r, h := NewRouter(
-		&config.Config{DataDir: dir},
-		nil, &viewerBackend{owner: username}, authMgr, nil, nil, nil, us, nil,
-		nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
-		nil, nil, nil, nil, nil, nil,
-	)
+	r, h := NewRouter(RouterDeps{
+		Cfg:     &config.Config{DataDir: dir},
+		Compute: &viewerBackend{owner: username},
+		Auth:    authMgr,
+		Users:   us,
+	})
 	t.Cleanup(h.Close)
 	return r, token
 }

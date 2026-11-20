@@ -24,11 +24,10 @@ func realRouterRoutes(t *testing.T) map[string]bool {
 	authMgr := auth.NewManager("router-capability-test-secret", nil)
 	t.Cleanup(authMgr.Close)
 
-	r, h := NewRouter(
-		&config.Config{DataDir: t.TempDir()},
-		nil, nil, authMgr, nil, nil, nil, nil, nil, nil, nil, nil, nil,
-		nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
-	)
+	r, h := NewRouter(RouterDeps{
+		Cfg:  &config.Config{DataDir: t.TempDir()},
+		Auth: authMgr,
+	})
 	t.Cleanup(h.Close)
 
 	out := map[string]bool{}

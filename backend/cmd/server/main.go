@@ -1010,7 +1010,38 @@ func main() {
 		api.SetJobNotifier(wp.NotifyJob)
 	}
 
-	router, apiHandler := api.NewRouter(cfg, lv, computeBackend, authMgr, globalRateLimiter, loginLimiter, jail, userStore, hub, metrics, hostMetrics, auditLogger, settingsStore, tokensStore, nodesReg, backupStore, backupRunner, notifier, fwStore, fwMgr, vmSchedStore, vmScheduler, hostSchedStore, hostScheduler, metricHist, alerter, incusMetrics)
+	// Every subsystem the HTTP surface needs, named: the registry is the
+	// api.RouterDeps struct, so a new collaborator gets a field here and
+	// in the struct definition instead of a 28th positional argument.
+	router, apiHandler := api.NewRouter(api.RouterDeps{
+		Cfg:               cfg,
+		Libvirt:           lv,
+		Compute:           computeBackend,
+		Auth:              authMgr,
+		GlobalRateLimiter: globalRateLimiter,
+		LoginLimiter:      loginLimiter,
+		Jail:              jail,
+		Users:             userStore,
+		Events:            hub,
+		VMMetrics:         metrics,
+		HostMetrics:       hostMetrics,
+		Audit:             auditLogger,
+		Settings:          settingsStore,
+		Tokens:            tokensStore,
+		Nodes:             nodesReg,
+		BackupStore:       backupStore,
+		BackupRunner:      backupRunner,
+		Notifier:          notifier,
+		FirewallStore:     fwStore,
+		FirewallMgr:       fwMgr,
+		VMSchedStore:      vmSchedStore,
+		VMScheduler:       vmScheduler,
+		HostSchedStore:    hostSchedStore,
+		HostScheduler:     hostScheduler,
+		MetricHistory:     metricHist,
+		Alerter:           alerter,
+		IncusMetrics:      incusMetrics,
+	})
 
 	// Orphaned SSH transfer files: a crash between a spool and its
 	// publish leaves files nobody will fetch again. The job table is
