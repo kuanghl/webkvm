@@ -9,6 +9,7 @@ import (
 	"webkvm/internal/audit"
 	"webkvm/internal/auth"
 	"webkvm/internal/models"
+	"webkvm/internal/sshmachines"
 )
 
 // EventsTicket issues a short-lived, single-use ticket the frontend
@@ -88,6 +89,22 @@ func (h *Handler) EventsSSE(w http.ResponseWriter, r *http.Request) {
 		case e, ok := <-ch:
 			if !ok {
 				return
+			}
+			// Machine transfer jobs carry their machine ids in Data and no
+			// VmID, so the VM gate below does not reach them. The built-in
+			// host card is admin-only on the REST plane (its job rows are
+			// dropped for non-admins in machine_transfers.go); the same rule
+			// applies here, otherwise every logged-in user would receive
+			// the admin's host-disk paths on transfer.progress frames.
+			if e.Type == "transfer.progress" && !requestIsAdmin(r) {
+				if data, _ := e.Data.(map[string]any); data != nil {
+					if id, _ := data["machine_id"].(string); id == sshmachines.HostMachineID {
+						continue
+					}
+					if id, _ := data["dst_machine_id"].(string); id == sshmachines.HostMachineID {
+						continue
+					}
+				}
 			}
 			// Multi-tenant isolation: drop events for instances the caller
 			// is not authorized to see.
