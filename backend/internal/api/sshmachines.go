@@ -300,86 +300,99 @@ func (h *Handler) MachineTest(w http.ResponseWriter, r *http.Request) {
 
 	start := time.Now()
 	res := testResult{Pinned: machine.HostKey}
+	// The protocol table (terminal_transport.go) owns protocol→probe; a
+	// record that predates the store's protocol validation reaches the
+	// fallback below instead of a silent 200.
+	if tr := machineTransports[machine.Protocol]; tr.probe != nil {
+		tr.probe(h, r, w, &res, machine, secret, start)
+		return
+	}
+	jsonErr(w, http.StatusBadRequest, "unknown protocol")
+}
 
-	switch machine.Protocol {
-	case sshmachines.ProtocolSSH:
-		client, derr := sshmachines.Dial(machine, secret, 15*time.Second)
-		if derr != nil {
-			var hke *sshmachines.HostKeyError
-			if errors.As(derr, &hke) {
-				res.Fingerprint = hke.PresentedFull
-				if errors.Is(hke.Err, sshmachines.ErrHostKeyNotPinned) {
-					res.OK = false
-					res.Status = "hostkey_untrusted"
-					res.Message = "This machine has not been trusted yet. Review the presented host key below and pin it to enable the terminal and file browser."
-					jsonResp(w, http.StatusOK, res)
-					return
-				}
+// probeMachineSSH is the ssh half of the protocol table. The dial (and
+// its host-key check) is the meaningful part; an SFTP negotiation would
+// fail for auth-OK-but-no-subsystem servers and muddy the "is it
+// reachable + trusted" answer.
+func (h *Handler) probeMachineSSH(r *http.Request, w http.ResponseWriter, res *testResult, machine *sshmachines.Machine, secret sshmachines.MachineSecret, start time.Time) {
+	client, derr := sshmachines.Dial(machine, secret, 15*time.Second)
+	if derr != nil {
+		var hke *sshmachines.HostKeyError
+		if errors.As(derr, &hke) {
+			res.Fingerprint = hke.PresentedFull
+			if errors.Is(hke.Err, sshmachines.ErrHostKeyNotPinned) {
 				res.OK = false
-				res.Status = "hostkey_changed"
-				res.Message = "The presented host key no longer matches the pinned fingerprint. Re-pin only if you re-provisioned this host yourself."
-				jsonResp(w, http.StatusConflict, res)
+				res.Status = "hostkey_untrusted"
+				res.Message = "This machine has not been trusted yet. Review the presented host key below and pin it to enable the terminal and file browser."
+				jsonResp(w, http.StatusOK, *res)
 				return
 			}
 			res.OK = false
-			res.Status = "error"
-			res.Message = derr.Error()
-			jsonResp(w, http.StatusBadGateway, res)
+			res.Status = "hostkey_changed"
+			res.Message = "The presented host key no longer matches the pinned fingerprint. Re-pin only if you re-provisioned this host yourself."
+			jsonResp(w, http.StatusConflict, *res)
 			return
 		}
-		defer client.Close()
-		// The dial (and its host-key check) is the meaningful part;
-		// an SFTP negotiation would fail for auth-OK-but-no-subsystem
-		// servers and muddy the "is it reachable + trusted" answer.
-		res.OK = true
-		res.Status = "connected"
-		res.LatencyMS = time.Since(start).Milliseconds()
-		if h.audit != nil {
-			h.audit.Log(auditFor(r, "ssh_machine.test", "machine:"+id, map[string]interface{}{
-				"result": "connected",
-			}))
-		}
-		jsonResp(w, http.StatusOK, res)
-
-	case sshmachines.ProtocolTelnet:
-		conn, err := netDialTCP(machine.Host, machine.Port, 10*time.Second)
-		if err != nil {
-			res.OK = false
-			res.Status = "error"
-			res.Message = err.Error()
-			jsonResp(w, http.StatusBadGateway, res)
-			return
-		}
-		_ = conn.Close()
-		res.OK = true
-		res.Status = "connected"
-		res.LatencyMS = time.Since(start).Milliseconds()
-		jsonResp(w, http.StatusOK, res)
-
-	case sshmachines.ProtocolSerial:
-		port, err := serialxProbe(machine.Host, machine.Port)
-		if err != nil {
-			res.OK = false
-			res.Status = "error"
-			res.Message = err.Error()
-			jsonResp(w, http.StatusBadGateway, res)
-			return
-		}
-		port.Close()
-		res.OK = true
-		res.Status = "connected"
-		jsonResp(w, http.StatusOK, res)
-
-	case sshmachines.ProtocolMosh:
 		res.OK = false
-		res.Status = "unavailable"
-		res.Message = "Mosh is an experimental transport that is not part of this build. Configure the machine for SSH instead."
-		jsonResp(w, http.StatusNotImplemented, res)
+		res.Status = "error"
+		res.Message = derr.Error()
+		jsonResp(w, http.StatusBadGateway, *res)
 		return
-
-	default:
-		jsonErr(w, http.StatusBadRequest, "unknown protocol")
 	}
+	defer client.Close()
+	res.OK = true
+	res.Status = "connected"
+	res.LatencyMS = time.Since(start).Milliseconds()
+	if h.audit != nil {
+		h.audit.Log(auditFor(r, "ssh_machine.test", "machine:"+machine.ID, map[string]interface{}{
+			"result": "connected",
+		}))
+	}
+	jsonResp(w, http.StatusOK, *res)
+}
+
+// probeMachineTelnet reaches the port and nothing more: the telnet
+// options negotiation belongs to the terminal, not to "is it alive".
+func (h *Handler) probeMachineTelnet(r *http.Request, w http.ResponseWriter, res *testResult, machine *sshmachines.Machine, secret sshmachines.MachineSecret, start time.Time) {
+	conn, err := netDialTCP(machine.Host, machine.Port, 10*time.Second)
+	if err != nil {
+		res.OK = false
+		res.Status = "error"
+		res.Message = err.Error()
+		jsonResp(w, http.StatusBadGateway, *res)
+		return
+	}
+	_ = conn.Close()
+	res.OK = true
+	res.Status = "connected"
+	res.LatencyMS = time.Since(start).Milliseconds()
+	jsonResp(w, http.StatusOK, *res)
+}
+
+// probeMachineSerial opens and immediately closes the port (the test
+// endpoint); it does not stream anything.
+func (h *Handler) probeMachineSerial(r *http.Request, w http.ResponseWriter, res *testResult, machine *sshmachines.Machine, secret sshmachines.MachineSecret, start time.Time) {
+	port, err := serialxProbe(machine.Host, machine.Port)
+	if err != nil {
+		res.OK = false
+		res.Status = "error"
+		res.Message = err.Error()
+		jsonResp(w, http.StatusBadGateway, *res)
+		return
+	}
+	port.Close()
+	res.OK = true
+	res.Status = "connected"
+	jsonResp(w, http.StatusOK, *res)
+}
+
+// probeMachineMosh is the test endpoint's half of the refusal that
+// dialMachineMosh answers in the terminal.
+func (h *Handler) probeMachineMosh(r *http.Request, w http.ResponseWriter, res *testResult, machine *sshmachines.Machine, secret sshmachines.MachineSecret, start time.Time) {
+	res.OK = false
+	res.Status = "unavailable"
+	res.Message = "Mosh is an experimental transport that is not part of this build. Configure the machine for SSH instead."
+	jsonResp(w, http.StatusNotImplemented, *res)
 }
 
 // MachineAcceptHostKey pins (or re-pins) the host-key fingerprint after

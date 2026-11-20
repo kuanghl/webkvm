@@ -320,88 +320,31 @@ func (h *Handler) HostTerminal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	const (
-		pingPeriod = 20 * time.Second
-		writeWait  = 10 * time.Second
-	)
-
-	idleTimeoutMin := 0
-	if h.settings != nil {
-		idleTimeoutMin = h.settings.GetInt("terminal.idle_timeout_min")
-	}
-
-	var lastActivity atomic.Int64
-	lastActivity.Store(time.Now().Unix())
-
-	var wsMu sync.Mutex
-	writeWS := func(msgType int, data []byte) error {
-		wsMu.Lock()
-		defer wsMu.Unlock()
-		_ = ws.SetWriteDeadline(time.Now().Add(writeWait))
-		return ws.WriteMessage(msgType, data)
-	}
-
-	done := make(chan struct{})
-	var closeOnce sync.Once
-	cleanup := func() {
-		closeOnce.Do(func() {
-			close(done)
-			if cmd.Process != nil {
-				_ = cmd.Process.Kill()
-			}
-			_ = ptmx.Close()
-			_ = ws.Close()
-		})
-	}
-	defer cleanup()
-
-	// Optional idle timeout watcher (0 = disabled / never die)
-	if idleTimeoutMin > 0 {
-		go func() {
-			defer safego.Recover("host_terminal_idle_checker")
-			ticker := time.NewTicker(30 * time.Second)
-			defer ticker.Stop()
-			maxIdle := time.Duration(idleTimeoutMin) * time.Minute
-			for {
-				select {
-				case <-ticker.C:
-					last := time.Unix(lastActivity.Load(), 0)
-					if time.Since(last) > maxIdle {
-						_ = writeWS(websocket.TextMessage, []byte("\r\n[Session closed due to inactivity timeout]\r\n"))
-						cleanup()
-						return
-					}
-				case <-done:
-					return
-				}
-			}
-		}()
-	}
-
-	// Ping ticker to keep WebSocket alive through reverse proxies and idle periods
-	go func() {
-		defer safego.Recover("host_terminal_ping")
-		ticker := time.NewTicker(pingPeriod)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ticker.C:
-				wsMu.Lock()
-				_ = ws.SetWriteDeadline(time.Now().Add(writeWait))
-				err := ws.WriteControl(websocket.PingMessage, []byte{}, time.Now().Add(writeWait))
-				wsMu.Unlock()
-				if err != nil {
-					cleanup()
-					return
-				}
-			case <-done:
-				return
-			}
+	// The pump skeleton (terminal_pump.go) owns the pings, the idle
+	// watcher, the guarded writer and the teardown. What is host-
+	// terminal-specific — the login PTY, the one-shot auto-login feed
+	// and the EIO retries — stays in the two loops below.
+	var wsWrites int64
+	// var-then-assign: the on-dead closure references the pump, and a
+	// Go identifier's scope starts only at the end of its own
+	// declaration, so the wiring needs a separate statement.
+	var pump *terminalPump
+	pump = h.newTerminalPump(ws, "host_terminal", func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
 		}
-	}()
+		_ = ptmx.Close()
+	}, func() {
+		// No byte ever reached the browser: say so, while the socket
+		// is still open (the teardown that follows closes it).
+		if atomic.LoadInt64(&wsWrites) == 0 {
+			_ = pump.writeWS(websocket.TextMessage, []byte("\r\n[Session ended unexpectedly — click Reconnect]\r\n"))
+		}
+	})
+	defer pump.cleanup()
 
 	errc := make(chan error, 3)
-	var wsWrites int64
+	pump.start(errc)
 
 	// PTY → websocket
 	go func() {
@@ -416,7 +359,7 @@ func (h *Handler) HostTerminal(w http.ResponseWriter, r *http.Request) {
 				if errors.Is(err, syscall.EIO) && eioCount < 10 {
 					eioCount++
 					select {
-					case <-done:
+					case <-pump.stopped():
 						errc <- err
 						return
 					case <-time.After(50 * time.Millisecond):
@@ -427,7 +370,7 @@ func (h *Handler) HostTerminal(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			eioCount = 0
-			lastActivity.Store(time.Now().Unix())
+			pump.touch()
 			// One-shot auto-login of the stored host account. The
 			// feed types the user and the password at most once each;
 			// once it settles (typed, rejected, or timed out) every
@@ -453,7 +396,7 @@ func (h *Handler) HostTerminal(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			atomic.AddInt64(&wsWrites, 1)
-			if err := writeWS(websocket.BinaryMessage, buf[:n]); err != nil {
+			if err := pump.writeWS(websocket.BinaryMessage, buf[:n]); err != nil {
 				errc <- err
 				return
 			}
@@ -469,7 +412,7 @@ func (h *Handler) HostTerminal(w http.ResponseWriter, r *http.Request) {
 				errc <- err
 				return
 			}
-			lastActivity.Store(time.Now().Unix())
+			pump.touch()
 
 			// Check for resize messages: {"cols":N,"rows":N} or {"type":"resize","cols":N,"rows":N}
 			if len(msg) > 0 && msg[0] == '{' {
@@ -495,10 +438,7 @@ func (h *Handler) HostTerminal(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	slog.Info("host_terminal_connected", "user", user, "role", role, "ip", ip)
-	<-errc
-	if atomic.LoadInt64(&wsWrites) == 0 {
-		_ = writeWS(websocket.TextMessage, []byte("\r\n[Session ended unexpectedly — click Reconnect]\r\n"))
-	}
+	pump.finish(errc)
 	slog.Info("host_terminal_disconnected", "user", user, "ip", ip)
 	if h.audit != nil {
 		h.audit.Log(auditFor(r, "host.terminal.disconnect", "host", map[string]interface{}{

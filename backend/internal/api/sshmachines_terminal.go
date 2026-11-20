@@ -2,11 +2,12 @@ package api
 
 // Machine terminal WebSocket bridge.
 //
-// The handler is a thin dispatcher on machine.Protocol; the pumping
-// (WS <-> remote, pings, idle timeout, resize JSON frames) is the
-// shared pumpMachineTerminal, a clone of the HostTerminal loop from
-// console_serial.go with the PTY end replaced by a
-// machineRemoteTerminal:
+// The handler is a thin dispatcher through the machineTransports table
+// (terminal_transport.go) — one entry per protocol, dial + probe — and
+// the pumping (WS <-> remote, pings, idle timeout, resize JSON frames)
+// is the shared pumpMachineTerminal: the terminalPump skeleton plus the
+// two protocol-specific loops, with the PTY end of the host terminal
+// replaced by a machineRemoteTerminal:
 //
 //   - ssh    -> ssh.Session with a requested pty (TERM xterm-256color)
 //   - telnet -> internal/telnet (uniterm port: IAC filter, NAW/TTYPE,
@@ -28,7 +29,6 @@ import (
 	"net/http"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -123,25 +123,23 @@ func (h *Handler) MachineTerminal(w http.ResponseWriter, r *http.Request) {
 		rows = v
 	}
 
-	switch machine.Protocol {
-	case sshmachines.ProtocolSSH:
-		h.machineTerminalSSH(ws, machine, secret, r, cols, rows)
-	case sshmachines.ProtocolTelnet:
-		h.machineTerminalTelnet(ws, machine, secret, r, cols, rows)
-	case sshmachines.ProtocolSerial:
-		h.machineTerminalSerial(ws, machine, r, cols, rows)
-	default:
+	tr := machineTransports[machine.Protocol]
+	if tr.dial == nil {
+		// The store rejects unknown protocols on create/update, so this
+		// only reaches a record saved before the validation existed.
 		_ = ws.WriteMessage(websocket.TextMessage,
-			[]byte("\r\n\x1b[31m[Mosh is an experimental transport that is not part of this build. Configure the machine for SSH instead.]\x1b[0m\r\n"))
+			[]byte("\r\n\x1b[31m[unknown protocol: this machine cannot be dialed. Re-save it with a supported transport.]\x1b[0m\r\n"))
 		_ = ws.WriteControl(websocket.CloseMessage,
-			websocket.FormatCloseMessage(websocket.CloseInternalServerErr, "mosh not available"),
+			websocket.FormatCloseMessage(websocket.CloseInternalServerErr, "unknown protocol"),
 			time.Now().Add(time.Second))
+		return
 	}
+	tr.dial(h, ws, machine, secret, r, cols, rows)
 }
 
-// machineTerminalSSH dials (strict host-key policy) and opens a pty
-// shell session as the remote end.
-func (h *Handler) machineTerminalSSH(ws *websocket.Conn, machine *sshmachines.Machine, secret sshmachines.MachineSecret, r *http.Request, cols, rows int) {
+// dialMachineSSH dials (strict host-key policy) and opens a pty shell
+// session as the remote end.
+func (h *Handler) dialMachineSSH(ws *websocket.Conn, machine *sshmachines.Machine, secret sshmachines.MachineSecret, r *http.Request, cols, rows int) {
 	client, err := sshmachines.Dial(machine, secret, 15*time.Second)
 	if err != nil {
 		h.writeMachineDialError(ws, machine, err)
@@ -183,9 +181,11 @@ func (h *Handler) machineTerminalSSH(ws *websocket.Conn, machine *sshmachines.Ma
 	h.pumpMachineTerminal(ws, machine, r, rt)
 }
 
-// machineTerminalTelnet opens the TCP socket and runs the ported telnet
-// state machine (auto-login included, from the stored credentials).
-func (h *Handler) machineTerminalTelnet(ws *websocket.Conn, machine *sshmachines.Machine, secret sshmachines.MachineSecret, r *http.Request, cols, rows int) {
+// dialMachineTelnet opens the TCP socket and runs the ported telnet
+// state machine (auto-login included, from the stored credentials). The
+// context is the request's, so a client that leaves during the dial
+// takes the dial with it.
+func (h *Handler) dialMachineTelnet(ws *websocket.Conn, machine *sshmachines.Machine, secret sshmachines.MachineSecret, r *http.Request, cols, rows int) {
 	sess, err := telnet.Dial(r.Context(), machine.Host, machine.Port, machine.User, secret.Password, "xterm-256color", cols, rows)
 	if err != nil {
 		_ = ws.WriteMessage(websocket.TextMessage, []byte("\r\n\x1b[31m[telnet: "+err.Error()+"]\x1b[0m\r\n"))
@@ -197,8 +197,8 @@ func (h *Handler) machineTerminalTelnet(ws *websocket.Conn, machine *sshmachines
 	h.pumpMachineTerminal(ws, machine, r, sess)
 }
 
-// machineTerminalSerial opens the serial port at the stored baud rate.
-func (h *Handler) machineTerminalSerial(ws *websocket.Conn, machine *sshmachines.Machine, r *http.Request, cols, rows int) {
+// dialMachineSerial opens the serial port at the stored baud rate.
+func (h *Handler) dialMachineSerial(ws *websocket.Conn, machine *sshmachines.Machine, secret sshmachines.MachineSecret, r *http.Request, cols, rows int) {
 	port, err := serialx.Open(machine.Host, machine.Port)
 	if err != nil {
 		_ = ws.WriteMessage(websocket.TextMessage, []byte("\r\n\x1b[31m[serial: "+err.Error()+"]\x1b[0m\r\n"))
@@ -208,6 +208,17 @@ func (h *Handler) machineTerminalSerial(ws *websocket.Conn, machine *sshmachines
 		return
 	}
 	h.pumpMachineTerminal(ws, machine, r, port)
+}
+
+// dialMachineMosh is the table entry that says no: mosh is selectable
+// (a record may pre-date this build) but not dialed in it. The test
+// endpoint's half of the same refusal is probeMachineMosh.
+func (h *Handler) dialMachineMosh(ws *websocket.Conn, machine *sshmachines.Machine, secret sshmachines.MachineSecret, r *http.Request, cols, rows int) {
+	_ = ws.WriteMessage(websocket.TextMessage,
+		[]byte("\r\n\x1b[31m[Mosh is an experimental transport that is not part of this build. Configure the machine for SSH instead.]\x1b[0m\r\n"))
+	_ = ws.WriteControl(websocket.CloseMessage,
+		websocket.FormatCloseMessage(websocket.CloseInternalServerErr, "mosh not available"),
+		time.Now().Add(time.Second))
 }
 
 // writeMachineDialError turns the strict host-key failures (and generic
@@ -238,33 +249,16 @@ func (h *Handler) writeMachineDialError(ws *websocket.Conn, machine *sshmachines
 		time.Now().Add(time.Second))
 }
 
-// pumpMachineTerminal is the shared WS<->remote pump (HostTerminal
-// clone): binary frames, JSON resize sniffing, 20s pings, the
-// terminal.idle_timeout_min watcher, and one error channel ending the
-// session on either side.
+// pumpMachineTerminal is the shared WS<->remote pump: the terminalPump
+// skeleton (pings, idle timeout, writer, teardown) plus this protocol's
+// two loops — binary frames in and out, with the JSON control frames
+// (an explicit "type" of "resize" or "zmodem") parsed out of the
+// inbound stream.
 func (h *Handler) pumpMachineTerminal(ws *websocket.Conn, machine *sshmachines.Machine, r *http.Request, remote machineRemoteTerminal) {
-	defer remote.Close()
-
-	const (
-		pingPeriod = 20 * time.Second
-		writeWait  = 10 * time.Second
-	)
-
-	idleTimeoutMin := 0
-	if h.settings != nil {
-		idleTimeoutMin = h.settings.GetInt("terminal.idle_timeout_min")
-	}
-
-	var lastActivity atomic.Int64
-	lastActivity.Store(time.Now().Unix())
-
-	var wsMu sync.Mutex
-	writeWS := func(msgType int, data []byte) error {
-		wsMu.Lock()
-		defer wsMu.Unlock()
-		_ = ws.SetWriteDeadline(time.Now().Add(writeWait))
-		return ws.WriteMessage(msgType, data)
-	}
+	pump := h.newTerminalPump(ws, "machine_terminal", func() {
+		_ = remote.Close()
+	}, nil)
+	defer pump.cleanup()
 
 	// remoteMu serialises everything that writes to the far end: the
 	// user's keystrokes and the receiver's own protocol frames travel on
@@ -275,65 +269,11 @@ func (h *Handler) pumpMachineTerminal(ws *websocket.Conn, machine *sshmachines.M
 	// machine answers with a reason instead of vanishing. Its tap costs
 	// one atomic load per chunk while nothing is armed, which is the
 	// common case, and the terminal behaves exactly as it did before.
-	gate := newZmodemGate(h, machine, writeWS, &lockedWriter{mu: remoteMu, w: remote})
+	gate := newZmodemGate(h, machine, pump.writeWS, &lockedWriter{mu: remoteMu, w: remote})
 	defer gate.abort()
 
-	done := make(chan struct{})
-	var closeOnce sync.Once
-	cleanup := func() {
-		closeOnce.Do(func() {
-			close(done)
-			_ = remote.Close()
-			_ = ws.Close()
-		})
-	}
-	defer cleanup()
-
-	// Idle timeout watcher (same semantics as HostTerminal: 0 = never).
-	if idleTimeoutMin > 0 {
-		go func() {
-			defer safego.Recover("machine_terminal_idle_checker")
-			ticker := time.NewTicker(30 * time.Second)
-			defer ticker.Stop()
-			maxIdle := time.Duration(idleTimeoutMin) * time.Minute
-			for {
-				select {
-				case <-ticker.C:
-					if time.Since(time.Unix(lastActivity.Load(), 0)) > maxIdle {
-						_ = writeWS(websocket.TextMessage, []byte("\r\n[Session closed due to inactivity timeout]\r\n"))
-						cleanup()
-						return
-					}
-				case <-done:
-					return
-				}
-			}
-		}()
-	}
-
-	// Ping ticker keeps the WebSocket alive through proxies.
-	go func() {
-		defer safego.Recover("machine_terminal_ping")
-		ticker := time.NewTicker(pingPeriod)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ticker.C:
-				wsMu.Lock()
-				_ = ws.SetWriteDeadline(time.Now().Add(writeWait))
-				err := ws.WriteControl(websocket.PingMessage, []byte{}, time.Now().Add(writeWait))
-				wsMu.Unlock()
-				if err != nil {
-					cleanup()
-					return
-				}
-			case <-done:
-				return
-			}
-		}
-	}()
-
 	errc := make(chan error, 3)
+	pump.start(errc)
 
 	// remote → websocket (binary frames). The gate is transparent unless
 	// a ZMODEM session owns the stream, so an SSH machine (nil gate) and
@@ -350,12 +290,12 @@ func (h *Handler) pumpMachineTerminal(ws *websocket.Conn, machine *sshmachines.M
 			if n == 0 {
 				continue
 			}
-			lastActivity.Store(time.Now().Unix())
+			pump.touch()
 			out := gate.feed(buf[:n])
 			if len(out) == 0 {
 				continue
 			}
-			if err := writeWS(websocket.BinaryMessage, out); err != nil {
+			if err := pump.writeWS(websocket.BinaryMessage, out); err != nil {
 				errc <- err
 				return
 			}
@@ -372,7 +312,7 @@ func (h *Handler) pumpMachineTerminal(ws *websocket.Conn, machine *sshmachines.M
 				errc <- err
 				return
 			}
-			lastActivity.Store(time.Now().Unix())
+			pump.touch()
 			if frame, ok := machineControlFrame(msg); ok {
 				switch frame.Type {
 				case "resize":
@@ -398,8 +338,7 @@ func (h *Handler) pumpMachineTerminal(ws *websocket.Conn, machine *sshmachines.M
 	}()
 
 	slog.Info("machine_terminal_connected", "machine", machine.Name, "protocol", machine.Protocol)
-	<-errc
-	cleanup()
+	pump.finish(errc)
 	slog.Info("machine_terminal_disconnected", "machine", machine.Name)
 	if h.audit != nil {
 		h.audit.Log(auditFor(r, "ssh_machine.terminal.disconnect", "machine:"+machine.ID, map[string]interface{}{
