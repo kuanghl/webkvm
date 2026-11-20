@@ -1,6 +1,7 @@
 package sshmachines
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -395,4 +396,51 @@ func TestCredentialRequiredForTheChosenAuthType(t *testing.T) {
 	if _, err := s.Create(nosecret); err == nil || !strings.Contains(err.Error(), "password is required") {
 		t.Errorf("Create without any secret object: err = %v", err)
 	}
+}
+
+// The built-in card's non-disclosure invariants are set-driven, not
+// literal-driven: whatever ids live in builtinIDs must be excluded from
+// raw listings, refused by Delete, and persisted with the Builtin flag
+// re-derived on every save. A second built-in card therefore inherits
+// the invariants from the set instead of needing every call site fixed.
+func TestBuiltinInvariantsFollowTheSet(t *testing.T) {
+	dir := t.TempDir()
+	s := NewStore(filepath.Join(dir, "ssh-machines.json"), filepath.Join(dir, "ssh-machine-secrets.json"))
+
+	s.mu.Lock()
+	for id := range builtinIDs {
+		s.machines[id] = &Machine{ID: id, Name: "card-" + id, Protocol: ProtocolLocal}
+	}
+	s.mu.Unlock()
+
+	for id := range builtinIDs {
+		for _, m := range s.List() {
+			if m.ID == id {
+				t.Fatalf("List() published built-in %q", id)
+			}
+		}
+		if err := s.Delete(id); !errors.Is(err, ErrBuiltinMachine) {
+			t.Fatalf("Delete(%q) = %v, want ErrBuiltinMachine", id, err)
+		}
+	}
+
+	// Save re-derives the flag from the set, even over a record that
+	// persisted without it.
+	s.mu.Lock()
+	for id := range builtinIDs {
+		s.machines[id].Builtin = false
+		if err := s.saveLocked(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.mu.Unlock()
+
+	s2 := NewStore(filepath.Join(dir, "ssh-machines.json"), filepath.Join(dir, "ssh-machine-secrets.json"))
+	s2.mu.Lock()
+	for id := range builtinIDs {
+		if m, ok := s2.machines[id]; !ok || !m.Builtin {
+			t.Fatalf("reloaded record for %q: builtin flag not re-derived from the set", id)
+		}
+	}
+	s2.mu.Unlock()
 }

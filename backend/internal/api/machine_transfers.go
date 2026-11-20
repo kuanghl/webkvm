@@ -159,7 +159,7 @@ func sftpStatEntries(client sftpStatter, paths []string) []map[string]any {
 // destinations) and the cancel/remove buttons drive a root read/write
 // of the host disk for any console account.
 func hostJobGate(w http.ResponseWriter, r *http.Request, job *sshmachines.Transfer) bool {
-	if job.MachineID != sshmachines.HostMachineID && job.DstMachineID != sshmachines.HostMachineID {
+	if !sshmachines.IsBuiltin(job.MachineID) && !sshmachines.IsBuiltin(job.DstMachineID) {
 		return false
 	}
 	if requestIsAdmin(r) {
@@ -194,7 +194,7 @@ func (h *Handler) MachineTransfersAll(w http.ResponseWriter, r *http.Request) {
 		for _, j := range jobs {
 			src, _ := j["machine_id"].(string)
 			dst, _ := j["dst_machine_id"].(string)
-			if src == sshmachines.HostMachineID || dst == sshmachines.HostMachineID {
+			if sshmachines.IsBuiltin(src) || sshmachines.IsBuiltin(dst) {
 				continue
 			}
 			kept = append(kept, j)

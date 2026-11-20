@@ -46,7 +46,7 @@ import (
 // their own request would read as a bug.
 // Returns true when the request was answered (caller must return).
 func (h *Handler) rejectBuiltin(w http.ResponseWriter, r *http.Request, id string) bool {
-	if id != sshmachines.HostMachineID {
+	if !sshmachines.IsBuiltin(id) {
 		return false
 	}
 	if requestIsAdmin(r) {
@@ -71,7 +71,7 @@ func requestIsAdmin(r *http.Request) bool {
 // A refusal answers 404, the same as any unknown id: a 403 would confirm
 // the record exists. Returns true when the request was answered.
 func gateHostCard(w http.ResponseWriter, r *http.Request, id string) bool {
-	if id != sshmachines.HostMachineID || requestIsAdmin(r) {
+	if !sshmachines.IsBuiltin(id) || requestIsAdmin(r) {
 		return false
 	}
 	jsonErr(w, http.StatusNotFound, "machine not found")
@@ -108,13 +108,14 @@ func (h *Handler) ListMachines(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) GetMachine(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
-	if id == sshmachines.HostMachineID {
+	if sshmachines.IsBuiltin(id) {
 		if !requestIsAdmin(r) {
-			// Same 404 as any missing id: do not disclose the
+			// Same 404 as any missing id: do not disclose a
 			// built-in record's existence to non-admins.
 			jsonErr(w, http.StatusNotFound, "machine not found")
 			return
 		}
+		// The host card's serving path (the only built-in today).
 		jsonResp(w, http.StatusOK, h.machines.HostMachine())
 		return
 	}

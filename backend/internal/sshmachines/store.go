@@ -41,6 +41,19 @@ const (
 // HostMachineID is the stable id of the built-in local machine.
 const HostMachineID = "host"
 
+// builtinIDs is the set of built-in (non-dialable) machine ids. It is
+// modelled as a set — not re-derived from one constant at every call
+// site — so the non-disclosure invariants below (list exclusion,
+// create/delete refusal, admin-only serving) keep holding for a second
+// built-in card without hunting every literal down. Serving branches
+// that are the host card's own API surface (UpdateHost, the local SFTP
+// dial, the host terminal) deliberately keep comparing against
+// HostMachineID itself.
+var builtinIDs = map[string]bool{HostMachineID: true}
+
+// IsBuiltin reports whether id belongs to a built-in machine.
+func IsBuiltin(id string) bool { return builtinIDs[id] }
+
 var knownProtocols = map[string]bool{
 	ProtocolSSH:    true,
 	ProtocolTelnet: true,
@@ -459,7 +472,7 @@ func (s *Store) saveLocked() error {
 		// Exactly one record may persist as built-in: the host card's
 		// saved account (UpdateHost). User-created machines must never
 		// claim the flag.
-		cp.Builtin = m.ID == HostMachineID
+		cp.Builtin = IsBuiltin(m.ID)
 		list = append(list, &cp)
 	}
 	sort.Slice(list, func(i, j int) bool {
@@ -542,7 +555,7 @@ func (s *Store) List() []*Machine {
 	s.mu.Lock()
 	out := make([]*Machine, 0, len(s.machines))
 	for _, m := range s.machines {
-		if m.ID == HostMachineID {
+		if IsBuiltin(m.ID) {
 			// The host card has its own serving path (HostMachine,
 			// admin-only at the API layer); a raw store listing would
 			// hand it to every reader.
@@ -609,7 +622,7 @@ func (s *Store) Create(req CreateRequest) (*Machine, error) {
 	// the way VMs are, so a duplicate would be a footgun. The host card
 	// is not a name the operator chose, so it does not claim one.
 	for _, m := range s.machines {
-		if m.ID == HostMachineID {
+		if IsBuiltin(m.ID) {
 			continue
 		}
 		if m.Name == strings.TrimSpace(req.Name) {
@@ -697,7 +710,7 @@ func (s *Store) Update(id string, req CreateRequest) (*Machine, error) {
 	// Renaming into an existing name is refused. The host card is not a
 	// name the operator chose, so it does not block a rename.
 	for _, other := range s.machines {
-		if other.ID != id && other.ID != HostMachineID && other.Name == m.Name {
+		if other.ID != id && !IsBuiltin(other.ID) && other.Name == m.Name {
 			s.mu.Unlock()
 			return nil, fmt.Errorf("a machine named %q already exists", m.Name)
 		}
@@ -778,7 +791,7 @@ func (s *Store) rollbackMachine(id string) {
 func (s *Store) Delete(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if id == HostMachineID {
+	if IsBuiltin(id) {
 		return ErrBuiltinMachine
 	}
 	if _, ok := s.machines[id]; !ok {

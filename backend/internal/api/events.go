@@ -98,10 +98,10 @@ func (h *Handler) EventsSSE(w http.ResponseWriter, r *http.Request) {
 			// the admin's host-disk paths on transfer.progress frames.
 			if e.Type == "transfer.progress" && !requestIsAdmin(r) {
 				if data, _ := e.Data.(map[string]any); data != nil {
-					if id, _ := data["machine_id"].(string); id == sshmachines.HostMachineID {
+					if id, _ := data["machine_id"].(string); sshmachines.IsBuiltin(id) {
 						continue
 					}
-					if id, _ := data["dst_machine_id"].(string); id == sshmachines.HostMachineID {
+					if id, _ := data["dst_machine_id"].(string); sshmachines.IsBuiltin(id) {
 						continue
 					}
 				}

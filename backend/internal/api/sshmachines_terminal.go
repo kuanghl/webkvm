@@ -55,7 +55,7 @@ type machineRemoteTerminal interface {
 
 func (h *Handler) MachineTerminal(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
-	if id == sshmachines.HostMachineID {
+	if sshmachines.IsBuiltin(id) {
 		// The host's own shell is served by /api/host/terminal (the
 		// SPA switches TerminalPanel mode for the built-in card). Same
 		// split as rejectBuiltin: non-admins cannot tell the card from
