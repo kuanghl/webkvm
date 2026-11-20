@@ -988,7 +988,14 @@ func main() {
 	if oc, err := oidc.FromEnv(); err != nil {
 		logger.Warn("oidc_config_invalid", "err", err)
 	} else if oc.Enabled {
-		client, err := oidc.New(context.Background(), oc, []byte(cfg.JWTSecret))
+		// Discovery talks to the IdP over the network. Bound it so a
+		// blackholed or slow issuer cannot hold the listener back: 10 s
+		// covers the two serial GETs (issuer + configuration) with
+		// headroom, and on failure SSO simply stays off (local login
+		// keeps working unless lockdown is configured).
+		discoverCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		client, err := oidc.New(discoverCtx, oc, []byte(cfg.JWTSecret))
+		cancel()
 		if err != nil {
 			logger.Error("oidc_init_failed", "err", err)
 		} else {

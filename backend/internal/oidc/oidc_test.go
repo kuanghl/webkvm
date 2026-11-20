@@ -39,6 +39,36 @@ func TestStateRoundTrip(t *testing.T) {
 	}
 }
 
+// A blackholed IdP must not hold startup hostage: discovery has to
+// abort on the context deadline, not wait out the client's 15 s timeout.
+func TestNewHonorsContextDeadline(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Stall until the client gives up: the request must be canceled
+		// by the context deadline, never answered.
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	cfg := Config{
+		Enabled:      true,
+		Issuer:       srv.URL,
+		ClientID:     "webkvm",
+		ClientSecret: "secret",
+		RedirectURL:  srv.URL + "/api/auth/oidc/callback",
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	_, err := New(ctx, cfg, []byte("0123456789abcdef0123456789abcdef"))
+	if err == nil {
+		t.Fatal("New succeeded against a stalled issuer")
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("New took %v, want bounded by the 300 ms ctx deadline", elapsed)
+	}
+}
+
 func TestClientDiscoveryAuthURLAndCodeExchange(t *testing.T) {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {

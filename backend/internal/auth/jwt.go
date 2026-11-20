@@ -300,6 +300,13 @@ func (m *Manager) Middleware(next http.Handler) http.Handler {
 		// UUID in the URL).
 		if path == "/api/auth/login" || path == "/api/auth/login/2fa" ||
 			path == "/api/auth/webauthn/login/begin" || path == "/api/auth/webauthn/login/finish" ||
+			// The OIDC/SSO entrypoints serve users who by definition do
+			// not have a session yet (same reason /api/auth/login is
+			// public): status renders the login screen, login starts the
+			// IdP redirect, and callback is guarded by a signed, 5-minute,
+			// single-use state token plus nonce/PKCE verification.
+			path == "/api/auth/oidc/status" || path == "/api/auth/oidc/login" ||
+			path == "/api/auth/oidc/callback" ||
 			path == "/api/health" ||
 			path == "/metrics" || path == "/api/metrics/prometheus" ||
 			path == "/api/metrics/grafana-dashboard" || path == "/api/metrics/alert-rules" ||
