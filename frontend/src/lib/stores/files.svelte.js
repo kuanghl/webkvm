@@ -13,7 +13,8 @@ import { api } from './auth.svelte.js';
 import { events } from './events.svelte.js';
 import { safeStorage } from '$lib/utils/storage.js';
 import { openAttachment } from '$lib/utils/attachment.js';
-import { isTerminalStatus, carriesFiles } from '$lib/utils/fileTransfer.js';
+import { carriesFiles } from '$lib/utils/machineProtocols.js';
+import { JOB_STATUS, isTerminalStatus, parseTransferRow } from '$lib/utils/jobContract.js';
 
 const NS = 'webkvm.files.';
 const clamp = (n, lo, hi) => Math.min(hi, Math.max(lo, n));
@@ -105,19 +106,22 @@ class FilesStore {
     }
   }
 
-  /** Snapshot-shaped job (POST/GET response) — replaces the record. */
+  /** Snapshot- or frame-shaped job — upserts under its id. */
   upsert(job) {
-    if (!job?.id) return job;
+    // Frames key the record under job_id; snapshots carry id. parseTransferRow
+    // unifies both and flags an unknown status once, loudly.
+    const row = parseTransferRow(job);
+    if (!row) return null;
     // The user deleted this row: a frame in flight or a resync that
     // still carries it must not bring it back.
-    if (this.removed.has(job.id)) return null;
-    const prev = this.jobs.get(job.id);
+    if (this.removed.has(row.id)) return null;
+    const prev = this.jobs.get(row.id);
     // A finished job never walks back to running: the list refresh and a
     // late SSE frame race, and "done → running" would un-cancel a row.
-    if (prev && isTerminalStatus(prev.status) && !isTerminalStatus(job.status)) return prev;
-    const next = mergeKnown(prev, normalizeRates(job));
-    this.jobs.set(job.id, next);
-    if (next.status === 'done') this.deliver(next);
+    if (prev && isTerminalStatus(prev.status) && !isTerminalStatus(row.status)) return prev;
+    const next = mergeKnown(prev, normalizeRates(row));
+    this.jobs.set(row.id, next);
+    if (next.status === JOB_STATUS.DONE) this.deliver(next);
     else if (isTerminalStatus(next.status)) this._toSave.delete(next.id);
     return next;
   }
@@ -138,10 +142,9 @@ class FilesStore {
     openAttachment(api.machineTransferResultUrl(job.machine_id, job.id));
   }
 
-  /** Progress frame: `job_id` keys the record, and it carries no error text. */
+  /** Progress frame: `job_id` keys the record (upsert maps it to id). */
   applyEvent(d) {
-    if (!d?.job_id) return;
-    this.upsert({ ...d, id: d.job_id });
+    this.upsert(d);
   }
 
   /** One request for every machine's queue (the sidebar). */
@@ -160,15 +163,18 @@ class FilesStore {
   }
 
   /**
-   * Drop rows the server no longer reports. The server caps its own list
-   * (50 rows, running jobs excluded), so forgetting the rest is exactly
-   * what keeps a finished job from haunting the queue forever.
+   * Drop rows the server no longer reports. The server caps its list
+   * (200 rows by default) and includes live jobs in it, so "absent from
+   * the list" is only a true death sentence for rows that already
+   * finished: a running or paused job past the cap still holds its
+   * lease and must survive until it actually ends. Forgetting terminal
+   * rows is what keeps a finished job from haunting the queue forever.
    */
   prune(alive) {
     const keep = new Set(alive.map((j) => j.id));
     for (const id of [...this.jobs.keys()]) {
       const job = this.jobs.get(id);
-      if (!keep.has(id) && job?.status !== 'running') {
+      if (!keep.has(id) && isTerminalStatus(job?.status)) {
         this.jobs.delete(id);
         this._toSave.delete(id);
       }

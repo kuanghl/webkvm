@@ -16,6 +16,7 @@
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import { api } from '$lib/stores/auth.svelte.js';
 import { PAGE_SIZE, dirOf, sortEntries, typeAheadIndex } from '$lib/utils/fileTransfer.js';
+import { hostKeyOf } from '../hostKey.js';
 
 const TYPEAHEAD_MS = 600;
 
@@ -305,17 +306,4 @@ export function messageOf(e) {
   return e?.message ? String(e.message) : String(e);
 }
 
-/**
- * The host-key fields of a 409, or null for any other failure. A changed
- * key is the same dialog with a "re-pin" wording, so it travels here too.
- */
-export function hostKeyOf(e) {
-  const d = e?.data || {};
-  if (e?.status !== 409 || (d.error !== 'hostkey_untrusted' && d.error !== 'hostkey_changed'))
-    return null;
-  return {
-    presented: d.fingerprint || '',
-    pinned: d.pinned || '',
-    changed: d.error === 'hostkey_changed',
-  };
-}
+

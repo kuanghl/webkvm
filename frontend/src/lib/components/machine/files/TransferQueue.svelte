@@ -22,7 +22,8 @@
   import ProgressBar from '$lib/components/ProgressBar.svelte';
   import Spinner from '$lib/components/Spinner.svelte';
   import { formatBytes, formatETA, formatRate } from '$lib/utils/format.js';
-  import { jobFileCount, jobPercent, isTerminalStatus } from '$lib/utils/fileTransfer.js';
+  import { jobFileCount, isTerminalStatus } from '$lib/utils/jobContract.js';
+  import { jobPercent } from '$lib/utils/fileTransfer.js';
   import { files } from '$lib/stores/files.svelte.js';
   import { saveJobResult } from './fileActions.js';
   import { toast } from '$lib/components/ui/toast';

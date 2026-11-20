@@ -10,10 +10,6 @@
   import { onMount } from 'svelte';
   import {
     Server,
-    Terminal,
-    Cable,
-    Wifi,
-    Monitor,
     Plus,
     RefreshCw,
     Loader2,
@@ -28,6 +24,13 @@
   import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
   import CardGridSkeleton from '$lib/components/CardGridSkeleton.svelte';
   import HostKeyDialog from '$lib/components/machine/HostKeyDialog.svelte';
+  import { hostKeyOf } from '$lib/components/machine/hostKey.js';
+  import {
+    PROTOCOL_VALUES,
+    protocolIcon,
+    protocolLabel,
+    targetLabel,
+  } from '$lib/utils/machineProtocols.js';
   import { api, auth } from '$lib/stores/auth.svelte.js';
   import { navigate } from '$lib/router.svelte.js';
   import { toast } from '$lib/components/ui/toast';
@@ -56,24 +59,9 @@
   let deletePending = $state(null); // machine being deleted
   let deleting = $state(false);
 
-  const PROTOCOL_ICONS = {
-    ssh: Server,
-    telnet: Terminal,
-    serial: Cable,
-    mosh: Wifi,
-    local: Monitor,
-  };
-  function protocolLabel(p) {
-    return (
-      {
-        ssh: t('machines.protocolSsh'),
-        telnet: t('machines.protocolTelnet'),
-        serial: t('machines.protocolSerial'),
-        mosh: t('machines.protocolMosh'),
-        local: t('machines.protocolLocal'),
-      }[p] || p
-    );
-  }
+  // Icons, labels and target display come from the protocol registry
+  // ($lib/utils/machineProtocols.js) — the one place that knows the
+  // protocol names.
 
   const stats = $derived.by(() => ({
     total: machines.length,
@@ -101,11 +89,6 @@
     }
     return out;
   });
-
-  function targetLabel(m) {
-    if (m.protocol === 'serial') return m.host;
-    return m.port ? `${m.host}:${m.port}` : m.host;
-  }
 
   async function load() {
     try {
@@ -150,22 +133,27 @@
             ? `${t('machines.testConnected')} (${t('machines.testLatency', { ms: res.latency_ms })})`
             : t('machines.testConnected')
         );
-      } else if (res.status === 'hostkey_untrusted' || res.status === 'hostkey_changed') {
-        hkMachine = m;
-        hkPresented = res.fingerprint || '';
-        hkPinned = res.pinned || '';
-        hkOpen = true;
       } else {
-        toast.error(res.message || res.status || 'test failed');
+        // A host-key challenge (untrusted or changed) opens the trust
+        // dialog; anything else is a plain failure.
+        const hk = hostKeyOf(res, m.host_key);
+        if (hk) {
+          hkMachine = m;
+          hkPresented = hk.presented;
+          hkPinned = hk.pinned;
+          hkOpen = true;
+        } else {
+          toast.error(res.message || res.status || 'test failed');
+        }
       }
     } catch (e) {
       // 409 (hostkey_changed) and 501 (mosh) arrive as thrown ApiErrors
       // whose data is the machine-readable body.
-      const d = e.data || {};
-      if (d.status === 'hostkey_untrusted' || d.status === 'hostkey_changed') {
+      const hk = hostKeyOf(e, m.host_key);
+      if (hk) {
         hkMachine = m;
-        hkPresented = d.fingerprint || '';
-        hkPinned = d.pinned || m.host_key || '';
+        hkPresented = hk.presented;
+        hkPinned = hk.pinned;
         hkOpen = true;
       } else {
         toast.error(e.message);
@@ -282,11 +270,9 @@
       </div>
       <select bind:value={protocolFilter} class="input w-40" aria-label={t('machines.protocol')}>
         <option value="all">{t('machines.allProtocols')}</option>
-        <option value="ssh">{t('machines.protocolSsh')}</option>
-        <option value="telnet">{t('machines.protocolTelnet')}</option>
-        <option value="serial">{t('machines.protocolSerial')}</option>
-        <option value="local">{t('machines.protocolLocal')}</option>
-        <option value="mosh">{t('machines.protocolMosh')}</option>
+        {#each PROTOCOL_VALUES as p (p)}
+          <option value={p}>{protocolLabel(p, t)}</option>
+        {/each}
       </select>
     </div>
 
@@ -295,7 +281,7 @@
     {:else}
       <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3.5">
         {#each filtered as m (m.id)}
-          {@const PIcon = PROTOCOL_ICONS[m.protocol] || Server}
+          {@const PIcon = protocolIcon(m.protocol, Server)}
           {@const needsTrust = m.protocol === 'ssh' && !m.host_key}
           {@const mosh = m.protocol === 'mosh'}
           <div
@@ -408,7 +394,7 @@
                   class="inline-flex items-center gap-1 text-[10px] uppercase tracking-wider px-1.5 py-0.5 rounded bg-muted border border-border text-muted-foreground"
                 >
                   <PIcon class="w-3 h-3" />
-                  {protocolLabel(m.protocol)}
+                  {protocolLabel(m.protocol, t)}
                 </span>
                 {#if m.builtin}
                   <span

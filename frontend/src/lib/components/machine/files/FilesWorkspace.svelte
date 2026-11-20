@@ -12,7 +12,8 @@
   import { t } from '$lib/i18n.svelte.js';
   import { toast } from '$lib/components/ui/toast';
   import { files } from '$lib/stores/files.svelte.js';
-  import { dirOf, entriesFromPayload, isTerminalStatus } from '$lib/utils/fileTransfer.js';
+  import { dirOf, entriesFromPayload } from '$lib/utils/fileTransfer.js';
+  import { isTerminalStatus } from '$lib/utils/jobContract.js';
   import { copyEntries, destDirOf } from './fileActions.js';
   import { messageOf, Pane } from './paneModel.svelte.js';
   import FilePane from './FilePane.svelte';

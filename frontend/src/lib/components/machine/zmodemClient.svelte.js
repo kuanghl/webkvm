@@ -19,6 +19,7 @@ import { api } from '$lib/stores/auth.svelte.js';
 import { files } from '$lib/stores/files.svelte.js';
 import { t } from '$lib/i18n.svelte.js';
 import { formatBytes } from '$lib/utils/format.js';
+import { openAttachment } from '$lib/utils/attachment.js';
 
 // Matches sshmachines.MaxStagedBatch: one rz batch, because every file
 // costs a handshake of its own on a stop-and-wait line.
@@ -309,12 +310,6 @@ export class ZmodemClient {
     if (!this.machineId || !this.job) return;
     const url = api.machineTransferResultUrl(this.machineId, this.job);
     const flat = names.length === 1 ? names[0].split('/').pop() : '';
-    const link = document.createElement('a');
-    link.href = url;
-    link.rel = 'noopener';
-    if (flat) link.download = flat;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
+    openAttachment(url, flat);
   }
 }

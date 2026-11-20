@@ -1,6 +1,7 @@
 <script>
   import { onMount, onDestroy } from 'svelte';
   import { api } from '$lib/stores/auth.svelte.js';
+  import { zmodemSupported } from '$lib/utils/machineProtocols.js';
   import {
     Maximize2,
     Minimize2,
@@ -77,9 +78,7 @@
   $effect(() => {
     zmodem.machineId = machineId || '';
   });
-  const zmodemAvailable = $derived(
-    mode === 'machine' && (machineProtocol === 'telnet' || machineProtocol === 'serial')
-  );
+  const zmodemAvailable = $derived(mode === 'machine' && zmodemSupported(machineProtocol));
 
   // Synced reactive preferences from central store
   const currentThemeId = $derived(terminalSettings.theme);

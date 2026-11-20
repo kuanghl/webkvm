@@ -25,10 +25,6 @@
   import TerminalPanel from '$lib/components/TerminalPanel.svelte';
   import {
     Server,
-    Terminal,
-    Cable,
-    Wifi,
-    Monitor,
     ArrowLeft,
     PlugZap,
     Trash2,
@@ -40,7 +36,15 @@
   import { getRoute, navigate } from '$lib/router.svelte.js';
   import { toast } from '$lib/components/ui/toast';
   import { t } from '$lib/i18n.svelte.js';
-  import { carriesFiles } from '$lib/utils/fileTransfer.js';
+  import {
+    CREATABLE_PROTOCOLS,
+    carriesFiles,
+    defaultPortFor,
+    protocolIcon,
+    protocolLabel,
+    targetLabel,
+  } from '$lib/utils/machineProtocols.js';
+  import { hostKeyOf } from '$lib/components/machine/hostKey.js';
 
   // App.svelte pins machineId="host" for the persistent built-in host
   // terminal instance; every other visit resolves it from the route.
@@ -81,19 +85,6 @@
       ...(settingsVisible ? [{ id: 'settings', label: t('machines.settings') }] : []),
     ].filter(Boolean)
   );
-
-  const PROTOCOL_ICONS = {
-    ssh: Server,
-    telnet: Terminal,
-    serial: Cable,
-    mosh: Wifi,
-    local: Monitor,
-  };
-
-  function targetLabel(m) {
-    if (m.protocol === 'serial') return m.host;
-    return m.port ? `${m.host}:${m.port}` : m.host;
-  }
 
   // Key-fragment for the dynamic t() lookups below: a record without
   // protocol/auth_type must not blank the page on .charAt of undefined.
@@ -151,22 +142,25 @@
             ? `${t('machines.testConnected')} (${t('machines.testLatency', { ms: res.latency_ms })})`
             : t('machines.testConnected')
         );
-      } else if (res.status === 'hostkey_untrusted' || res.status === 'hostkey_changed') {
-        hkPresented = res.fingerprint || '';
-        hkPinned = res.pinned || machine.host_key || '';
-        hkOpen = true;
       } else if (res.status === 'no_credentials') {
         toast.warning(t('machines.hostTestNoCreds'));
       } else if (res.status === 'auth_failed') {
         toast.error(t('machines.hostTestAuthFailed'));
       } else {
-        toast.error(res.message || res.status || 'test failed');
+        const hk = hostKeyOf(res, machine.host_key);
+        if (hk) {
+          hkPresented = hk.presented;
+          hkPinned = hk.pinned;
+          hkOpen = true;
+        } else {
+          toast.error(res.message || res.status || 'test failed');
+        }
       }
     } catch (e) {
-      const d = e.data || {};
-      if (d.status === 'hostkey_untrusted' || d.status === 'hostkey_changed') {
-        hkPresented = d.fingerprint || '';
-        hkPinned = d.pinned || machine.host_key || '';
+      const hk = hostKeyOf(e, machine.host_key);
+      if (hk) {
+        hkPresented = hk.presented;
+        hkPinned = hk.pinned;
         hkOpen = true;
       } else {
         toast.error(e.message);
@@ -228,7 +222,6 @@
 
   // ---- settings ----
   const BAUD_RATES = [1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200];
-  const DEFAULT_PORTS = { ssh: 22, telnet: 23, mosh: 6000 };
 
   // Credentials are never returned by the API; blank fields mean
   // "keep the current value" (the backend treats an all-empty secret
@@ -283,13 +276,12 @@
 
   function switchProtocol(p) {
     f.protocol = p;
-    if (p === 'serial') {
-      f.port = '115200';
-      f.authType = 'none';
-    } else if (DEFAULT_PORTS[p]) {
-      f.port = String(DEFAULT_PORTS[p]);
-    }
-    if (p === 'ssh' && f.authType === 'none') f.authType = 'password';
+    // Re-seed the port field with the protocol's default (registry) — a
+    // stale 115200 baud left over from a serial machine would 400 as a port.
+    const def = defaultPortFor(p);
+    if (def) f.port = def;
+    if (p === 'serial') f.authType = 'none';
+    else if (p === 'ssh' && f.authType === 'none') f.authType = 'password';
   }
 
   async function saveSettings() {
@@ -346,7 +338,7 @@
       </Button>
     </div>
   {:else if machine}
-    {@const PIcon = PROTOCOL_ICONS[machine.protocol] || Server}
+    {@const PIcon = protocolIcon(machine.protocol, Server)}
     {@const needsTrust = machine.protocol === 'ssh' && !machine.host_key}
     <div class="flex flex-wrap items-center justify-between gap-3 mb-6">
       <div class="flex items-center gap-3 flex-wrap min-w-0 flex-1">
@@ -725,10 +717,9 @@
                     class="input w-full"
                     onchange={() => switchProtocol(f.protocol)}
                   >
-                    <option value="ssh">{t('machines.protocolSsh')}</option>
-                    <option value="telnet">{t('machines.protocolTelnet')}</option>
-                    <option value="serial">{t('machines.protocolSerial')}</option>
-                    <option value="mosh">{t('machines.protocolMosh')}</option>
+                    {#each CREATABLE_PROTOCOLS as p (p)}
+                      <option value={p}>{protocolLabel(p, t)}</option>
+                    {/each}
                   </select>
                 </div>
               </div>

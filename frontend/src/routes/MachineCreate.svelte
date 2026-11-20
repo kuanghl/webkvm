@@ -14,19 +14,18 @@
   import { Label } from '$lib/components/ui/label';
   import Alert from '$lib/components/Alert.svelte';
   import { Loader2, ArrowLeft, Save } from '@lucide/svelte';
+  import { CREATABLE_PROTOCOLS, defaultPortFor, protocolLabel } from '$lib/utils/machineProtocols.js';
   import { api } from '$lib/stores/auth.svelte.js';
   import { navigate } from '$lib/router.svelte.js';
   import { toast } from '$lib/components/ui/toast';
   import { t } from '$lib/i18n.svelte.js';
 
-  const PROTOCOLS = ['ssh', 'telnet', 'serial', 'mosh'];
   const BAUD_RATES = [1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200];
-  const DEFAULT_PORTS = { ssh: 22, telnet: 23, mosh: 6000 };
 
   let name = $state('');
   let protocol = $state('ssh');
   let host = $state('');
-  let port = $state(String(DEFAULT_PORTS.ssh));
+  let port = $state(defaultPortFor('ssh'));
   let user = $state('');
   let authType = $state('password');
   let password = $state('');
@@ -43,13 +42,10 @@
 
   function switchProtocol(p) {
     protocol = p;
-    // Re-seed the port field with the protocol's default — a stale
-    // 115200 baud left over from a serial machine would 400 as a port.
-    if (p === 'serial') {
-      port = '115200';
-    } else if (DEFAULT_PORTS[p]) {
-      port = String(DEFAULT_PORTS[p]);
-    }
+    // Re-seed the port field with the protocol's default (registry) — a
+    // stale 115200 baud left over from a serial machine would 400 as a port.
+    const def = defaultPortFor(p);
+    if (def) port = def;
     if (p === 'serial') {
       authType = 'none';
     } else if (p === 'ssh' && authType === 'none') {
@@ -149,13 +145,8 @@
         <div class="space-y-1.5">
           <Label for="mc-protocol">{t('machines.protocol')}</Label>
           <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
-            {#each PROTOCOLS as p (p)}
-              {@const pLabel = {
-                ssh: t('machines.protocolSsh'),
-                telnet: t('machines.protocolTelnet'),
-                serial: t('machines.protocolSerial'),
-                mosh: t('machines.protocolMosh'),
-              }[p]}
+            {#each CREATABLE_PROTOCOLS as p (p)}
+              {@const pLabel = protocolLabel(p, t)}
               <button
                 type="button"
                 onclick={() => switchProtocol(p)}

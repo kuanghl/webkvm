@@ -12,28 +12,9 @@
 // the DOM in slices keeps first paint bounded.
 export const PAGE_SIZE = 500;
 
-/**
- * Whether a machine record has a browsable filesystem.
- *
- * This is the client half of `Machine.CarriesFiles()` on the server: an ssh
- * machine answers over SFTP, the built-in host card over an in-process
- * session, nothing else has a plane to list. Both halves have to agree, or
- * a tab opens on a route that answers 400.
- */
-export function carriesFiles(m) {
-  return !!m && (m.protocol === 'ssh' || (m.builtin === true && m.protocol === 'local'));
-}
-
 // Payload type for a drag that starts and ends inside the workspace (as
 // opposed to a drag from the operating system, which has no type at all).
 export const DRAG_TYPE = 'application/x-webkvm-file';
-
-const TERMINAL = new Set(['done', 'error', 'canceled']);
-
-/** A finished job must never be walked back to "running" by a late event. */
-export function isTerminalStatus(status) {
-  return TERMINAL.has(status);
-}
 
 export function joinPath(dir, name) {
   if (!dir || dir === '/') return '/' + name;
@@ -224,12 +205,6 @@ export function jobPercent(job) {
   const total = job.total || 0;
   if (!total) return null;
   return Math.max(0, Math.min(99, Math.round(((job.done || 0) / total) * 100)));
-}
-
-/** Rows for a tree job: `files_done / files_total`, single file = 1. */
-export function jobFileCount(job) {
-  const total = job?.files_total ?? 1;
-  return { done: job?.files_done ?? 0, total };
 }
 
 /**

@@ -2,14 +2,11 @@ import { describe, it, expect } from 'vitest';
 import {
   autoRename,
   basename,
-  carriesFiles,
   copyRequests,
   dirOf,
   dstPathsFor,
   existingOf,
   flattenDrop,
-  isTerminalStatus,
-  jobFileCount,
   jobPercent,
   joinPath,
   planDownload,
@@ -17,31 +14,6 @@ import {
   sortEntries,
   typeAheadIndex,
 } from './fileTransfer.js';
-
-describe('carriesFiles', () => {
-  it('matches the server: ssh machines and the host card, nothing else', () => {
-    expect(carriesFiles({ protocol: 'ssh' })).toBe(true);
-    expect(carriesFiles({ protocol: 'local', builtin: true })).toBe(true);
-    for (const p of ['telnet', 'serial', 'mosh']) {
-      expect(carriesFiles({ protocol: p })).toBe(false);
-    }
-    // A local record nobody registered is not the host card, and a
-    // builtin telnet/serial is not something the server will ever dial.
-    expect(carriesFiles({ protocol: 'local' })).toBe(false);
-    expect(carriesFiles({ protocol: 'serial', builtin: true })).toBe(false);
-    expect(carriesFiles(null)).toBe(false);
-    expect(carriesFiles({})).toBe(false);
-  });
-
-  it('is the filter the picker and the tab share', () => {
-    const rows = [
-      { id: 'a', protocol: 'ssh' },
-      { id: 'b', protocol: 'telnet' },
-      { id: 'host', protocol: 'local', builtin: true },
-    ];
-    expect(rows.filter(carriesFiles).map((r) => r.id)).toEqual(['a', 'host']);
-  });
-});
 
 describe('path helpers', () => {
   it('roots joins at the filesystem root', () => {
@@ -229,16 +201,6 @@ describe('queue math', () => {
     expect(jobPercent({ status: 'running', done: 50, total: 100 })).toBe(50);
     expect(jobPercent({ status: 'running', done: 100, total: 100 })).toBe(99);
     expect(jobPercent({ status: 'done', done: 3, total: 100 })).toBe(100);
-  });
-
-  it('treats a single-file job as one file', () => {
-    expect(jobFileCount({ files_done: 4, files_total: 20 })).toEqual({ done: 4, total: 20 });
-    expect(jobFileCount({ files_done: 0 })).toEqual({ done: 0, total: 1 });
-  });
-
-  it('recognises finished statuses', () => {
-    expect(['done', 'error', 'canceled'].map(isTerminalStatus)).toEqual([true, true, true]);
-    expect(isTerminalStatus('running')).toBe(false);
   });
 });
 

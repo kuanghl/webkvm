@@ -28,7 +28,8 @@
     previewEntry,
     uploadToPane,
   } from './fileActions.js';
-  import { hostKeyOf, messageOf } from './paneModel.svelte.js';
+  import { messageOf } from './paneModel.svelte.js';
+  import { hostKeyOf } from '../hostKey.js';
   import PaneToolbar from './PaneToolbar.svelte';
   import PathBreadcrumb from './PathBreadcrumb.svelte';
   import FileList from './FileList.svelte';
