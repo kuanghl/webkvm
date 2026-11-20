@@ -10,8 +10,6 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
-
-	"webkvm/internal/models"
 )
 
 // SettingsProvider is the small slice of the config store the auth
@@ -334,8 +332,11 @@ func (m *Manager) Middleware(next http.Handler) http.Handler {
 
 		// Embedded terminals (VM serial / host PTY) authenticate with
 		// short-lived single-use tickets minted by an authenticated API
-		// call — no long-lived credentials travel in URLs. The host PTY
-		// re-checks the role the ticket was issued with.
+		// call — no long-lived credentials travel in URLs. Role policy is
+		// NOT re-checked here: the restored X-Role below is enforced by
+		// the route group's own gate (e.g. /api/host/terminal sits under
+		// RequireAtLeast("admin")), and a second in-middleware encoding
+		// of per-endpoint roles would drift silently from the router.
 		if tk := r.URL.Query().Get("ticket"); tk != "" {
 			// A terminal ticket is scoped to terminal endpoints only. Without
 			// this check it authenticated ANY /api/* route for its 30s
@@ -348,10 +349,6 @@ func (m *Manager) Middleware(next http.Handler) http.Handler {
 			user, role, epoch, ok := ConsumeTicket(tk)
 			if !ok {
 				http.Error(w, `{"error":"invalid or expired ticket"}`, http.StatusUnauthorized)
-				return
-			}
-			if path == "/api/host/terminal" && role != string(models.RoleAdmin) {
-				http.Error(w, `{"error":"forbidden"}`, http.StatusForbidden)
 				return
 			}
 			// Downstream middlewares (RequireAtLeast) resolve identity
