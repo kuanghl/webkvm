@@ -188,3 +188,31 @@ func TestDeleteRefusesHostID(t *testing.T) {
 		t.Fatalf("Delete(unknown) = %v, want ErrNotFound", err)
 	}
 }
+
+// TestUpdateHostSecretsFailureRestoresTheCard mirrors the Update
+// compensation on the host card: an account the card claims but the
+// credentials file cannot hold must not outlive the failed write.
+func TestUpdateHostSecretsFailureRestoresTheCard(t *testing.T) {
+	dir := t.TempDir()
+	records := filepath.Join(dir, "ssh-machines.json")
+	secrets := filepath.Join(dir, "ssh-machine-secrets.json")
+	s := NewStore(records, secrets)
+
+	if _, err := s.UpdateHost(UpdateHostRequest{User: "root", AuthType: AuthPassword, Secret: &SecretInput{Password: "pw1"}}); err != nil {
+		t.Fatal(err)
+	}
+	// Break the credentials file (directory trick: works even as root).
+	if err := os.Remove(secrets); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(secrets, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := s.UpdateHost(UpdateHostRequest{User: "admin", AuthType: AuthPassword, Secret: &SecretInput{Password: "pw2"}}); err == nil {
+		t.Fatal("UpdateHost succeeded against an unwritable credentials file")
+	}
+	if got := s.HostMachine(); got.User != "root" || got.AuthType != AuthPassword {
+		t.Fatalf("the card was not restored after the credentials write failed: %+v", got)
+	}
+}

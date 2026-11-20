@@ -110,11 +110,15 @@ func (s *Store) UpdateHost(req UpdateHostRequest) (*Machine, error) {
 	switch {
 	case a == AuthPassword && req.Secret != nil:
 		if err := s.replaceSecret(HostMachineID, MachineSecret{Password: req.Secret.Password}); err != nil {
+			// The card already claims an account the disk does not
+			// back; restore what it served before this request.
+			s.rollbackMachine(HostMachineID, base)
 			return nil, fmt.Errorf("save secrets: %w", err)
 		}
 	case a == AuthNone:
 		// Manual login: clear whatever was stored.
 		if err := s.dropSecret(HostMachineID); err != nil {
+			s.rollbackMachine(HostMachineID, base)
 			return nil, fmt.Errorf("clear secrets: %w", err)
 		}
 	}

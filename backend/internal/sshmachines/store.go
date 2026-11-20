@@ -660,7 +660,7 @@ func (s *Store) Create(req CreateRequest) (*Machine, error) {
 			// Roll the record back: a machine whose credentials
 			// could not be stored is a half-created record the
 			// operator did not ask for.
-			s.rollbackMachine(m.ID)
+			s.rollbackMachine(m.ID, nil)
 			return nil, fmt.Errorf("save secrets: %w", err)
 		}
 	}
@@ -669,9 +669,12 @@ func (s *Store) Create(req CreateRequest) (*Machine, error) {
 
 // Update modifies an existing machine's record; req.Secret nil leaves the
 // credentials untouched, non-nil replaces them wholesale (clear = empty
-// fields). If the secrets write fails, the (already valid) record update
-// stands and the error is reported — rolling a rename back would lose
-// valid user input over an unrelated I/O failure.
+// fields). The record and the credentials are two independent writes, so
+// an update is all-or-nothing: if the credentials write (or its
+// post-write verification) fails, the record is restored to the state it
+// served before this request and the error is reported — a record that
+// claims new credentials the disk does not hold would fail every dial
+// with a confusing authentication error.
 func (s *Store) Update(id string, req CreateRequest) (*Machine, error) {
 	// An update without a secret object keeps the credential already on
 	// disk, and the new auth type still has to be satisfiable by it. The
@@ -725,6 +728,9 @@ func (s *Store) Update(id string, req CreateRequest) (*Machine, error) {
 
 	if req.Secret != nil {
 		if err := s.replaceSecret(id, req.Secret.toSecret()); err != nil {
+			// The record already claims the new credentials; put the
+			// previous one back so the two files cannot drift.
+			s.rollbackMachine(id, existing)
 			return nil, fmt.Errorf("save secrets: %w", err)
 		}
 	}
@@ -748,7 +754,20 @@ func (s *Store) replaceSecret(id string, sec MachineSecret) error {
 		return err
 	}
 	sm[id] = sec
-	return s.saveSecrets(sm)
+	if err := s.saveSecrets(sm); err != nil {
+		return err
+	}
+	// Post-write verification: the record file and the credentials file
+	// are two independent writes, so confirm the credential actually
+	// landed before the caller trusts the pair.
+	back, err := s.readSecrets()
+	if err != nil {
+		return err
+	}
+	if got, ok := back[id]; !ok || got != sec {
+		return fmt.Errorf("verify %s: credential for %s did not round-trip", s.secretsPath, id)
+	}
+	return nil
 }
 
 // dropSecret removes one machine's credentials. Same transaction rules
@@ -765,19 +784,38 @@ func (s *Store) dropSecret(id string) error {
 		return nil
 	}
 	delete(sm, id)
-	return s.saveSecrets(sm)
+	if err := s.saveSecrets(sm); err != nil {
+		return err
+	}
+	// Post-write verification, same rationale as replaceSecret.
+	back, err := s.readSecrets()
+	if err != nil {
+		return err
+	}
+	if _, ok := back[id]; ok {
+		return fmt.Errorf("verify %s: credential for %s still present after clear", s.secretsPath, id)
+	}
+	return nil
 }
 
-// rollbackMachine removes a record again (used when the secrets write
-// after a Create failed). Best effort; the failure is logged, not
-// propagated — the caller already has the root-cause error.
-func (s *Store) rollbackMachine(id string) {
+// rollbackMachine restores the record file to its pre-mutation state
+// after the credentials write that followed a Create/Update/UpdateHost
+// failed: prev nil removes the record (a create whose credentials could
+// not be stored is a half-created record the operator did not ask for),
+// prev non-nil puts the previous record back verbatim. Best effort; the
+// failure is logged, not propagated — the caller already has the
+// root-cause error.
+func (s *Store) rollbackMachine(id string, prev *Machine) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, ok := s.machines[id]; !ok {
-		return
+	if prev == nil {
+		if _, ok := s.machines[id]; !ok {
+			return
+		}
+		delete(s.machines, id)
+	} else {
+		s.machines[id] = prev
 	}
-	delete(s.machines, id)
 	if err := s.saveLocked(); err != nil {
 		slog.Error("ssh_machines_rollback_save_failed", "machine", id, "err", err)
 	}

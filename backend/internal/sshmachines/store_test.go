@@ -444,3 +444,68 @@ func TestBuiltinInvariantsFollowTheSet(t *testing.T) {
 	}
 	s2.mu.Unlock()
 }
+
+// TestUpdateSecretsFailureRestoresTheRecord pins the compensation: the
+// record file and the credentials file are two independent writes, and
+// an update whose credentials write fails must not leave a record that
+// claims credentials the disk does not hold.
+func TestUpdateSecretsFailureRestoresTheRecord(t *testing.T) {
+	dir := t.TempDir()
+	records := filepath.Join(dir, "ssh-machines.json")
+	secrets := filepath.Join(dir, "ssh-machine-secrets.json")
+
+	s := NewStore(records, secrets)
+	m, err := s.Create(sshReq("router"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Break the credentials file in a way that works even as root: a
+	// directory cannot be read as JSON nor renamed over, so every step
+	// of replaceSecret after the record write fails.
+	if err := os.Remove(secrets); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(secrets, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	req := sshReq("router-renamed")
+	req.Secret = &SecretInput{Password: "newpass"}
+	if _, err := s.Update(m.ID, req); err == nil {
+		t.Fatal("Update succeeded against an unwritable credentials file")
+	}
+	if got := s.List(); len(got) != 1 || got[0].ID != m.ID || got[0].Name != "router" {
+		t.Fatalf("the record was not restored after the credentials write failed: %+v", got)
+	}
+	data, err := os.ReadFile(records)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "router-renamed") {
+		t.Fatalf("the failed update left its name on disk:\n%s", data)
+	}
+}
+
+// TestCreateSecretsFailureStillRemovesTheRecord guards the create case
+// through the same shared helper: a machine whose credentials could not
+// be stored is removed, not left half-created.
+func TestCreateSecretsFailureStillRemovesTheRecord(t *testing.T) {
+	dir := t.TempDir()
+	records := filepath.Join(dir, "ssh-machines.json")
+	secrets := filepath.Join(dir, "ssh-machine-secrets.json")
+	if err := os.Mkdir(secrets, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	s := NewStore(records, secrets)
+	if _, err := s.Create(sshReq("router")); err == nil {
+		t.Fatal("Create succeeded against an unwritable credentials file")
+	}
+	if got := s.List(); len(got) != 0 {
+		t.Fatalf("half-created record survived: %+v", got)
+	}
+	if data, err := os.ReadFile(records); err == nil && strings.Contains(string(data), "router") {
+		t.Fatalf("the record file still names the failed machine:\n%s", data)
+	}
+}
