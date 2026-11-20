@@ -6,6 +6,13 @@ and [Semantic Versioning](https://semver.org/).
 
 Spanish version: [CHANGELOG.es.md](CHANGELOG.es.md).
 
+## [Unreleased]
+
+### Fixed
+
+- **SSO login was unreachable**: `/api/auth/oidc/{status,login,callback}` sat behind the JWT middleware, so the users SSO exists for (no session yet) got 401 on all three endpoints. They are now public like `/api/auth/login`; the callback stays protected by its signed, 5-minute, single-use state token plus nonce/PKCE verification.
+- **Unreachable IdP no longer stalls startup**: OIDC discovery now runs under a 10 s deadline instead of waiting out the 15 s per-request client timeout, so a blackholed issuer delays the listener by at most 10 s and SSO simply stays disabled (local login is unaffected unless lockdown is configured).
+
 ## [0.1.13] — 2026-11-16
 
 Feature release: maintenance-safe node drain, browser push, and optional OIDC SSO.

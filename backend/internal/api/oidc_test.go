@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/zitadel/oidc/v3/pkg/oidc"
 
 	"webkvm/internal/auth"
@@ -196,5 +197,40 @@ func TestOIDCCallbackRejectsLocalAccountTakeover(t *testing.T) {
 	}
 	if u, _ := h.userStore.Get("alice"); u.OIDCSubject != "" || u.Role != "viewer" {
 		t.Fatalf("local account was modified: %+v", u)
+	}
+}
+
+// The SSO entrypoints must be reachable without a session: their whole
+// purpose is to create one. /api/auth/login is public for exactly the
+// same reason, and a regression that re-authenticates these routes
+// makes OIDC login impossible for everyone.
+func TestOIDCRoutesReachableWithoutSession(t *testing.T) {
+	h := oidcTestHandler(t)
+	SetOIDCProvider(&fakeOIDC{cfg: oidcclient.Config{Enabled: true}})
+	t.Cleanup(func() { SetOIDCProvider(nil) })
+
+	r := chi.NewRouter()
+	r.Use(h.auth.Middleware)
+	r.Get("/api/auth/oidc/status", h.GetOIDCStatus)
+	r.Get("/api/auth/oidc/login", h.OIDCLogin)
+	r.Get("/api/auth/oidc/callback", h.OIDCCallback)
+
+	cases := []struct {
+		path string
+		want int
+	}{
+		{"/api/auth/oidc/status", http.StatusOK},
+		{"/api/auth/oidc/login", http.StatusFound},
+		{"/api/auth/oidc/callback", http.StatusFound}, // error redirect, not 401
+	}
+	for _, tc := range cases {
+		rr := httptest.NewRecorder()
+		r.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if rr.Code == http.StatusUnauthorized {
+			t.Fatalf("%s without a session: got 401, want reachable", tc.path)
+		}
+		if rr.Code != tc.want {
+			t.Errorf("%s without a session: status = %d, want %d", tc.path, rr.Code, tc.want)
+		}
 	}
 }

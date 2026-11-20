@@ -6,6 +6,13 @@ y [Semantic Versioning](https://semver.org/lang/es/).
 
 Versión en inglés: [CHANGELOG.md](CHANGELOG.md).
 
+## [Unreleased]
+
+### Corregido
+
+- **El login SSO era inalcanzable**: `/api/auth/oidc/{status,login,callback}` quedaban detrás del middleware JWT, así que los usuarios para los que existe el SSO (sin sesión todavía) recibían 401 en los tres endpoints. Ahora son públicos como `/api/auth/login`; el callback sigue protegido por su token de estado firmado, de 5 minutos y de un solo uso, más la verificación de nonce/PKCE.
+- **Un IdP inalcanzable ya no retarda el arranque**: el discovery OIDC se ejecuta ahora bajo un plazo de 10 s en vez de agotar el timeout de 15 s por petición del cliente, así que un issuer bloqueado retrasa al listener a lo sumo 10 s y el SSO simplemente queda desactivado (el login local no se ve afectado salvo que se configure el lockdown).
+
 ## [0.1.13] — 2026-11-16
 
 Release de funcionalidades: drenaje seguro de nodos, notificaciones push y SSO OIDC opcional.
