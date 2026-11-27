@@ -7,9 +7,11 @@
 //     the whole transaction, leaving the previous ruleset intact), and
 //     a `nft -c` check pass runs before applying.
 //   - The input chain keeps policy `accept` and ALWAYS re-inserts the
-//     host's essential ports (SSH, the web UI, the VNC range) before
-//     the operator rules, so it is impossible to lock yourself out by
-//     blocking SSH.
+//     host's essential ports (SSH, the web UI) before the operator rules, so
+//     it is impossible to lock yourself out by blocking SSH. SSH and the web
+//     UI are additionally restricted to firewall.management_cidrs — but only
+//     when the operator sets it; the default leaves both open to every
+//     source.
 //   - Port forwards resolve the guest IP via libvirt; a forward whose
 //     VM is off or has no lease is skipped (and reported as pending),
 //     never pointed at a stale address.

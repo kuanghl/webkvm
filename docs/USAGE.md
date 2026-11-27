@@ -222,6 +222,17 @@ From the VM detail page:
 
 Rules apply atomically with safeguards that prevent locking yourself out of SSH.
 
+### Host firewall and management networks
+
+The **Firewall** page manages the host's own input chain on top of the per-VM
+rules. SSH (22) and the web UI port are reachable from **any** source by
+default; to restrict them, list the allowed networks in
+`firewall.management_cidrs` (Settings → Firewall, applied live). Anything
+outside that list is dropped on those two ports only — other ports, VMs and
+their forwards are unaffected. The host's own subnets and
+`server.trusted_cidrs` (reverse proxies) always stay allowed, so the setting
+can never lock you out of the machine's own LAN.
+
 ## 6. Backups
 
 1. Create a backup **target** (local folder or NFS/SMB/SFTP mount).

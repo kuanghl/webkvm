@@ -783,6 +783,11 @@ func main() {
 	// The reverse proxy lives in server.trusted_cidrs; merge it into the
 	// management networks so 22/8080 stay reachable through NPM.
 	fwMgr.SetManagementCIDRs(settingsStore.GetList("server.trusted_cidrs"))
+	// SSH and the web UI stay open to every source unless the operator
+	// names the allowed networks in firewall.management_cidrs. It used to
+	// be derived from the host's own interfaces, which silently restricted
+	// both ports to the machine's L2 segment.
+	fwMgr.SetManagementRestriction(settingsStore.GetList("firewall.management_cidrs"))
 	// V13-C-01: host firewall store + Safe Apply. The confirmed host
 	// ruleset is loaded and applied at startup so it survives restarts
 	// and never drifts.

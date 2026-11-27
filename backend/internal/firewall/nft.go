@@ -32,9 +32,11 @@ var containerBridgePrefixes = []string{"incusbr", "docker", "br-", "veth", "virb
 // path without depending on the host's real NICs.
 var listInterfaces = net.Interfaces
 
-// managementCIDRs returns the host subnets allowed to reach SSH and the web
-// port, excluding container bridges. extra (server.trusted_cidrs) is merged
-// on top so a reverse proxy on another subnet stays reachable.
+// managementCIDRs returns the host subnets plus extra, excluding container
+// bridges. It only feeds the @mgmt allow-set when the operator has
+// restricted the management ports (SetManagementRestriction); on its own the
+// derived list never closes those ports. extra (server.trusted_cidrs) is
+// merged on top so a reverse proxy on another subnet stays reachable.
 func managementCIDRs(extra []string) []string {
 	seen := make(map[string]bool)
 	out := make([]string, 0, 4)
@@ -78,10 +80,47 @@ func managementCIDRs(extra []string) []string {
 }
 
 // SetManagementCIDRs adds operator-supplied management networks (for example
-// server.trusted_cidrs, which contains the reverse proxy). The
-// interface-derived subnets are always included.
+// server.trusted_cidrs, which contains the reverse proxy). They are merged on
+// top of the interface-derived subnets and the explicit restriction
+// (SetManagementRestriction); on their own they never close the ports.
 func (m *Manager) SetManagementCIDRs(cidrs []string) {
+	m.mgmtMu.Lock()
 	m.mgmtCIDRs = append([]string{}, cidrs...)
+	m.mgmtMu.Unlock()
+}
+
+// SetManagementRestriction configures the source networks allowed to reach
+// the management ports (SSH and the web UI) — the firewall.management_cidrs
+// setting.
+//
+// An empty list (the default) leaves those ports reachable from ANY source.
+// The host's own interface subnets are deliberately NOT an implicit
+// allow-list: deriving them meant that every install silently restricted SSH
+// and the UI to the machine's own L2 segment, so a client routed in from
+// another network (a different VLAN, a VPN, a public address) was dropped
+// with nothing in the UI to explain it or turn it off.
+//
+// When the list is non-empty the drop is emitted with this list plus the
+// trusted proxies and the host's own subnets, so a mistake here can only
+// narrow access, never lock the operator out of the box's own LAN.
+func (m *Manager) SetManagementRestriction(cidrs []string) {
+	m.mgmtMu.Lock()
+	m.mgmtRestrict = append([]string{}, cidrs...)
+	m.mgmtMu.Unlock()
+}
+
+// managementPolicy resolves the @mgmt allow-set rendered into the ruleset.
+// enforce is false when the operator has not restricted the management
+// ports, in which case no drop is emitted at all.
+func (m *Manager) managementPolicy() (mgmt []string, enforce bool) {
+	m.mgmtMu.RLock()
+	restrict := append([]string{}, m.mgmtRestrict...)
+	extra := append([]string{}, m.mgmtCIDRs...)
+	m.mgmtMu.RUnlock()
+	if len(restrict) == 0 {
+		return nil, false
+	}
+	return managementCIDRs(append(extra, restrict...)), true
 }
 
 // IPResolver returns the current IPv4 of a VM (empty when off/no lease).
@@ -110,9 +149,17 @@ type Manager struct {
 	webPort    int
 	logger     *slog.Logger
 	// mgmtCIDRs are extra management networks (e.g. server.trusted_cidrs,
-	// which contains the reverse proxy). The interface-derived subnets are
-	// always included; these are merged on top.
+	// which contains the reverse proxy). They are always allowed when the
+	// operator restricts the management ports, but on their own they do
+	// not restrict anything.
 	mgmtCIDRs []string
+	// mgmtRestrict is firewall.management_cidrs: the explicit list of
+	// networks allowed to reach SSH and the web UI. Empty (default) means
+	// "no restriction" — see SetManagementRestriction.
+	mgmtRestrict []string
+	// mgmtMu guards mgmtCIDRs/mgmtRestrict: both are written from the
+	// Settings hot-reload path while Apply may render concurrently.
+	mgmtMu sync.RWMutex
 
 	// applyMu serializes safe-apply state transitions (stage/confirm/
 	// rollback) so a per-VM Apply() can never race a pending host
@@ -293,8 +340,8 @@ func (m *Manager) buildRulesetWith(host HostFirewall, all []VMFirewall) string {
 	b.WriteString("\t\ttype ipv4_addr\n")
 	b.WriteString("\t\tflags timeout\n")
 	b.WriteString("\t}\n")
-	mgmt := managementCIDRs(m.mgmtCIDRs)
-	if len(mgmt) > 0 {
+	mgmt, enforceMgmt := m.managementPolicy()
+	if enforceMgmt && len(mgmt) > 0 {
 		b.WriteString("\tset mgmt {\n")
 		b.WriteString("\t\ttype ipv4_addr\n")
 		b.WriteString("\t\tflags interval\n")
@@ -306,7 +353,11 @@ func (m *Manager) buildRulesetWith(host HostFirewall, all []VMFirewall) string {
 	// Input chain: policy accept so the host's existing chains (system,
 	// libvirt, Incus — which own DHCP/DNS/ICMPv6 and cluster traffic) keep
 	// working. SSH and the web port are restricted to the management
-	// networks with an explicit drop (SEG-3), not with a blanket policy.
+	// networks with an explicit drop (SEG-3), not with a blanket policy —
+	// but only when the operator configured firewall.management_cidrs.
+	// Otherwise the ports stay reachable from any source: see
+	// SetManagementRestriction for why the host's own subnets are not used
+	// as an implicit allow-list.
 	b.WriteString("\tchain input {\n")
 	b.WriteString("\t\ttype filter hook input priority filter; policy accept;\n")
 	b.WriteString("\t\tiifname \"lo\" accept\n")
@@ -346,16 +397,14 @@ func (m *Manager) buildRulesetWith(host HostFirewall, all []VMFirewall) string {
 		}
 	}
 	// Operator rules above can allow 22/the web port from extra sources;
-	// this final drop catches everything else. Without a management CIDR,
-	// keep the current open behaviour and warn instead of locking out.
-	if len(mgmt) > 0 {
+	// this final drop catches everything else — but only when the operator
+	// explicitly restricted the management ports.
+	if enforceMgmt && len(mgmt) > 0 {
 		ports := make([]string, 0, 2)
 		for _, p := range HostPorts(m.webPort) {
 			ports = append(ports, strconv.Itoa(p))
 		}
 		fmt.Fprintf(&b, "\t\ttcp dport { %s } ip saddr != @mgmt drop\n", strings.Join(ports, ", "))
-	} else {
-		m.logger.Warn("firewall_no_management_cidrs", "detail", "SSH and the web port remain open; configure server.trusted_cidrs")
 	}
 	b.WriteString("\t}\n")
 

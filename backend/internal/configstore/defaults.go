@@ -230,6 +230,15 @@ func DefaultSchema() Schema {
 			Max:         &confirmWindowMax,
 			HotReload:   true,
 		},
+		{
+			Key:         "firewall.management_cidrs",
+			Section:     "Firewall",
+			Label:       "Management networks",
+			Description: "Networks allowed to reach SSH and the web UI. Empty (default) leaves both reachable from any source. When set, every other source is dropped on those two ports only; the host's own subnets and the trusted proxy CIDRs stay allowed, so this can never lock you out of the machine's LAN. Applies immediately.",
+			Type:        FieldList,
+			Default:     []string{},
+			HotReload:   true,
+		},
 
 		// --- Terminal -------------------------------------------------------
 		{

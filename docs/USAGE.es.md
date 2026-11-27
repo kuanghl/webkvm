@@ -241,6 +241,18 @@ Desde la página de detalle de la VM:
 Las reglas se aplican de forma atómica con salvaguardas que evitan que te dejes
 fuera del SSH.
 
+### Firewall del host y redes de gestión
+
+La página **Firewall** gestiona la cadena de entrada del propio host además de
+las reglas por VM. El SSH (22) y el puerto de la interfaz web son accesibles
+desde **cualquier** origen por defecto; para restringirlos, indica las redes
+permitidas en `firewall.management_cidrs` (Ajustes → Firewall, se aplica en
+vivo). Todo lo que quede fuera de esa lista se descarta solo en esos dos
+puertos: el resto de puertos, las VMs y sus redirecciones no se ven afectados.
+Las subredes propias del host y `server.trusted_cidrs` (proxies inversos)
+siempre quedan permitidas, así que el ajuste no puede dejarte fuera de la LAN
+de la propia máquina.
+
 ## 6. Copias de seguridad
 
 1. Crea un **destino** de copia (carpeta local o montaje NFS/SMB/SFTP).

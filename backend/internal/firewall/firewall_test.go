@@ -2,7 +2,6 @@ package firewall
 
 import (
 	"log/slog"
-	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,7 +18,7 @@ func TestBuildRulesetIncludesSafetyRails(t *testing.T) {
 		},
 	})
 	m := NewManager(s, func(id string) string { return "192.168.50.50" }, 8080, slog.Default())
-	m.SetManagementCIDRs([]string{"192.168.1.0/24"})
+	m.SetManagementRestriction([]string{"192.168.1.0/24"})
 	rs := m.BuildRuleset()
 	// SSH is no longer accepted globally; the management drop restricts it.
 	if strings.Contains(rs, "tcp dport 22 accept") {
@@ -33,6 +32,22 @@ func TestBuildRulesetIncludesSafetyRails(t *testing.T) {
 	}
 	if !strings.Contains(rs, "192.168.1.0/24") {
 		t.Fatalf("ruleset missing the management CIDR:\n%s", rs)
+	}
+}
+
+// TestBuildRulesetDefaultLeavesManagementPortsOpen pins the fix for an
+// install-time lockout: the @mgmt set used to be derived from the host's own
+// interface subnets, so every install silently dropped SSH and the web UI for
+// any client coming from another network (a routed VLAN, a VPN, a public
+// address). The restriction is now opt-in via firewall.management_cidrs.
+func TestBuildRulesetDefaultLeavesManagementPortsOpen(t *testing.T) {
+	m := NewManager(NewStore(t.TempDir()), nil, 8080, slog.Default())
+	rs := m.BuildRuleset()
+	if strings.Contains(rs, "@mgmt") {
+		t.Fatalf("no management restriction is configured, so no drop may be rendered:\n%s", rs)
+	}
+	if strings.Contains(rs, "ip saddr !=") {
+		t.Fatalf("unexpected source drop with no restriction configured:\n%s", rs)
 	}
 }
 
@@ -57,7 +72,8 @@ func TestBuildRulesetManagementCIDRsIncludeClusterAndProxy(t *testing.T) {
 	m := NewManager(NewStore(dir), nil, 8080, slog.Default())
 	// The proxy is a /32 inside the LAN /24; auto-merge keeps nft happy with
 	// the overlap while still listing the explicit proxy address.
-	m.SetManagementCIDRs([]string{"192.168.1.0/24", "192.168.1.8/32", "10.20.30.0/24"})
+	m.SetManagementCIDRs([]string{"192.168.1.0/24", "192.168.1.8/32"})
+	m.SetManagementRestriction([]string{"10.20.30.0/24"})
 	rs := m.BuildRuleset()
 	for _, want := range []string{"auto-merge", "192.168.1.8/32", "10.20.30.0/24"} {
 		if !strings.Contains(rs, want) {
@@ -66,18 +82,14 @@ func TestBuildRulesetManagementCIDRsIncludeClusterAndProxy(t *testing.T) {
 	}
 }
 
-func TestBuildRulesetWithoutManagementCIDRsKeepsPortsOpen(t *testing.T) {
-	old := listInterfaces
-	listInterfaces = func() ([]net.Interface, error) { return nil, nil }
-	defer func() { listInterfaces = old }()
+// TestBuildRulesetTrustedCIDRsAloneDoNotRestrict: server.trusted_cidrs is
+// about trusting a reverse proxy, not about narrowing access. On its own it
+// must not emit the management drop.
+func TestBuildRulesetTrustedCIDRsAloneDoNotRestrict(t *testing.T) {
 	m := NewManager(NewStore(t.TempDir()), nil, 8080, slog.Default())
-	m.SetManagementCIDRs(nil)
-	rs := m.BuildRuleset()
-	if strings.Contains(rs, "@mgmt") {
-		t.Fatalf("empty management set must not emit a drop:\n%s", rs)
-	}
-	if !strings.Contains(rs, "policy accept;") {
-		t.Fatalf("expected the open policy:\n%s", rs)
+	m.SetManagementCIDRs([]string{"10.0.0.0/8"})
+	if rs := m.BuildRuleset(); strings.Contains(rs, "@mgmt") {
+		t.Fatalf("trusted proxy CIDRs must not restrict the management ports:\n%s", rs)
 	}
 }
 

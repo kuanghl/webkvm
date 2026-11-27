@@ -88,13 +88,18 @@ func TestRulesetIsValidNft(t *testing.T) {
 // health checks) must never hit the management-network drop: 127.0.0.0/8
 // is not in @mgmt because managementCIDRs skips lo.
 func TestRulesetAcceptsLoopbackBeforeMgmtDrop(t *testing.T) {
-	rs := newTestManager(t).BuildRuleset()
+	m := newTestManager(t)
+	m.SetManagementRestriction([]string{"192.168.50.0/24"})
+	rs := m.BuildRuleset()
 	lo := strings.Index(rs, `iifname "lo" accept`)
 	drop := strings.Index(rs, "ip saddr != @mgmt drop")
 	if lo < 0 {
 		t.Fatalf("no loopback accept in ruleset:\n%s", rs)
 	}
-	if drop >= 0 && lo > drop {
+	if drop < 0 {
+		t.Fatalf("no management drop in a restricted ruleset:\n%s", rs)
+	}
+	if lo > drop {
 		t.Fatal("loopback accept must precede the management drop")
 	}
 }

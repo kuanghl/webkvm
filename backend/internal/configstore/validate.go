@@ -15,13 +15,14 @@ import (
 // outside the schema (which is serialized to the UI) so validators stay
 // server-side and can use net/regexp without bloating the JSON contract.
 var fieldValidators = map[string]func(Field, interface{}) string{
-	"server.bind_addr":     validateHostOrIP,
-	"server.public_host":   validateHostOrIP,
-	"server.tls_domain":    validateHostname,
-	"server.trusted_cidrs": validateCIDRList,
-	"ha.cp_group":          validateCPGroup,
-	"branding.logo":        validateMediaRef,
-	"branding.favicon":     validateMediaRef,
+	"server.bind_addr":          validateHostOrIP,
+	"server.public_host":        validateHostOrIP,
+	"server.tls_domain":         validateHostname,
+	"server.trusted_cidrs":      validateCIDRList,
+	"firewall.management_cidrs": validateCIDRList,
+	"ha.cp_group":               validateCPGroup,
+	"branding.logo":             validateMediaRef,
+	"branding.favicon":          validateMediaRef,
 }
 
 // validateMediaRef accepts an empty string ("use the built-in default")

@@ -748,11 +748,23 @@ func (h *Handler) ApplyLiveSettings(w http.ResponseWriter, r *http.Request) {
 			// do here. We still report them as applied so the UI
 			// stops showing the "live values" badge.
 			applied = append(applied, k)
-		case "auth.token_ttl", "auth.allow_api_tokens", "server.trust_proxy", "server.trusted_cidrs":
+		case "auth.token_ttl", "auth.allow_api_tokens", "server.trust_proxy":
 			// TokenTTL/AllowAPITokens are read per-request by the
-			// auth.Manager; trust_proxy/trusted_cidrs are read
-			// per-request by the rate limiter and the client-IP
-			// resolver. Nothing to do here either.
+			// auth.Manager; trust_proxy is read per-request by the rate
+			// limiter and the client-IP resolver. Nothing to do here.
+			applied = append(applied, k)
+		case "firewall.management_cidrs", "server.trusted_cidrs":
+			// Both feed the nftables @mgmt allow-set. It is read when the
+			// ruleset is rendered, so re-render and re-apply now instead
+			// of waiting for the next firewall change or a restart.
+			if h.fwMgr != nil {
+				h.fwMgr.SetManagementCIDRs(h.settings.GetList("server.trusted_cidrs"))
+				h.fwMgr.SetManagementRestriction(h.settings.GetList("firewall.management_cidrs"))
+				if _, err := h.fwMgr.Apply(); err != nil {
+					jsonErr(w, http.StatusInternalServerError, "firewall apply failed: "+err.Error())
+					return
+				}
+			}
 			applied = append(applied, k)
 		}
 	}

@@ -75,7 +75,7 @@ Los monolitos históricos **ya están descompuestos**: `api/vms.go` (494L + 5 `v
 3. **Tickets, no JWT en URL**: JWT solo en cookie HttpOnly o `Authorization: Bearer`. En URLs solo `?ticket=` (30s/1 uso) o `?vt=` (consola). Validar scope por path (`ticketAllowedPath` / `vncTicketAllowedPath`).
 4. **Seam `compute.Backend`**: handlers contra interfaz, no contra libvirt.
 5. **Sin `panic()` en prod**: devolver error + defaults seguros.
-6. **Seguridad storage/imágenes**: `backing_guard`, `imgsafe`, `confine/path_safety`, pools fail-closed, dialer anti-SSRF (bloquea 10/8, 172.16/12, 192.168/16, 127/8, 169.254/16, 100.64/10, fc00::/7...), firewall con ventana de confirmación 30s + rollback.
+6. **Seguridad storage/imágenes**: `backing_guard`, `imgsafe`, `confine/path_safety`, pools fail-closed, dialer anti-SSRF (bloquea 10/8, 172.16/12, 192.168/16, 127/8, 169.254/16, 100.64/10, fc00::/7...), firewall con ventana de confirmación 30s + rollback. SSH y la UI quedan abiertos a cualquier origen salvo que el operador rellene `firewall.management_cidrs` (hot-reload; las subredes propias del host y `server.trusted_cidrs` siempre se permiten).
 7. **Tests**: 267 `*_test.go`. Convención: unit con mocks (`CommandRunner`, stores temp), sin integración real. Cobertura fuerte en auth/RBAC, XML libvirt, storage/backup, red/firewall, métricas.
 
 ## 4. Frontend (Svelte 5)
