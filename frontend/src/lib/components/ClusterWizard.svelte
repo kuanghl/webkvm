@@ -10,6 +10,7 @@
    */
   import { onMount, onDestroy, tick } from 'svelte';
   import { api } from '$lib/stores/auth.svelte.js';
+  import { fleetNodes } from '$lib/stores/nodes.svelte.js';
   import { t } from '$lib/i18n.svelte.js';
   import { toast } from '$lib/components/ui/toast';
   import { Button } from '$lib/components/ui/button';
@@ -150,13 +151,17 @@
   // membership. Also records an already-running cluster.
   async function prefill() {
     const [nodesRes, readiness] = await Promise.all([
-      api.listNodes().catch(() => null),
+      // Opening the wizard is a setup step: read the registry, not a cached copy.
+      fleetNodes.load({ force: true }).catch(() => null),
       api.getHAReadiness ? api.getHAReadiness().catch(() => null) : Promise.resolve(null),
     ]);
     if (destroyed) return;
     const found = existingCluster(readiness);
     existing = found;
-    const next = prefillRows({ nodes: nodesRes?.nodes, pacemakerNames: found?.nodes || [] });
+    const next = prefillRows({
+      nodes: Array.isArray(nodesRes) ? nodesRes : nodesRes?.nodes,
+      pacemakerNames: found?.nodes || [],
+    });
     if (next.length) rows = next;
     if (initialLoading) {
       initialLoading = false;

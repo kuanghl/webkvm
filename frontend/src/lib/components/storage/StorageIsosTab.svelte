@@ -12,6 +12,7 @@
   import { toast } from '$lib/components/ui/toast';
   import { upsertTask, updateTask, finishTask } from '$lib/stores/tasks.svelte.js';
   import { api } from '$lib/stores/auth.svelte.js';
+  import { events } from '$lib/stores/events.svelte.js';
   import { t, htmlVar } from '$lib/i18n.svelte.js';
   import { hasPurpose, movablePools } from '$lib/purpose.js';
 
@@ -34,6 +35,8 @@
   let downloadProgress = $state(0);
   let downloadMessage = $state('');
   let downloadInterval = $state(null);
+  // Unsubscribe for the job's SSE frames, cleared with the interval.
+  let downloadOff = null;
 
   // Upload ISO State
   let uploadFiles = $state(null);
@@ -71,6 +74,7 @@
 
   onDestroy(() => {
     if (downloadInterval) clearInterval(downloadInterval);
+    if (downloadOff) downloadOff();
   });
 
   async function loadIsos(pool) {
@@ -178,40 +182,55 @@
         status: 'running',
       });
 
+      // Progress arrives as `job` SSE frames for this job id; the 10 s GET is
+      // only a net for a job that finished while the socket was disconnected
+      // (the old code ran that GET once per second for the whole download).
       await new Promise((resolve) => {
+        let settled = false;
+        const settle = (job) => {
+          if (settled) return;
+          settled = true;
+          if (downloadInterval) clearInterval(downloadInterval);
+          downloadInterval = null;
+          if (downloadOff) downloadOff();
+          downloadOff = null;
+          if (job.status === 'error') {
+            finishTask(
+              taskId,
+              'error',
+              job.error || t('storage.downloadFailed'),
+              downloadProgress
+            );
+            toast.error(job.error || t('storage.downloadFailed'));
+          } else {
+            finishTask(taskId, 'success', t('storage.downloadComplete'), 100);
+            toast.success(t('storage.downloadComplete'));
+            loadIsos(selectedISOPool);
+          }
+          resolve();
+        };
+        const apply = (job) => {
+          if (!job) return;
+          if (job.status === 'queued') {
+            downloadMessage = t('storage.waitingInQueue');
+          } else if (job.status === 'downloading') {
+            downloadProgress = job.progress || 0;
+            downloadMessage = `${t('storage.downloadingButton')}... ${Math.round(downloadProgress)}%`;
+            updateTask(taskId, { pct: downloadProgress, message: downloadMessage });
+          } else if (job.status === 'completed' || job.status === 'error') {
+            settle(job);
+          }
+        };
+        downloadOff = events.onJob((job) => {
+          if (job && job.id === jobId) apply(job);
+        });
         downloadInterval = setInterval(async () => {
           try {
-            const job = await api.getDownloadJob(jobId);
-            if (!job) return;
-            if (job.status === 'queued') {
-              downloadMessage = t('storage.waitingInQueue');
-            } else if (job.status === 'downloading') {
-              downloadProgress = job.progress || 0;
-              downloadMessage = `${t('storage.downloadingButton')}... ${Math.round(downloadProgress)}%`;
-              updateTask(taskId, { pct: downloadProgress, message: downloadMessage });
-            } else if (job.status === 'completed') {
-              clearInterval(downloadInterval);
-              downloadInterval = null;
-              finishTask(taskId, 'success', t('storage.downloadComplete'), 100);
-              toast.success(t('storage.downloadComplete'));
-              loadIsos(selectedISOPool);
-              resolve();
-            } else if (job.status === 'error') {
-              clearInterval(downloadInterval);
-              downloadInterval = null;
-              finishTask(
-                taskId,
-                'error',
-                job.error || t('storage.downloadFailed'),
-                downloadProgress
-              );
-              toast.error(job.error || t('storage.downloadFailed'));
-              resolve();
-            }
+            apply(await api.getDownloadJob(jobId));
           } catch {
-            // keep polling
+            // transient; the stream keeps the row alive
           }
-        }, 1000);
+        }, 10000);
       });
     } catch (e) {
       if (taskId) finishTask(taskId, 'error', e.message, 0);

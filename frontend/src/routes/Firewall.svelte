@@ -21,6 +21,7 @@
   import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
   import { api } from '$lib/stores/auth.svelte.js';
   import { clusterModule, refreshClusterModule } from '$lib/stores/clusterModule.svelte.js';
+  import { fleet } from '$lib/stores/vms.svelte.js';
   import { toast } from '$lib/components/ui/toast';
   import { Button } from '$lib/components/ui/button';
   import { Input } from '$lib/components/ui/input';
@@ -89,7 +90,7 @@
 
   async function load() {
     try {
-      const list = await api.listVMs().catch(() => []);
+      const list = await fleet.load().catch(() => []);
       vms = Array.isArray(list) ? list : [];
     } catch {
       vms = [];

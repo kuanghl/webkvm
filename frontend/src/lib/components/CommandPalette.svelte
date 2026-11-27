@@ -3,6 +3,7 @@
   import { fade, scale as scaleTransition } from 'svelte/transition';
   import { navigate } from '$lib/router.svelte.js';
   import { api, auth } from '$lib/stores/auth.svelte.js';
+  import { fleet } from '$lib/stores/vms.svelte.js';
   import { t } from '../i18n.svelte.js';
   import { sidebarMode, cycleSidebarMode } from '../stores/sidebarMode.svelte.js';
   import { toggleTaskDrawer } from '../stores/tasks.svelte.js';
@@ -358,8 +359,8 @@
       // and only the newest one is allowed to write.
       const seq = ++loadSeq;
       const fresh = () => seq === loadSeq;
-      api
-        .listVMs()
+      fleet
+        .load()
         .then((d) => {
           if (fresh()) vms = d || [];
         })

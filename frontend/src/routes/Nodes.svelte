@@ -42,6 +42,7 @@
     withoutSelfDuplicates,
   } from '$lib/utils/nodes.js';
   import { clusterModule } from '$lib/stores/clusterModule.svelte.js';
+  import { fleetNodes } from '$lib/stores/nodes.svelte.js';
   import { Button } from '$lib/components/ui/button';
   import { Input } from '$lib/components/ui/input';
   import { Card } from '$lib/components/ui/card';
@@ -264,7 +265,7 @@
     error = '';
     try {
       const [resNodes, resSummary, resCluster] = await Promise.all([
-        api.listNodes(),
+        fleetNodes.load({ force: true }).then((list) => ({ nodes: list })),
         api.getClusterSummary().catch(() => null),
         api.getIncusClusterMembers().catch(() => null),
       ]);
@@ -286,7 +287,7 @@
   async function pollNodes() {
     const seq = ++loadSeq;
     try {
-      const resNodes = await api.listNodes();
+      const resNodes = { nodes: await fleetNodes.load({ force: true }) };
       const resSummary = await api.getClusterSummary().catch(() => summary);
       const resCluster = await api.getIncusClusterMembers().catch(() => incusCluster);
       if (seq !== loadSeq) return;
@@ -562,6 +563,8 @@
   // still renders (with 0) when the listing is not available.
   async function loadFleetVms() {
     try {
+      // Admin page with its own 20 s refresh: read the fleet directly so the
+      // overview strip always reflects the last poll, not a shared cache.
       const list = await api.listVMs();
       if (destroyed) return;
       fleetVms = Array.isArray(list) ? list : [];

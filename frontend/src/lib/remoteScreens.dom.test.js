@@ -1,4 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { fleetNodes } from './stores/nodes.svelte.js';
+import { fleet } from './stores/vms.svelte.js';
 import { mount, unmount, flushSync } from 'svelte';
 
 const fx = vi.hoisted(() => ({
@@ -79,6 +81,9 @@ const nodes = [
 ];
 
 beforeEach(() => {
+  // Module-level fleet caches outlive a test; drop them with the mocked API.
+  fleetNodes.reset();
+  fleet.reset();
   localStorage.setItem('webkvm.locale', 'en');
   Object.assign(fx, { vms: [], nodes, members: [], ssh: { configured: true, nodes: [] } });
   fx.managedCalls = [];

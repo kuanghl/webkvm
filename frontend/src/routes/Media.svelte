@@ -11,6 +11,7 @@
   import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
   import { api, auth } from '$lib/stores/auth.svelte.js';
   import { refreshBranding } from '$lib/stores/branding.svelte.js';
+  import { fleet } from '$lib/stores/vms.svelte.js';
   import { toast } from '$lib/components/ui/toast';
   import { Button } from '$lib/components/ui/button';
   import * as Dialog from '$lib/components/ui/dialog';
@@ -56,8 +57,8 @@
 
   async function loadVMs() {
     try {
-      const res = await api.listVMs();
-      vms = res.vms || res || [];
+      // Shared cache: the media page only needs the fleet to label owners.
+      vms = await fleet.load();
     } catch {
       vms = [];
     }

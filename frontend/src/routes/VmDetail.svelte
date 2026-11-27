@@ -20,6 +20,7 @@
   import { networkOptionLabel } from '$lib/utils/networkLabel.js';
   import { vmIps } from '$lib/utils/vmIps.js';
   import { events } from '$lib/stores/events.svelte.js';
+  import { fleetNodes } from '$lib/stores/nodes.svelte.js';
   import { navigate, getRoute } from '$lib/router.svelte.js';
   import { toast } from '$lib/components/ui/toast';
   import { Button, buttonVariants } from '$lib/components/ui/button';
@@ -470,13 +471,15 @@
       metrics = e.data;
     });
 
-    // Subscribe to VM state events for this VM
+    // Subscribe to VM state events for this VM. A power transition only moves
+    // state/ip/uptime, and load() is a ~10-request page load (snapshots,
+    // firewall, schedule, pools, ISOs, networks, metadata) — none of which a
+    // start/stop changes. Patch the row and refresh just the VM.
     const off = events.onVmState((e) => {
       if (deleting || e.vm_id !== vmId) return;
       if (vm && vm.state !== e.state) {
         vm = { ...vm, state: e.state, name: e.name || vm.name };
-        // Light refetch to update uptime/ip
-        load(true);
+        refreshVM();
       }
     });
     // The socket never replays what it missed: a shutoff that landed
@@ -543,9 +546,9 @@
   async function loadRemoteContext() {
     if (!auth.isAdmin()) return;
     try {
-      const res = await api.listNodes();
+      const list = await fleetNodes.load();
       if (destroyed) return;
-      clusterNodes = res?.nodes || res || [];
+      clusterNodes = Array.isArray(list) ? list : [];
     } catch {
       clusterNodes = [];
     }
@@ -1105,14 +1108,42 @@
     }
   }
 
-  async function waitForState(targetState, timeoutMs = 30000) {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      const cur = await api.getVM(vmId, vmNode, vmHvSel);
-      if (cur.state === targetState) return;
-      await new Promise((r) => setTimeout(r, 500));
+  // One GET for the fields that move with the power state. The rest of load()
+  // is structural and does not need to re-run on a start/stop.
+  async function refreshVM() {
+    if (!vmId || deleting) return;
+    try {
+      const fresh = await api.getVM(vmId, vmNode, hv);
+      if (destroyed || !fresh) return;
+      vm = fresh;
+    } catch {
+      // Keep the state the event delivered; a transient failure must not
+      // blank the page.
     }
-    throw new Error(t('vmDetail.timeoutState', { state: targetState }));
+  }
+
+  // Resolves on the next matching vm.state event instead of polling
+  // /api/vms/{id} every 500 ms for up to 30 s (60 requests per action, for
+  // data the SSE stream already carries). The timeout preserves the old
+  // failure mode for a transition that never happens.
+  function waitForState(targetState, timeoutMs = 30000) {
+    if (vm?.state === targetState) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      let done = false;
+      let timer = null;
+      const finish = (ok) => {
+        if (done) return;
+        done = true;
+        if (timer) clearTimeout(timer);
+        off();
+        if (ok) resolve();
+        else reject(new Error(t('vmDetail.timeoutState', { state: targetState })));
+      };
+      const off = events.onVmState((e) => {
+        if (e.vm_id === vmId && e.state === targetState) finish(true);
+      });
+      timer = setTimeout(() => finish(false), timeoutMs);
+    });
   }
 
   // Admin-only "share with all users" flag on a template. Same

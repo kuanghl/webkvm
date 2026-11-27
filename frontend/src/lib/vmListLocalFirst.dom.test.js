@@ -4,6 +4,8 @@
 // other nodes, merges the full list when it arrives, and shows a VM that was
 // just created even before any listing includes it.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { fleetNodes } from './stores/nodes.svelte.js';
+import { fleet } from './stores/vms.svelte.js';
 import { mount, unmount, flushSync } from 'svelte';
 
 const fx = vi.hoisted(() => ({ local: [], full: [], releaseFull: null, calls: [] }));
@@ -70,6 +72,9 @@ async function render() {
 const header = () => target.querySelector('h1')?.parentElement?.textContent || '';
 
 beforeEach(() => {
+  // Module-level fleet caches outlive a test; drop them with the mocked API.
+  fleetNodes.reset();
+  fleet.reset();
   localStorage.setItem('webkvm.locale', 'en');
   clearPendingVms();
   fx.calls = [];

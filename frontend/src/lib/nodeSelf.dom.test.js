@@ -1,4 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { fleetNodes } from './stores/nodes.svelte.js';
+import { fleet } from './stores/vms.svelte.js';
 import { mount, unmount, flushSync } from 'svelte';
 
 // Self-duplicate registry entry, "reachable, access not set up" and HA
@@ -135,6 +137,9 @@ const noAccess = {
 };
 
 beforeEach(() => {
+  // Module-level fleet caches outlive a test; drop them with the mocked API.
+  fleetNodes.reset();
+  fleet.reset();
   localStorage.setItem('webkvm.locale', 'en');
   Object.assign(fx, {
     vms: [],

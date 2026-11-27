@@ -31,6 +31,8 @@
   import Spinner from '$lib/components/Spinner.svelte';
   import ProgressBar from '$lib/components/ProgressBar.svelte';
   import { tasks, upsertTask, finishTask } from '$lib/stores/tasks.svelte.js';
+  import { fleet } from '$lib/stores/vms.svelte.js';
+  import { events } from '$lib/stores/events.svelte.js';
   import { progressLabel } from '$lib/progress.js';
   import { colorForKey } from '$lib/utils/chartColors.js';
   import { t } from '../lib/i18n.svelte.js';
@@ -164,7 +166,9 @@
 
   function ensureJobsPoller() {
     if (jobsPoller) return;
-    jobsPoller = setInterval(pollJobs, 1200);
+    // Progress comes from `backup.job` SSE frames now; the poller is the slow
+    // reconciliation that also detects a job that vanished mid-run.
+    jobsPoller = setInterval(pollJobs, 10000);
   }
 
   function stopJobsPoller() {
@@ -274,12 +278,43 @@
     await load();
   });
 
+  // Live progress for this page's active backup/restore bar and Jobs table.
+  // A terminal frame runs the existing reconciliation (pollJobs) so the
+  // toast/reload/navigate path stays in one place.
+  const offBackupJob = events.onBackupJob((j) => {
+    if (!j || !j.id) return;
+    if (j.status === 'success' || j.status === 'error') {
+      void pollJobs();
+      return;
+    }
+    if (activeBackup && activeBackup.jobId === j.id) {
+      activeBackup = {
+        ...activeBackup,
+        pct: j.progress ?? 0,
+        stage: j.stage || '',
+        stage_vars: j.stage_vars || {},
+        message: j.message || '',
+      };
+    }
+    if (activeRestore && activeRestore.jobId === j.id) {
+      activeRestore = {
+        ...activeRestore,
+        pct: j.progress ?? 0,
+        stage: j.stage || '',
+        stage_vars: j.stage_vars || {},
+        message: j.message || '',
+      };
+    }
+    jobs = jobs.map((x) => (x.id === j.id ? { ...x, ...j } : x));
+  });
+
   // The live-jobs poller must die with this component. The global job sync
   // (stores/jobs.svelte.js, fed by SSE) keeps the task drawer in sync while
   // the user is away from the Backup page; Backup's own poller only makes
   // sense while it is mounted, for this page's job table.
   onDestroy(() => {
     forceStopJobsPoller();
+    offBackupJob();
   });
 
   async function load() {
@@ -293,7 +328,7 @@
         api.listBackupTargets(),
         api.listBackupSchedules(),
         api.listBackupJobs(),
-        api.listVMs(),
+        fleet.load(),
         api.listGroups(),
       ]);
       targets = targetsRes.status === 'fulfilled' ? targetsRes.value?.targets || [] : targets;

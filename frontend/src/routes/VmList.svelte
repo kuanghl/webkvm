@@ -30,6 +30,8 @@
   import { onMount, onDestroy } from 'svelte';
   import { api } from '$lib/stores/auth.svelte.js';
   import { events } from '$lib/stores/events.svelte.js';
+  import { fleetNodes } from '$lib/stores/nodes.svelte.js';
+  import { fleet } from '$lib/stores/vms.svelte.js';
   import { getRoute, navigate } from '$lib/router.svelte.js';
   import { auth } from '$lib/stores/auth.svelte.js';
   import { toast } from '$lib/components/ui/toast';
@@ -730,6 +732,9 @@ apt-get update -y
   // (no flicker of remote VMs). VMs just created from this browser are
   // merged in until a listing includes them (utils/pendingVms.js).
   async function loadVMs({ localFirst = false, silent = false } = {}) {
+    // This page is where the fleet changes (create/delete/clone/import), so the
+    // shared cache must not keep serving the pre-action list to other views.
+    fleet.invalidate();
     if (!silent) {
       loading = true;
       error = '';
@@ -851,9 +856,9 @@ apt-get update -y
 
   async function loadNodes() {
     try {
-      const res = await api.listNodes();
+      const list = await fleetNodes.load();
       if (destroyed) return;
-      clusterNodes = res.nodes || res || [];
+      clusterNodes = list;
       applySelfMerge();
     } catch {
       clusterNodes = [];
