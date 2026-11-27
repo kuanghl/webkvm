@@ -2,15 +2,11 @@ package main
 
 import (
 	"context"
-	"fmt"
-	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
-	"sort"
-	"strings"
 	"syscall"
 	"time"
 
@@ -23,20 +19,14 @@ import (
 	"webkvm/internal/config"
 	"webkvm/internal/configstore"
 	"webkvm/internal/events"
-	"webkvm/internal/ha"
-	"webkvm/internal/hostsched"
 	"webkvm/internal/incusremote"
 	"webkvm/internal/libvirt"
-	"webkvm/internal/libvirtbackup"
 	"webkvm/internal/logging"
-	"webkvm/internal/models"
-	"webkvm/internal/netguard"
 	"webkvm/internal/nodes"
 	"webkvm/internal/oidc"
 	"webkvm/internal/smart"
 	"webkvm/internal/tokens"
 	"webkvm/internal/user"
-	"webkvm/internal/vmsched"
 	"webkvm/internal/webpush"
 )
 
@@ -479,73 +469,19 @@ func main() {
 	// backend uses, so a backup of {DataDir} covers every file
 	// the running server depends on (users.json, audit.log,
 	// backup/, nodes.json, api-tokens.json, jwt.key, etc.).
-	//
-	// computeBackend is declared here (assigned once the KVM connector
-	// and optional LXD backend are built below) so the runner's VMSource
-	// / XML / snapshot / export closures see the FINAL combined backend:
-	// containers from LXD are backed up via their native export stream.
+	// Backup: targets, schedules, runner and retention janitor. The runner
+	// reads the compute backend lazily because the combined KVM+Incus backend
+	// is assigned below.
 	var computeBackend compute.Backend
-	backupStore, err := backupstore.New(cfg.DataDir)
-	if err != nil {
-		logger.Error("backupstore_init_failed", "err", err)
-		os.Exit(1)
-	}
-	backupRunner := backupstore.NewRunnerWithIncremental(
-		backupStore,
-		cfg.DataDir,
-		func() backupstore.BackupConfig {
-			return backupstore.BackupConfig{
-				MaxFileSizeMB: settingsStore.GetInt("backup.max_file_size_mb"),
-				VerifyOnWrite: settingsStore.GetBool("backup.verify_on_write"),
-			}
-		},
-		// VMSource lets the runner honour per-target VMFilter
-		// (all / include / exclude) and per-target VMIDs at
-		// backup time. A failure here aborts the run rather
-		// than silently writing an empty archive. The combined
-		// backend merges KVM VMs and LXD containers (v1.4).
-		func() ([]models.VM, error) { return computeBackend.ListDomains() },
-		// VMXMLSource returns the libvirt <domain> XML for
-		// each in-scope VM, used to populate domain.xml in
-		// the per-VM archive. Without this the per-VM tars
-		// would be missing the XML and a restore would be
-		// incomplete. main.go is the only production caller;
-		// tests can pass nil.
-		func(id string) (string, error) { return computeBackend.GetDomainXML(id) },
-		// VMSnapshotSource returns snapshot metadata and
-		// overlay volumes for each in-scope VM, used to
-		// populate the snapshots/ entries in the per-VM
-		// archive. Optional; nil skips snapshot data.
-		func(id string) ([]backupstore.SnapshotBackup, error) {
-			return computeBackend.ExportSnapshots(id)
-		},
-		// VMExportSource streams the native LXD export for
-		// containers straight into the per-VM archive
-		// (io.Copy from /1.0/instances/<name>/export — no
-		// double buffering). KVM VMs never take this path.
-		func(ctx context.Context, vm models.VM, w io.Writer) (int64, error) {
-			if vm.Hypervisor != "incus" {
-				return 0, fmt.Errorf("instance %q is not an LXD container", vm.ID)
-			}
-			res, xerr := computeBackend.ExportDomain(ctx, vm.ID, compute.ExportBackupOptions{Compress: "gzip"}, w)
-			return res.TotalBytes, xerr
-		},
-		// VMBeginBackup starts a push-mode libvirt backup
-		// (incremental). Wired to libvirtbackup.BeginBackup.
-		libvirtbackup.BeginBackup,
-		// VMListCheckpoints returns checkpoint names for a domain.
-		libvirtbackup.ListCheckpoints,
-		// VMDeleteCheckpoint removes a checkpoint and its bitmap.
-		libvirtbackup.DeleteCheckpoint,
-		logger,
-	)
-	go backupRunner.Start(eventCtx)
-	logger.Info("backupstore_loaded", "targets", len(backupStore.ListTargets()), "schedules", len(backupStore.ListSchedules()))
-	// V13-BCK-03: retention janitor — a dedicated 6h goroutine, decoupled
-	// from the cron ticker that fires backup jobs. A failing target is
-	// logged and skipped; it never aborts the cycle.
-	backupstore.StartRetentionJanitor(eventCtx, 6*time.Hour, backupStore, logger)
-	logger.Info("retention_janitor_started", "interval", "6h")
+	backup := wireBackup(backupDeps{
+		cfg:      cfg,
+		settings: settingsStore,
+		eventCtx: eventCtx,
+		logger:   logger,
+		compute:  func() compute.Backend { return computeBackend },
+	})
+	backupStore := backup.store
+	backupRunner := backup.runner
 
 	// Metrics collector: 5s sampling, in-memory ring buffer per VM.
 	// Telemetry, history, alerts and notification channels.
@@ -573,174 +509,37 @@ func main() {
 	fwStore := fw.store
 	fwMgr := fw.manager
 
-	// V1.4-Fase 0: the ComputeBackend seam. KVM is the only backend; the
-	// adapter wraps the existing connector so api handlers never touch
-	// libvirt types. Bind the managed-bridge/network predicates too.
-	computeBackend = compute.NewKVMBackend(lv)
-	compute.BindHelpers(libvirt.IsManagedBridge, libvirt.IsManagedNetwork)
-	compute.BindInferPoolPurpose(libvirt.InferPoolPurpose)
+	// Compute backend: KVM, plus LXD when enabled and reachable.
+	cs := wireCompute(computeDeps{
+		cfg:        cfg,
+		settings:   settingsStore,
+		logger:     logger,
+		lv:         lv,
+		hub:        hub,
+		eventCtx:   eventCtx,
+		metricHist: metricHist,
+		alerter:    alerter,
+	})
+	computeBackend = cs.backend
+	incusMetrics := cs.incusMetrics
 
-	// V1.4-Fase 1: optional LXD container backend. Fail-safe: when
-	// disabled or when the daemon socket is unreachable, the backend
-	// degrades to KVM-only with zero regression.
-	// v2.4: the backend uses ONE network model — real OS-level Linux
-	// bridges (vmbr0, vmbr1, …). No libvirt network-name resolver is
-	// needed: the network IS the bridge. A per-container metrics collector
-	// shares the KVM sink.
-	var incusMetrics *incus.MetricsCollector
-	if cfg.IncusEnabled {
-		incusSocket := cfg.IncusSocket
-		if incusBackend, lerr := incus.NewIncusBackend(incusSocket, incus.WithAllowedProfiles(func() []string {
-			return settingsStore.GetList("incus.allowed_profiles")
-		})); lerr != nil {
-			logger.Warn("incus_disabled", "err", lerr, "socket", incusSocket)
-		} else {
-			computeBackend = compute.NewCombined(computeBackend, incusBackend)
-			logger.Info("incus_connected", "socket", incusSocket, "server_version", mustContainerVersion(incusBackend))
-			// Container metrics feed the same history store + alert
-			// engine as KVM, so charts and alerts just work for LXC.
-			incusMetrics = incusBackend.NewMetricsCollector(hub)
-			go incusMetrics.Run(eventCtx)
-			incusMetrics.SetSink(func(vmID string, at time.Time, m models.VMMetrics) {
-				metricHist.Record(vmID, at, m)
-				alerter.Evaluate(vmID, at, m)
-			})
-			// Ensure dedicated Incus container pool exists.
-			if err := incusBackend.EnsureIncusPool(context.Background(), cfg); err != nil {
-				logger.Warn("incus_pool_ensure_failed", "err", err)
-			}
-		}
-	}
-
-	// VM power scheduler: automatic start/stop via cron and automatic
-	// snapshot retention. Operates through computeBackend so both KVM VMs
-	// and Incus containers benefit identically.
-	vmSchedStore := vmsched.NewStore(cfg.DataDir)
-	if serr := vmSchedStore.Load(); serr != nil {
-		logger.Warn("vmsched_load_failed", "err", serr)
-	}
-	// Node-scoped schedules: the local node's VMs run on the local
-	// compute backend; a remote node's schedule resolves through the
-	// libvirt pool (see schedCompute). Legacy bare keys are re-keyed to
-	// the local node.
-	var localNodeID string
-	for _, n := range nodesReg.List() {
-		if n.IsLocal() {
-			localNodeID = n.ID
-		}
-	}
-	vmSchedStore.MigrateLegacy(localNodeID)
-	schedCompute := func(nodeID string) (compute.Backend, error) {
-		if nodeID == localNodeID || nodeID == "" {
-			if computeBackend == nil {
-				return nil, fmt.Errorf("compute backend not connected")
-			}
-			return computeBackend, nil
-		}
-		node, ok := nodesReg.Get(nodeID)
-		if !ok || !node.Enabled {
-			return nil, fmt.Errorf("scheduled node %q is not registered or disabled", nodeID)
-		}
-		if node.Driver() != nodes.BackendLibvirt {
-			return nil, fmt.Errorf("scheduled actions are only supported for libvirt nodes, not %q", nodeID)
-		}
-		conn, err := libvirtPool.Connector(context.Background(), node)
-		if err != nil {
-			return nil, err
-		}
-		return compute.NewKVMBackend(conn), nil
-	}
-	vmScheduler := vmsched.NewScheduler(vmSchedStore, func(nodeID, vmID, action string) error {
-		be, err := schedCompute(nodeID)
-		if err != nil {
-			return err
-		}
-		switch action {
-		case "start":
-			return be.StartDomain(vmID)
-		case "stop":
-			return be.ShutdownDomain(vmID)
-		}
-		return fmt.Errorf("unknown action %q", action)
-	}, func(nodeID, vmID string, maxKeep int) error {
-		be, err := schedCompute(nodeID)
-		if err != nil {
-			return err
-		}
-		snapName := "auto-" + time.Now().Format("20060102-150405")
-		_, err = be.CreateSnapshot(vmID, models.CreateSnapshotRequest{
-			Name:        snapName,
-			Description: "Automated snapshot by scheduler",
-		})
-		if err != nil {
-			return err
-		}
-		if maxKeep > 0 {
-			snaps, err := be.ListSnapshots(vmID)
-			if err == nil {
-				var autoSnaps []models.Snapshot
-				for _, s := range snaps {
-					if strings.HasPrefix(s.Name, "auto-") {
-						autoSnaps = append(autoSnaps, s)
-					}
-				}
-				sort.Slice(autoSnaps, func(i, j int) bool {
-					return autoSnaps[i].CreationTime < autoSnaps[j].CreationTime
-				})
-				if len(autoSnaps) > maxKeep {
-					toDelete := len(autoSnaps) - maxKeep
-					for i := 0; i < toDelete; i++ {
-						targetID := autoSnaps[i].ID
-						if targetID == "" {
-							targetID = autoSnaps[i].Name
-						}
-						_, _ = be.DeleteSnapshot(vmID, targetID)
-					}
-				}
-			}
-		}
-		return nil
-	}, logger)
-	vmScheduler.Start()
-	logger.Info("vmsched_ready")
-
-	// Host package-update scheduler: automatic upgrades via cron. The run
-	// callback is wired in NewRouter once the Handler exists.
-	hostSchedStore := hostsched.NewStore(cfg.DataDir)
-	if herr := hostSchedStore.Load(); herr != nil {
-		logger.Warn("hostsched_load_failed", "err", herr)
-	}
-	hostScheduler := hostsched.NewScheduler(hostSchedStore, nil, logger)
-	hostScheduler.Start()
-	logger.Info("hostsched_ready")
-
-	jail, err := netguard.New(cfg.DataDir, logger)
-	if err != nil {
-		logger.Warn("jail_init_failed", "err", err)
-	}
-	// The ban list came from the shared volume; the nft set is node-local,
-	// so this node must rebuild it after a failover.
-	if err == nil && jail != nil {
-		// Every firewall Apply recreates `ip webkvm`, so the renderer must
-		// re-emit the live bans or the jail_blacklist set would come back
-		// empty while the jail still lists those IPs as banned.
-		fwMgr.SetJailBans(jail.ActiveBans)
-		if n := jail.ReapplyBans(); n > 0 {
-			logger.Info("jail_bans_restored", "count", n)
-		}
-	}
-	if notifier != nil {
-		jail.SetAlertFunc(func(level, subject, msg string) {
-			notifier.Record(level, subject, msg)
-		})
-	}
-	// Background feed of the HA fencing evidence ledger (only probes while
-	// modules.cluster_ha is on).
-	(&ha.FencingCollector{DataDir: cfg.DataDir, Logger: logger,
-		Enabled: func() bool { return settingsStore.GetBool("modules.cluster_ha") }}).Start(eventCtx)
-
-	go jail.Janitor(eventCtx)
-	go jail.StartSSHWatcher(eventCtx)
+	// Schedulers: VM power/snapshots, host updates, and the SSH/login jail.
+	sched := wireSchedulers(schedulerDeps{
+		cfg:      cfg,
+		settings: settingsStore,
+		logger:   logger,
+		eventCtx: eventCtx,
+		nodes:    nodesReg,
+		pool:     libvirtPool,
+		compute:  func() compute.Backend { return computeBackend },
+		notifier: notifier,
+		fw:       fwMgr,
+	})
+	vmSchedStore := sched.vmSchedStore
+	vmScheduler := sched.vmScheduler
+	hostSchedStore := sched.hostSchedStore
+	hostScheduler := sched.hostScheduler
+	jail := sched.jail
 
 	// S.M.A.R.T. background health watcher
 	var smartAlertFn smart.AlertFunc

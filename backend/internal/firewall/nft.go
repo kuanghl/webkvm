@@ -130,6 +130,59 @@ func (m *Manager) jailBans() []string {
 	return fn()
 }
 
+// The jail_blacklist set belongs to this package: the table is rendered here,
+// so element changes must be issued from here too. netguard decides WHO is
+// banned and calls these through netguard.BanSink; before this, netguard forked
+// `nft add element` against a table it did not own, coordinated only by a
+// hard-coded table name in two packages.
+//
+// AddJailBan is idempotent and safe on a fresh host (it creates the table and
+// the set first); a failure is returned so netguard can log it and keep its
+// in-memory state consistent with the kernel.
+
+// AddJailBan installs a ban with its remaining lifetime.
+func (m *Manager) AddJailBan(ip string, ttl time.Duration) error {
+	parsed := net.ParseIP(ip)
+	if parsed == nil || parsed.To4() == nil {
+		return fmt.Errorf("invalid or unsupported IP address %q (must be IPv4)", ip)
+	}
+	secs := int(ttl.Seconds())
+	if secs <= 0 {
+		return nil
+	}
+	// The table and the set may not exist yet: the firewall can be applied
+	// after the first failed login. Both commands are no-ops when present.
+	_, _ = runHost("nft", "add", "table", "ip", "webkvm")
+	_, _ = runHost("nft", "add", "set", "ip", "webkvm", "jail_blacklist",
+		"{ type ipv4_addr; flags timeout; }")
+	out, err := runHost("nft", "add", "element", "ip", "webkvm", "jail_blacklist",
+		fmt.Sprintf("{ %s timeout %ds }", parsed.String(), secs))
+	if err != nil {
+		return fmt.Errorf("nft add element: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// RemoveJailBan lifts a ban. A missing table/set/element counts as success:
+// the goal (this IP is not blocked) already holds.
+func (m *Manager) RemoveJailBan(ip string) error {
+	parsed := net.ParseIP(ip)
+	if parsed == nil || parsed.To4() == nil {
+		return fmt.Errorf("invalid or unsupported IP address %q (must be IPv4)", ip)
+	}
+	out, err := runHost("nft", "delete", "element", "ip", "webkvm", "jail_blacklist",
+		fmt.Sprintf("{ %s }", parsed.String()))
+	if err != nil {
+		msg := strings.ToLower(string(out))
+		if strings.Contains(msg, "no such file") || strings.Contains(msg, "does not exist") ||
+			strings.Contains(msg, "no such element") {
+			return nil
+		}
+		return fmt.Errorf("nft delete element: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
 // managementPolicy resolves the @mgmt allow-set rendered into the ruleset.
 // enforce is false when the operator has not restricted the management
 // ports, in which case no drop is emitted at all.

@@ -58,6 +58,16 @@ type JailConfig struct {
 // AlertFunc callback for notifying external services when bans occur.
 type AlertFunc func(level, subject, msg string)
 
+// BanSink installs and lifts a kernel-space ban. The nftables table
+// (`ip webkvm`) belongs to internal/firewall — it is rendered there on every
+// apply — so netguard must not fork nft against it. The firewall Manager
+// implements this interface; main wires it at startup. Without a sink (tests,
+// or a build with no firewall) netguard keeps its own best-effort CLI writer.
+type BanSink interface {
+	AddJailBan(ip string, ttl time.Duration) error
+	RemoveJailBan(ip string) error
+}
+
 // Jail manages active IP bans, multiple jail definitions, whitelist networks,
 // and enforces kernel space drops via nftables.
 type Jail struct {
@@ -77,6 +87,8 @@ type Jail struct {
 
 	alertFn AlertFunc
 	logger  *slog.Logger
+	// sink, when set, owns the kernel side of a ban (the firewall's nft table).
+	sink BanSink
 	// applyBan installs the kernel-space ban. It is a field so tests can
 	// assert that X-Forwarded-For addresses never reach nftables.
 	applyBan func(ip string, duration time.Duration)
@@ -143,7 +155,7 @@ func New(dataDir string, logger *slog.Logger) (*Jail, error) {
 		cfg:      DefaultConfig(),
 		logger:   logger,
 	}
-	j.applyBan = j.applyNftBan
+	j.applyBan = j.installBan
 
 	if dataDir != "" {
 		j.configPath = filepath.Join(dataDir, "jail.json")
@@ -178,6 +190,14 @@ func NewJail(maxAttempts int, window, banDuration time.Duration, logger *slog.Lo
 		j.cfg.WebKVMJail.BanDuration = int(banDuration.Seconds())
 	}
 	return j
+}
+
+// SetBanSink routes kernel ban add/remove through the owner of the nftables
+// table. Called once at startup with the firewall manager.
+func (j *Jail) SetBanSink(s BanSink) {
+	j.mu.Lock()
+	j.sink = s
+	j.mu.Unlock()
 }
 
 // SetAlertFunc registers a callback to receive ban alerts.
@@ -644,7 +664,7 @@ func (j *Jail) Unban(ipStr string) error {
 	}
 	j.mu.Unlock()
 
-	return j.removeNftBan(cleanIP)
+	return j.liftBan(cleanIP)
 }
 
 // ListBanned returns all currently active bans.
@@ -717,7 +737,7 @@ func (j *Jail) AddWhitelist(cidrStr, desc string) error {
 	}
 	for _, ip := range toUnban {
 		delete(j.banned, ip)
-		_ = j.removeNftBan(ip)
+		_ = j.liftBan(ip)
 	}
 	if len(toUnban) > 0 {
 		if err := j.saveBansLocked(); err != nil {
@@ -905,6 +925,38 @@ func (j *Jail) applyNftBan(ip string, duration time.Duration) {
 		"{ type ipv4_addr; flags timeout; }")
 	// Best-effort insertion into nftables set if nft is present
 	_, _ = runHost("nft", "add", "element", "ip", "webkvm", "jail_blacklist", fmt.Sprintf("{ %s timeout %ds }", parsed.String(), secs))
+}
+
+// installBan is the applyBan implementation: the firewall's sink when wired,
+// otherwise the local nft CLI (tests / standalone builds).
+func (j *Jail) installBan(ip string, duration time.Duration) {
+	j.mu.RLock()
+	sink := j.sink
+	j.mu.RUnlock()
+	if sink != nil {
+		if err := sink.AddJailBan(ip, duration); err == nil {
+			return
+		} else {
+			j.logger.Warn("jail_ban_sink_failed", "ip", ip, "err", err)
+		}
+	}
+	j.applyNftBan(ip, duration)
+}
+
+// liftBan removes the kernel ban through the owner of the table, falling back
+// to the local CLI writer when no sink is wired.
+func (j *Jail) liftBan(ip string) error {
+	j.mu.RLock()
+	sink := j.sink
+	j.mu.RUnlock()
+	if sink != nil {
+		if err := sink.RemoveJailBan(ip); err == nil {
+			return nil
+		} else {
+			j.logger.Warn("jail_unban_sink_failed", "ip", ip, "err", err)
+		}
+	}
+	return j.removeNftBan(ip)
 }
 
 func (j *Jail) removeNftBan(ip string) error {
