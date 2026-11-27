@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"os/exec"
 	"sort"
 	"strings"
 )
@@ -76,7 +75,7 @@ func IsManagedBridge(name string) bool {
 // the host's default route goes through (i.e. removing it would cut
 // the host off its own gateway).
 func carriesDefaultRoute(name string) bool {
-	out, err := exec.Command("ip", "-4", "route", "show", "default").Output()
+	out, err := runHostOutput("ip", "-4", "route", "show", "default")
 	if err != nil {
 		return false
 	}
@@ -95,7 +94,7 @@ func carriesDefaultRoute(name string) bool {
 // goes through (e.g. "eth0"), or "" if there is none. Used to scope a
 // NAT bridge's masquerade rule to the real internet-facing interface.
 func defaultUplink() string {
-	out, err := exec.Command("ip", "-4", "route", "show", "default").Output()
+	out, err := runHostOutput("ip", "-4", "route", "show", "default")
 	if err != nil {
 		return ""
 	}
@@ -240,7 +239,7 @@ func readBridgeSlaves(name string) []string {
 // firstIPv4 returns the first non-loopback, non-link-local IPv4 CIDR
 // assigned to the interface, or "" if none.
 func firstIPv4(name string) string {
-	out, err := exec.Command("ip", "-4", "-o", "addr", "show", "dev", name, "scope", "global").Output()
+	out, err := runHostOutput("ip", "-4", "-o", "addr", "show", "dev", name, "scope", "global")
 	if err != nil {
 		return ""
 	}
@@ -274,7 +273,7 @@ func dummyNameFor(bridge string) string {
 // Returns the IPv4 CIDR that was moved off iface (so the caller can
 // persist it and restore it on delete), or "" if iface had none.
 func createDirectBridge(name, iface string, vlanAware bool) (movedCIDR string, err error) {
-	if out, cerr := exec.Command("ip", "link", "add", "name", name, "type", "bridge").CombinedOutput(); cerr != nil {
+	if out, cerr := runHost("ip", "link", "add", "name", name, "type", "bridge"); cerr != nil {
 		return "", fmt.Errorf("ip link add %s: %v: %s", name, cerr, strings.TrimSpace(string(out)))
 	}
 
@@ -285,21 +284,21 @@ func createDirectBridge(name, iface string, vlanAware bool) (movedCIDR string, e
 	// holding it — never a window with no IP anywhere.
 	moved, merr := moveIPv4ToBridge(iface, name)
 	if merr != nil {
-		exec.Command("ip", "link", "del", name).Run()
+		_, _ = runHost("ip", "link", "del", name)
 		return "", fmt.Errorf("move IP from %s to %s: %v", iface, name, merr)
 	}
 
 	cleanUp := func(reason error) (string, error) {
-		exec.Command("ip", "link", "set", iface, "nomaster").Run()
+		_, _ = runHost("ip", "link", "set", iface, "nomaster")
 		if moved != "" {
 			_ = restoreIPv4FromBridge(name, iface, moved)
 		}
-		exec.Command("ip", "link", "set", name, "down").Run()
-		exec.Command("ip", "link", "del", name).Run()
+		_, _ = runHost("ip", "link", "set", name, "down")
+		_, _ = runHost("ip", "link", "del", name)
 		return "", reason
 	}
 
-	if out, aerr := exec.Command("ip", "link", "set", iface, "master", name).CombinedOutput(); aerr != nil {
+	if out, aerr := runHost("ip", "link", "set", iface, "master", name); aerr != nil {
 		return cleanUp(fmt.Errorf("ip link set %s master %s: %v: %s", iface, name, aerr, strings.TrimSpace(string(out))))
 	}
 
@@ -307,16 +306,16 @@ func createDirectBridge(name, iface string, vlanAware bool) (movedCIDR string, e
 	// into a bridge does not implicitly bring it up on every kernel/
 	// driver — without this the bridge is left in NO-CARRIER until an
 	// operator manually runs `ip link set <iface> up`.
-	if out, uerr := exec.Command("ip", "link", "set", iface, "up").CombinedOutput(); uerr != nil {
+	if out, uerr := runHost("ip", "link", "set", iface, "up"); uerr != nil {
 		return cleanUp(fmt.Errorf("ip link set %s up: %v: %s", iface, uerr, strings.TrimSpace(string(out))))
 	}
 
-	if out, berr := exec.Command("ip", "link", "set", name, "up").CombinedOutput(); berr != nil {
+	if out, berr := runHost("ip", "link", "set", name, "up"); berr != nil {
 		return cleanUp(fmt.Errorf("ip link set %s up: %v: %s", name, berr, strings.TrimSpace(string(out))))
 	}
 
 	if vlanAware {
-		exec.Command("ip", "link", "set", name, "type", "bridge", "vlan_filtering", "1").Run()
+		_, _ = runHost("ip", "link", "set", name, "type", "bridge", "vlan_filtering", "1")
 	}
 	return moved, nil
 }
@@ -326,7 +325,7 @@ func createDirectBridge(name, iface string, vlanAware bool) (movedCIDR string, e
 // `from` had no global IPv4 — fine for setups where the bridge will be
 // DHCP'd). The destination interface must already exist.
 func moveIPv4ToBridge(from, to string) (string, error) {
-	out, err := exec.Command("ip", "-4", "-o", "addr", "show", "dev", from, "scope", "global").Output()
+	out, err := runHostOutput("ip", "-4", "-o", "addr", "show", "dev", from, "scope", "global")
 	if err != nil {
 		return "", fmt.Errorf("read %s IPs: %v", from, err)
 	}
@@ -365,11 +364,11 @@ func moveIPv4ToBridge(from, to string) (string, error) {
 		dest := fmt.Sprintf("%s/%d", ip.String(), prefix)
 		// Add to the bridge first, then remove from the slave, to
 		// keep connectivity throughout.
-		if out, aerr := exec.Command("ip", "addr", "add", dest, "dev", to).CombinedOutput(); aerr != nil {
+		if out, aerr := runHost("ip", "addr", "add", dest, "dev", to); aerr != nil {
 			return "", fmt.Errorf("ip addr add to %s: %v: %s", to, aerr, strings.TrimSpace(string(out)))
 		}
-		if out, derr := exec.Command("ip", "addr", "del", cidr, "dev", from).CombinedOutput(); derr != nil {
-			exec.Command("ip", "addr", "del", dest, "dev", to).Run()
+		if out, derr := runHost("ip", "addr", "del", cidr, "dev", from); derr != nil {
+			_, _ = runHost("ip", "addr", "del", dest, "dev", to)
 			return "", fmt.Errorf("ip addr del from %s: %v: %s", from, derr, strings.TrimSpace(string(out)))
 		}
 		return dest, nil // only one address can be primary anyway
@@ -387,9 +386,9 @@ func restoreIPv4FromBridge(bridge, iface, movedCIDR string) error {
 	if movedCIDR == "" {
 		return nil
 	}
-	if out, err := exec.Command("ip", "addr", "add", movedCIDR, "dev", iface).CombinedOutput(); err != nil {
+	if out, err := runHost("ip", "addr", "add", movedCIDR, "dev", iface); err != nil {
 		return fmt.Errorf("ip addr add %s to %s: %v: %s", movedCIDR, iface, err, strings.TrimSpace(string(out)))
 	}
-	exec.Command("ip", "addr", "del", movedCIDR, "dev", bridge).Run()
+	_, _ = runHost("ip", "addr", "del", movedCIDR, "dev", bridge)
 	return nil
 }

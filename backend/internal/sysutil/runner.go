@@ -19,6 +19,16 @@ type InputCommandRunner interface {
 	RunInput(ctx context.Context, name string, input []byte, args ...string) ([]byte, error)
 }
 
+// OutputCommandRunner extends CommandRunner with stdout-only capture. Some host
+// queries are parsed (systemd-escape, `ip -o addr show`, `nft list`), and a
+// warning on stderr would corrupt the result; the combined output that Run
+// returns is only right when the caller shows or logs it.
+//
+// It is an optional capability: callers type-assert it and fall back to Run.
+type OutputCommandRunner interface {
+	RunOutput(ctx context.Context, name string, args ...string) ([]byte, error)
+}
+
 // OSCommandRunner executes commands directly on the host system.
 type OSCommandRunner struct{}
 
@@ -29,6 +39,14 @@ func (r *OSCommandRunner) Run(ctx context.Context, name string, args ...string) 
 	// name and separate argv entries; this wrapper never invokes a shell.
 	cmd := exec.CommandContext(ctx, name, args...)
 	return cmd.CombinedOutput()
+}
+
+// RunOutput runs a command and returns stdout only.
+func (r *OSCommandRunner) RunOutput(ctx context.Context, name string, args ...string) ([]byte, error) {
+	// codeql[go/command-injection] Hard-coded command name and separate argv;
+	// this wrapper never invokes a shell.
+	cmd := exec.CommandContext(ctx, name, args...)
+	return cmd.Output()
 }
 
 // RunInput runs a command with a byte slice connected to stdin.
@@ -48,6 +66,8 @@ func (r *OSCommandRunner) RunWithTimeout(name string, timeout time.Duration, arg
 type MockCommandRunner struct {
 	Handler      func(ctx context.Context, name string, args ...string) ([]byte, error)
 	InputHandler func(ctx context.Context, name string, input []byte, args ...string) ([]byte, error)
+	// OutputHandler, when set, answers RunOutput; nil falls back to Handler.
+	OutputHandler func(ctx context.Context, name string, args ...string) ([]byte, error)
 }
 
 func (m *MockCommandRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
@@ -55,6 +75,13 @@ func (m *MockCommandRunner) Run(ctx context.Context, name string, args ...string
 		return m.Handler(ctx, name, args...)
 	}
 	return nil, nil
+}
+
+func (m *MockCommandRunner) RunOutput(ctx context.Context, name string, args ...string) ([]byte, error) {
+	if m.OutputHandler != nil {
+		return m.OutputHandler(ctx, name, args...)
+	}
+	return m.Run(ctx, name, args...)
 }
 
 func (m *MockCommandRunner) RunInput(ctx context.Context, name string, input []byte, args ...string) ([]byte, error) {

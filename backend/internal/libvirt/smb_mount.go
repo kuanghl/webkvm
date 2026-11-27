@@ -3,7 +3,6 @@ package libvirt
 import (
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 )
@@ -46,7 +45,7 @@ func smbCredentialsPath(poolName string) string {
 // escaped form of its own target path, and hand-rolling systemd's
 // escaping rules is more fragile than just asking the real binary.
 func smbMountUnitName(mountpoint string) (string, error) {
-	out, err := exec.Command("systemd-escape", "--path", "--suffix=mount", mountpoint).Output()
+	out, err := runHostOutput("systemd-escape", "--path", "--suffix=mount", mountpoint)
 	if err != nil {
 		return "", fmt.Errorf("systemd-escape: %w", err)
 	}
@@ -115,16 +114,16 @@ WantedBy=multi-user.target
 		return fmt.Errorf("write mount unit: %w", err)
 	}
 
-	if out, err := exec.Command("systemctl", "daemon-reload").CombinedOutput(); err != nil {
+	if out, err := runHost("systemctl", "daemon-reload"); err != nil {
 		os.Remove(unitPath)
 		os.Remove(credPath)
 		return fmt.Errorf("daemon-reload: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
-	if out, err := exec.Command("systemctl", "enable", "--now", unitName).CombinedOutput(); err != nil {
-		exec.Command("systemctl", "disable", unitName).Run() //nolint:errcheck
+	if out, err := runHost("systemctl", "enable", "--now", unitName); err != nil {
+		_, _ = runHost("systemctl", "disable", unitName) //nolint:errcheck
 		os.Remove(unitPath)
 		os.Remove(credPath)
-		exec.Command("systemctl", "daemon-reload").Run() //nolint:errcheck
+		_, _ = runHost("systemctl", "daemon-reload") //nolint:errcheck
 		return fmt.Errorf("mount failed: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
 	return nil
@@ -149,14 +148,14 @@ func unmountSMBShare(poolName, mountpoint string) error {
 	// mountpoint, hiding whatever the directory really contains while
 	// every access fails with "unit to trigger not loaded".
 	automountName := strings.TrimSuffix(unitName, ".mount") + ".automount"
-	exec.Command("systemctl", "disable", "--now", automountName).Run() //nolint:errcheck
-	exec.Command("systemctl", "disable", "--now", unitName).Run()      //nolint:errcheck
-	os.Remove(filepath.Join("/etc/systemd/system", automountName))     // lgtm[go/path-injection] - derived from systemd-escape output
+	_, _ = runHost("systemctl", "disable", "--now", automountName) //nolint:errcheck
+	_, _ = runHost("systemctl", "disable", "--now", unitName)      //nolint:errcheck
+	os.Remove(filepath.Join("/etc/systemd/system", automountName)) // lgtm[go/path-injection] - derived from systemd-escape output
 	os.Remove(unitPath)
 	if credPath := smbCredentialsPath(poolName); credPath != "" {
 		os.Remove(credPath)
 	}
-	exec.Command("systemctl", "daemon-reload").Run() //nolint:errcheck
+	_, _ = runHost("systemctl", "daemon-reload") //nolint:errcheck
 	return nil
 }
 

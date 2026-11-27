@@ -356,23 +356,23 @@ func (c *Connector) createDirectNetwork(name string, req models.CreateNetworkReq
 	}
 
 	rollback := func(reason error) (models.Network, error) {
-		exec.Command("ip", "link", "set", iface, "nomaster").Run()
+		_, _ = runHost("ip", "link", "set", iface, "nomaster")
 		if moved != "" {
 			_ = restoreIPv4FromBridge(name, iface, moved)
 		}
-		exec.Command("ip", "link", "set", name, "down").Run()
-		exec.Command("ip", "link", "del", name).Run()
+		_, _ = runHost("ip", "link", "set", name, "down")
+		_, _ = runHost("ip", "link", "del", name)
 		return models.Network{}, reason
 	}
 
 	if cidr != "" && cidr != moved {
-		if out, aerr := exec.Command("ip", "addr", "add", cidr, "dev", name).CombinedOutput(); aerr != nil {
+		if out, aerr := runHost("ip", "addr", "add", cidr, "dev", name); aerr != nil {
 			return rollback(fmt.Errorf("assign %s to %q: %v (%s)", cidr, name, aerr, strings.TrimSpace(string(out))))
 		}
 	}
 
 	if gateway != "" {
-		if out, rerr := exec.Command("ip", "route", "append", "default", "via", gateway, "dev", name, "metric", "1024").CombinedOutput(); rerr != nil {
+		if out, rerr := runHost("ip", "route", "append", "default", "via", gateway, "dev", name, "metric", "1024"); rerr != nil {
 			return rollback(fmt.Errorf("set gateway %s for %q: %v (%s)", gateway, name, rerr, strings.TrimSpace(string(out))))
 		}
 	}
@@ -446,18 +446,18 @@ func (c *Connector) createIsolatedOrNATNetwork(name, kind string, req models.Cre
 		}
 	}
 
-	if out, err := exec.Command("ip", "link", "add", name, "type", "bridge").CombinedOutput(); err != nil {
+	if out, err := runHost("ip", "link", "add", name, "type", "bridge"); err != nil {
 		return models.Network{}, fmt.Errorf("create Linux bridge %q: %v (%s)", name, err, strings.TrimSpace(string(out)))
 	}
 
 	teardown := func() {
-		exec.Command("ip", "link", "set", name, "down").Run()
-		exec.Command("ip", "link", "del", name).Run()
+		_, _ = runHost("ip", "link", "set", name, "down")
+		_, _ = runHost("ip", "link", "del", name)
 	}
 
 	vlanAware := req.VLanAware != nil && *req.VLanAware
 	if vlanAware {
-		if out, err := exec.Command("ip", "link", "set", name, "type", "bridge", "vlan_filtering", "1").CombinedOutput(); err != nil {
+		if out, err := runHost("ip", "link", "set", name, "type", "bridge", "vlan_filtering", "1"); err != nil {
 			teardown()
 			return models.Network{}, fmt.Errorf("enable vlan_filtering on %q: %v (%s)", name, err, strings.TrimSpace(string(out)))
 		}
@@ -466,10 +466,10 @@ func (c *Connector) createIsolatedOrNATNetwork(name, kind string, req models.Cre
 	// Proxmox-style: give the bridge a dummy port for carrier so it's
 	// UP (an empty bridge stays NO-CARRIER/DOWN).
 	dummy := dummyNameFor(name)
-	_ = exec.Command("ip", "link", "add", dummy, "type", "dummy").Run()
-	_ = exec.Command("ip", "link", "set", dummy, "master", name).Run()
-	_ = exec.Command("ip", "link", "set", dummy, "up").Run()
-	_ = exec.Command("ip", "link", "set", name, "up").Run()
+	_, _ = runHost("ip", "link", "add", dummy, "type", "dummy")
+	_, _ = runHost("ip", "link", "set", dummy, "master", name)
+	_, _ = runHost("ip", "link", "set", dummy, "up")
+	_, _ = runHost("ip", "link", "set", name, "up")
 
 	if req.CIDR != "" {
 		gwIP := req.Gateway
@@ -482,7 +482,7 @@ func (c *Connector) createIsolatedOrNATNetwork(name, kind string, req models.Cre
 		}
 		bridgeIPWithMask := gwIP + cidrMask
 
-		if out, err := exec.Command("ip", "addr", "add", bridgeIPWithMask, "dev", name).CombinedOutput(); err != nil {
+		if out, err := runHost("ip", "addr", "add", bridgeIPWithMask, "dev", name); err != nil {
 			teardown()
 			return models.Network{}, fmt.Errorf("assign %s to %q: %v (%s)", bridgeIPWithMask, name, err, strings.TrimSpace(string(out)))
 		}
@@ -549,7 +549,7 @@ func (c *Connector) createIsolatedOrNATNetwork(name, kind string, req models.Cre
 				return models.Network{}, fmt.Errorf("apply NAT rule for %q: %w", name, err)
 			}
 		}
-		_ = exec.Command("sysctl", "-w", "net.ipv4.ip_forward=1").Run()
+		_, _ = runHost("sysctl", "-w", "net.ipv4.ip_forward=1")
 	}
 
 	return networkView(name), nil
@@ -578,12 +578,12 @@ func removeDnsmasqUnit(br string) {
 	if _, err := os.Stat(svcPath); err != nil {
 		return
 	}
-	exec.Command("systemctl", "stop", "webkvm-"+br+"-dnsmasq.service").Run()
-	exec.Command("systemctl", "disable", "webkvm-"+br+"-dnsmasq.service").Run()
+	_, _ = runHost("systemctl", "stop", "webkvm-"+br+"-dnsmasq.service")
+	_, _ = runHost("systemctl", "disable", "webkvm-"+br+"-dnsmasq.service")
 	os.Remove(svcPath)                               // lgtm[go/path-injection] - br validated by every caller, see func comment
 	os.Remove("/etc/webkvm/" + br + "-dnsmasq.conf") // lgtm[go/path-injection] - br validated by every caller, see func comment
 	os.Remove(leaseFilePath(br))                     // lgtm[go/path-injection] - br validated by every caller, see func comment
-	exec.Command("systemctl", "daemon-reload").Run()
+	_, _ = runHost("systemctl", "daemon-reload")
 }
 
 // validDNSList reports whether every entry in dns is a parseable IP
@@ -729,7 +729,7 @@ func applyBridgeMTU(br string, mtu int) error {
 	if mtu < 576 || mtu > 9216 {
 		return fmt.Errorf("MTU %d out of range (576..9216)", mtu)
 	}
-	if out, err := exec.Command("ip", "link", "set", "dev", br, "mtu", strconv.Itoa(mtu)).CombinedOutput(); err != nil {
+	if out, err := runHost("ip", "link", "set", "dev", br, "mtu", strconv.Itoa(mtu)); err != nil {
 		return fmt.Errorf("set MTU %d on %s: %v (%s)", mtu, br, err, strings.TrimSpace(string(out)))
 	}
 	return nil
@@ -826,11 +826,11 @@ WantedBy=multi-user.target
 	if err := os.WriteFile(svcPath, []byte(unit), 0644); err != nil {
 		return fmt.Errorf("write dnsmasq unit for %q: %w", br, err)
 	}
-	if out, err := exec.Command("systemctl", "daemon-reload").CombinedOutput(); err != nil {
+	if out, err := runHost("systemctl", "daemon-reload"); err != nil {
 		return fmt.Errorf("systemctl daemon-reload: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
-	_ = exec.Command("systemctl", "enable", "webkvm-"+br+"-dnsmasq.service").Run()
-	if out, err := exec.Command("systemctl", "restart", "webkvm-"+br+"-dnsmasq.service").CombinedOutput(); err != nil {
+	_, _ = runHost("systemctl", "enable", "webkvm-"+br+"-dnsmasq.service")
+	if out, err := runHost("systemctl", "restart", "webkvm-"+br+"-dnsmasq.service"); err != nil {
 		return fmt.Errorf("start dnsmasq for %q: %v (%s)", br, err, strings.TrimSpace(string(out)))
 	}
 	return nil
@@ -924,10 +924,10 @@ func (c *Connector) DeleteNetwork(id string) error {
 		}
 	}
 
-	exec.Command("ip", "link", "set", id, "down").Run()
+	_, _ = runHost("ip", "link", "set", id, "down")
 	for _, s := range physical {
-		exec.Command("ip", "link", "set", s, "nomaster").Run()
-		exec.Command("ip", "link", "set", s, "up").Run()
+		_, _ = runHost("ip", "link", "set", s, "nomaster")
+		_, _ = runHost("ip", "link", "set", s, "up")
 		if s == rec.Interface && rec.MovedIPv4 != "" {
 			if err := restoreIPv4FromBridge(id, s, rec.MovedIPv4); err != nil {
 				slog.Default().Warn("network_delete_restore_ip_failed", "bridge", id, "interface", s, "err", err)
@@ -935,10 +935,10 @@ func (c *Connector) DeleteNetwork(id string) error {
 		}
 	}
 	if _, err := os.Stat("/sys/class/net/" + dummy); err == nil {
-		exec.Command("ip", "link", "set", dummy, "nomaster").Run()
-		exec.Command("ip", "link", "del", dummy).Run()
+		_, _ = runHost("ip", "link", "set", dummy, "nomaster")
+		_, _ = runHost("ip", "link", "del", dummy)
 	}
-	if out, err := exec.Command("ip", "link", "del", id).CombinedOutput(); err != nil {
+	if out, err := runHost("ip", "link", "del", id); err != nil {
 		return fmt.Errorf("ip link del %s: %v: %s", id, err, strings.TrimSpace(string(out)))
 	}
 	return nil
@@ -978,18 +978,18 @@ func (c *Connector) UpdateNetwork(name string, req models.UpdateNetworkRequest) 
 		// When multiple physical uplinks are attached to the same bridge,
 		// enable STP (Spanning Tree Protocol) to avoid catastrophic Layer 2 broadcast storms.
 		if physicalCount > 1 {
-			_ = exec.Command("ip", "link", "set", name, "type", "bridge", "stp_state", "1").Run()
+			_, _ = runHost("ip", "link", "set", name, "type", "bridge", "stp_state", "1")
 		}
 
 		// Flush IP from slave interface before enslaving to prevent ARP/routing conflict
-		_ = exec.Command("ip", "addr", "flush", "dev", sl).Run()
+		_, _ = runHost("ip", "addr", "flush", "dev", sl)
 
 		// Bring slave up and enslave to bridge
-		_ = exec.Command("ip", "link", "set", sl, "up").Run()
-		if out, err := exec.Command("ip", "link", "set", sl, "master", name).CombinedOutput(); err != nil {
+		_, _ = runHost("ip", "link", "set", sl, "up")
+		if out, err := runHost("ip", "link", "set", sl, "master", name); err != nil {
 			// Rollback newly attached slaves
 			for _, prev := range attachedSlaves {
-				_ = exec.Command("ip", "link", "set", prev, "nomaster").Run()
+				_, _ = runHost("ip", "link", "set", prev, "nomaster")
 			}
 			return models.Network{}, fmt.Errorf("attach %s to %s: %v (%s)", sl, name, err, strings.TrimSpace(string(out)))
 		}
@@ -1000,7 +1000,7 @@ func (c *Connector) UpdateNetwork(name string, req models.UpdateNetworkRequest) 
 	for _, sl := range req.RemoveSlaves {
 		sl = strings.TrimSpace(sl)
 		if validIfaceName(sl) {
-			if out, err := exec.Command("ip", "link", "set", sl, "nomaster").CombinedOutput(); err != nil {
+			if out, err := runHost("ip", "link", "set", sl, "nomaster"); err != nil {
 				return models.Network{}, fmt.Errorf("detach %s from %s: %v (%s)", sl, name, err, strings.TrimSpace(string(out)))
 			}
 		}
@@ -1011,7 +1011,7 @@ func (c *Connector) UpdateNetwork(name string, req models.UpdateNetworkRequest) 
 		if *req.VLanAware {
 			val = "1"
 		}
-		if out, err := exec.Command("ip", "link", "set", name, "type", "bridge", "vlan_filtering", val).CombinedOutput(); err != nil {
+		if out, err := runHost("ip", "link", "set", name, "type", "bridge", "vlan_filtering", val); err != nil {
 			return models.Network{}, fmt.Errorf("set vlan_filtering: %v: %s", err, strings.TrimSpace(string(out)))
 		}
 	}
@@ -1150,7 +1150,7 @@ func (c *Connector) StartNetwork(name string) (models.Network, error) {
 	if !isLinuxBridge(name) {
 		return models.Network{}, fmt.Errorf("bridge %q not found: %w", name, ErrNetworkNotFound)
 	}
-	if out, err := exec.Command("ip", "link", "set", name, "up").CombinedOutput(); err != nil {
+	if out, err := runHost("ip", "link", "set", name, "up"); err != nil {
 		return models.Network{}, fmt.Errorf("ip link set %s up: %v: %s", name, err, strings.TrimSpace(string(out)))
 	}
 	return networkView(name), nil
@@ -1163,7 +1163,7 @@ func (c *Connector) StopNetwork(name string) (models.Network, error) {
 	if IsManagedBridge(name) {
 		return models.Network{}, fmt.Errorf("bridge %q is the host's primary bridge and cannot be stopped", name)
 	}
-	if out, err := exec.Command("ip", "link", "set", name, "down").CombinedOutput(); err != nil {
+	if out, err := runHost("ip", "link", "set", name, "down"); err != nil {
 		return models.Network{}, fmt.Errorf("ip link set %s down: %v: %s", name, err, strings.TrimSpace(string(out)))
 	}
 	return networkView(name), nil
@@ -1172,7 +1172,7 @@ func (c *Connector) StopNetwork(name string) (models.Network, error) {
 // bridgeIPv4 returns the bridge's IPv4 CIDR (e.g. "192.168.50.30/24"), or ""
 // when the bridge has no IPv4 address.
 func bridgeIPv4(br string) string {
-	out, err := exec.Command("ip", "-4", "-o", "addr", "show", "dev", br, "scope", "global").CombinedOutput()
+	out, err := runHost("ip", "-4", "-o", "addr", "show", "dev", br, "scope", "global")
 	if err != nil {
 		return ""
 	}
