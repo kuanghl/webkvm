@@ -15,7 +15,6 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"webkvm/internal/models"
-	"webkvm/internal/sysutil"
 )
 
 // listHostInterfaces returns the host's physical/wireless network interfaces
@@ -32,14 +31,7 @@ import (
 // hostIfaceRunner executes the ip(8) commands behind the host-interface API.
 // It is a package variable so tests can swap it (MockCommandRunner) instead of
 // depending on the host's real network configuration.
-var hostIfaceRunner sysutil.CommandRunner = sysutil.DefaultRunner
-
-// SetHostIfaceRunner replaces the runner (tests).
-func SetHostIfaceRunner(r sysutil.CommandRunner) {
-	if r != nil {
-		hostIfaceRunner = r
-	}
-}
+var _ = hostRunner // the runner lives in runner.go
 
 // ipRun runs one bounded ip(8) command. These are local netlink calls; anything
 // that takes longer is a hung kernel/interface and the request must fail
@@ -48,7 +40,7 @@ func SetHostIfaceRunner(r sysutil.CommandRunner) {
 func ipRun(ctx context.Context, args ...string) ([]byte, error) {
 	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	return hostIfaceRunner.Run(cctx, "ip", args...)
+	return hostRunner.Run(cctx, "ip", args...)
 }
 
 func (h *Handler) ListHostInterfaces(w http.ResponseWriter, r *http.Request) {
@@ -587,7 +579,7 @@ func (h *Handler) CreateHostBond(w http.ResponseWriter, r *http.Request) {
 	// If netplan is available and target bridge is specified, persist to Netplan first
 	// so systemd-networkd doesn't fight the live enslavement.
 	if hasNetplan() && targetBridge != "" {
-		if err := persistNetplanBond(targetBridge, name, mode, req.Interfaces); err != nil {
+		if err := persistNetplanBond(ctx, targetBridge, name, mode, req.Interfaces); err != nil {
 			jsonErr(w, http.StatusInternalServerError, fmt.Sprintf("failed to configure netplan bond: %v", err))
 			return
 		}

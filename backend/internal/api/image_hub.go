@@ -5,7 +5,6 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -288,11 +287,10 @@ func (h *Handler) DeleteContainerImage(w http.ResponseWriter, r *http.Request) {
 		delErr = h.compute.DeleteIncusImage(fp)
 	}
 	if delErr != nil {
-		// Best-effort execution via Incus CLI or API as fallback
-		cmd := exec.Command("incus", "image", "delete", fp)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			cmd2 := exec.Command("lxc", "image", "delete", fp)
-			if out2, err2 := cmd2.CombinedOutput(); err2 != nil {
+		// Best-effort execution via the Incus CLI (the legacy `lxc` alias is
+		// only tried when that fails).
+		if out, err := runHostCtx(r.Context(), "incus", "image", "delete", fp); err != nil {
+			if out2, err2 := runHostCtx(r.Context(), "lxc", "image", "delete", fp); err2 != nil {
 				jsonErr(w, http.StatusInternalServerError, fmt.Sprintf("failed to delete image: %v / %s / %s", delErr, string(out), string(out2)))
 				return
 			}

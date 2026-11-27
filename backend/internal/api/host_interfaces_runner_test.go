@@ -13,9 +13,9 @@ import (
 // logic could only be exercised against the real host. These tests pin the seam.
 func TestGlobalAddrsUsesRunner(t *testing.T) {
 	var got [][]string
-	old := hostIfaceRunner
-	t.Cleanup(func() { hostIfaceRunner = old })
-	SetHostIfaceRunner(&sysutil.MockCommandRunner{
+	old := hostRunner
+	t.Cleanup(func() { hostRunner = old })
+	SetHostRunner(&sysutil.MockCommandRunner{
 		Handler: func(ctx context.Context, name string, args ...string) ([]byte, error) {
 			got = append(got, append([]string{name}, args...))
 			return []byte("2: eno1    inet 192.168.4.171/24 brd 192.168.4.255 scope global eno1\n"), nil
@@ -38,9 +38,9 @@ func TestGlobalAddrsUsesRunner(t *testing.T) {
 // A failing ip(8) must degrade to "this interface has no global IPv4" instead
 // of propagating an error the caller cannot act on.
 func TestHasGlobalIPv4ToleratesRunnerFailure(t *testing.T) {
-	old := hostIfaceRunner
-	t.Cleanup(func() { hostIfaceRunner = old })
-	SetHostIfaceRunner(&sysutil.MockCommandRunner{
+	old := hostRunner
+	t.Cleanup(func() { hostRunner = old })
+	SetHostRunner(&sysutil.MockCommandRunner{
 		Handler: func(ctx context.Context, name string, args ...string) ([]byte, error) {
 			return []byte(`Cannot find device "nope"`), context.DeadlineExceeded
 		},

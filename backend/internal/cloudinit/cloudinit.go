@@ -22,6 +22,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"webkvm/internal/sysutil"
 
 	"github.com/tredoe/osutil/user/crypt/sha512_crypt"
 )
@@ -284,11 +285,11 @@ func BuildNoCloudISO(isoPath string, cfg Config) (string, error) {
 	if _, err := exec.LookPath("xorriso"); err != nil {
 		return "", errors.New("xorriso is required to generate cloud-init seeds (install xorriso)")
 	}
-	cmd := exec.Command("xorriso", "-as", "mkisofs",
+	out, err := sysutil.DefaultRunner.RunWithTimeout("xorriso", 2*time.Minute, "-as", "mkisofs",
 		"-quiet", "-output", isoPath,
 		"-volid", "cidata", "-joliet", "-rock",
 		work)
-	if out, err := cmd.CombinedOutput(); err != nil {
+	if err != nil {
 		_ = os.Remove(isoPath)
 		return "", fmt.Errorf("xorriso failed: %v: %s", err, strings.TrimSpace(string(out)))
 	}

@@ -142,7 +142,7 @@ func waitBackupJob(ctx context.Context, vmID string) error {
 
 // ListCheckpoints returns the checkpoint names for a domain.
 func ListCheckpoints(vmID string) ([]string, error) {
-	out, err := exec.Command("virsh", "checkpoint-list", vmID).Output()
+	out, err := virshOutput("checkpoint-list", vmID)
 	if err != nil {
 		return nil, fmt.Errorf("virsh checkpoint-list: %w", err)
 	}
@@ -160,7 +160,7 @@ func ListCheckpoints(vmID string) ([]string, error) {
 
 // DeleteCheckpoint removes a checkpoint and its bitmap.
 func DeleteCheckpoint(vmID, name string) error {
-	out, err := exec.Command("virsh", "checkpoint-delete", vmID, name).CombinedOutput()
+	out, err := virsh("checkpoint-delete", vmID, name)
 	if err != nil {
 		return fmt.Errorf("virsh checkpoint-delete: %w: %s", err, strings.TrimSpace(string(out)))
 	}

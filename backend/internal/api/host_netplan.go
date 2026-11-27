@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -38,7 +39,7 @@ func hasNetplan() bool {
 }
 
 // persistNetplanBond updates or creates Netplan YAML to persist a bond attached to a bridge.
-func persistNetplanBond(bridge string, bondName string, bondMode string, slaves []string) error {
+func persistNetplanBond(ctx context.Context, bridge string, bondName string, bondMode string, slaves []string) error {
 	if !hasNetplan() {
 		return nil
 	}
@@ -159,7 +160,7 @@ func persistNetplanBond(bridge string, bondName string, bondMode string, slaves 
 	}
 
 	// Validate with netplan generate
-	if genOut, err := exec.Command("netplan", "generate").CombinedOutput(); err != nil {
+	if genOut, err := runHostCtx(ctx, "netplan", "generate"); err != nil {
 		if _, berr := os.Stat(bakPath); berr == nil {
 			_ = os.Rename(bakPath, yamlPath)
 		}
@@ -167,7 +168,7 @@ func persistNetplanBond(bridge string, bondName string, bondMode string, slaves 
 	}
 
 	// Apply netplan
-	if applyOut, err := exec.Command("netplan", "apply").CombinedOutput(); err != nil {
+	if applyOut, err := runHostCtx(ctx, "netplan", "apply"); err != nil {
 		if _, berr := os.Stat(bakPath); berr == nil {
 			_ = os.Rename(bakPath, yamlPath)
 		}
@@ -241,7 +242,7 @@ func revertNetplanBond(bridge string, bondName string, restoreSlave string) erro
 		return fmt.Errorf("write netplan yaml: %w", err)
 	}
 
-	_ = exec.Command("netplan", "generate").Run()
-	_ = exec.Command("netplan", "apply").Run()
+	_, _ = runHost("netplan", "generate")
+	_, _ = runHost("netplan", "apply")
 	return nil
 }

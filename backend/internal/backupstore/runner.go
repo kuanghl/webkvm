@@ -2680,8 +2680,8 @@ func buildExtractCmd(ctx context.Context, src, destDir, name string) (*exec.Cmd,
 	}
 	if strings.HasSuffix(name, ".tar.zst") {
 		if tarSupportsZstd == nil {
-			test := exec.Command("tar", "--zstd", "--help")
-			ok := test.Run() == nil
+			_, err := runHost("tar", "--zstd", "--help")
+			ok := err == nil
 			tarSupportsZstd = &ok
 		}
 		if *tarSupportsZstd {

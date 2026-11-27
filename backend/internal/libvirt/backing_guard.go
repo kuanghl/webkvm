@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
-	"time"
 )
 
 // A linked clone is a qcow2 overlay whose backing file is another
@@ -123,23 +122,10 @@ func isQcow2(path string) bool {
 // backingFileOf returns the absolute backing file path recorded in an
 // image's header, or "" when it has none or cannot be read.
 func backingFileOf(path string) string {
-	// qemu-img can block on a network-backed pool, and this runs in a
-	// loop over a whole directory, so it gets a deadline.
-	cmd := exec.Command("qemu-img", "info", "--output=json", "--force-share", path)
-	done := make(chan struct{})
-	var out []byte
-	var err error
-	go func() {
-		out, err = cmd.Output()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		_ = cmd.Process.Kill()
-		<-done
-		return ""
-	}
+	// qemu-img can block on a network-backed pool, and this runs in a loop
+	// over a whole directory: runHostOutput bounds it (the old code wrapped
+	// exec.Command.Output in a goroutine to add the deadline by hand).
+	out, err := runHostOutput("qemu-img", "info", "--output=json", "--force-share", path)
 	if err != nil {
 		return ""
 	}

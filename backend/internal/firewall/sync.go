@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -40,13 +39,14 @@ func DefaultSyncHooks() SyncHooks {
 		Check: func(path string) error { return runNft("-c", "-f", path) },
 		Apply: func(path string) error { return runNft("-f", path) },
 		TablePresent: func() bool {
-			return exec.Command("nft", "list", "table", "inet", "webkvm_cluster").Run() == nil
+			_, err := runHost("nft", "list", "table", "inet", "webkvm_cluster")
+			return err == nil
 		},
 	}
 }
 
 func runNft(args ...string) error {
-	out, err := exec.Command("nft", args...).CombinedOutput()
+	out, err := runHost("nft", args...)
 	if err != nil {
 		return fmt.Errorf("nft %s: %v: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 	}

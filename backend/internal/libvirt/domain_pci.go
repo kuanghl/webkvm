@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -390,7 +389,7 @@ func (c *Connector) BindPCIDeviceVFIO(addr string) error {
 	// If not already loaded, try modprobe.
 	vfioBindPath := "/sys/bus/pci/drivers/vfio-pci/bind"
 	if _, err := os.Stat(vfioBindPath); err != nil {
-		_ = exec.Command("modprobe", "vfio-pci").Run()
+		_, _ = runHost("modprobe", "vfio-pci")
 		if _, err := os.Stat(vfioBindPath); err != nil {
 			return fmt.Errorf("kernel driver vfio-pci is not available in sysfs (/sys/bus/pci/drivers/vfio-pci not found; check host kernel modules)")
 		}

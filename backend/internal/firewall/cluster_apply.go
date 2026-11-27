@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"os/exec"
 	"strings"
 	"sync"
 	"time"
@@ -274,7 +273,8 @@ func (m *ClusterManager) ApplyInteractive(p ClusterProfile, confirmPath, rollbac
 
 // TableApplied reports whether the cluster table is currently loaded.
 func (m *ClusterManager) TableApplied() bool {
-	return exec.Command("nft", "list", "table", "inet", "webkvm_cluster").Run() == nil
+	_, err := runHost("nft", "list", "table", "inet", "webkvm_cluster")
+	return err == nil
 }
 
 // RefreshBaseline reads the live table so an unconfirmed re-apply rolls back
@@ -290,7 +290,7 @@ func (m *ClusterManager) RefreshBaseline() {
 }
 
 func readClusterTable() string {
-	out, err := exec.Command("nft", "list", "table", "inet", "webkvm_cluster").Output()
+	out, err := runHostOutput("nft", "list", "table", "inet", "webkvm_cluster")
 	if err != nil {
 		return ""
 	}
@@ -319,17 +319,17 @@ func applyClusterRuleset(ruleset string) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	if out, err := exec.Command("nft", "-c", "-f", tmp).CombinedOutput(); err != nil {
+	if out, err := runHost("nft", "-c", "-f", tmp); err != nil {
 		return fmt.Errorf("nft check failed: %v: %s", err, strings.TrimSpace(string(out)))
 	}
-	if out, err := exec.Command("nft", "-f", tmp).CombinedOutput(); err != nil {
+	if out, err := runHost("nft", "-f", tmp); err != nil {
 		return fmt.Errorf("nft apply failed: %v: %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
 
 func flushClusterTable() error {
-	out, err := exec.Command("nft", "delete", "table", "inet", "webkvm_cluster").CombinedOutput()
+	out, err := runHost("nft", "delete", "table", "inet", "webkvm_cluster")
 	if err != nil {
 		msg := strings.ToLower(string(out))
 		if strings.Contains(msg, "no such file") || strings.Contains(msg, "does not exist") {

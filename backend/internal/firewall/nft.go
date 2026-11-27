@@ -7,7 +7,6 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"os/exec"
 	"sort"
 	"strconv"
 	"strings"
@@ -584,12 +583,10 @@ func (m *Manager) applyRuleset(ruleset string) error {
 	// of the ruleset itself (see buildRuleset), so nft applies the
 	// delete and the new definition as ONE atomic transaction: either
 	// the whole new ruleset is live, or the old one is untouched.
-	check := exec.Command("nft", "-c", "-f", tmp)
-	if out, err := check.CombinedOutput(); err != nil {
+	if out, err := runHost("nft", "-c", "-f", tmp); err != nil {
 		return fmt.Errorf("nft check failed: %v: %s", err, strings.TrimSpace(string(out)))
 	}
-	apply := exec.Command("nft", "-f", tmp)
-	if out, err := apply.CombinedOutput(); err != nil {
+	if out, err := runHost("nft", "-f", tmp); err != nil {
 		return fmt.Errorf("nft apply failed: %v: %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil
@@ -598,8 +595,7 @@ func (m *Manager) applyRuleset(ruleset string) error {
 // flushTable deletes the whole webkvm table (used when no rules remain).
 func (m *Manager) flushTable() error {
 	// Delete-if-exists is idempotent and safe.
-	cmd := exec.Command("nft", "delete", "table", "ip", "webkvm")
-	out, err := cmd.CombinedOutput()
+	out, err := runHost("nft", "delete", "table", "ip", "webkvm")
 	if err != nil {
 		// Only "table does not exist" is benign. A permission error,
 		// missing nft binary or any other failure MUST surface, otherwise
@@ -620,7 +616,7 @@ func (m *Manager) flushTable() error {
 // iptables/firewalld, not this package's nftables table, so both are
 // checked.
 func HasNATRuleForBridge(name string) bool {
-	out, err := exec.Command("ip", "-4", "-o", "addr", "show", "dev", name, "scope", "global").Output()
+	out, err := runHostOutput("ip", "-4", "-o", "addr", "show", "dev", name, "scope", "global")
 	if err != nil {
 		return false
 	}
@@ -634,14 +630,14 @@ func HasNATRuleForBridge(name string) bool {
 	if cidr == "" {
 		return false
 	}
-	if out, err := exec.Command("nft", "list", "table", "ip", "webkvm").Output(); err == nil {
+	if out, err := runHostOutput("nft", "list", "table", "ip", "webkvm"); err == nil {
 		if strings.Contains(string(out), cidr) && strings.Contains(string(out), "masquerade") {
 			return true
 		}
 	}
 	_, wantNet, perr := net.ParseCIDR(cidr)
 	if perr == nil {
-		if out, err := exec.Command("iptables", "-t", "nat", "-S", "POSTROUTING").Output(); err == nil {
+		if out, err := runHostOutput("iptables", "-t", "nat", "-S", "POSTROUTING"); err == nil {
 			for _, line := range strings.Split(string(out), "\n") {
 				if !strings.Contains(line, "MASQUERADE") {
 					continue
@@ -660,7 +656,7 @@ func HasNATRuleForBridge(name string) bool {
 // defaultUplinkIface returns the interface the host's default route
 // goes through (e.g. "eth0"), or "" if there is none.
 func defaultUplinkIface() string {
-	out, err := exec.Command("ip", "-4", "route", "show", "default").Output()
+	out, err := runHostOutput("ip", "-4", "route", "show", "default")
 	if err != nil {
 		return ""
 	}

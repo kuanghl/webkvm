@@ -303,6 +303,9 @@ func (h *Handler) HostTerminal(w http.ResponseWriter, r *http.Request) {
 	// one, and the auto-feed in the PTY pump types user and password at
 	// most once each. A rejection hands the prompt back to the
 	// operator, who types it the old way.
+	// Deliberately raw exec: this runs login on a PTY (see the pump below), so
+	// the CommandRunner seam does not apply — it captures output instead of
+	// attaching a terminal.
 	cmd := exec.Command("/bin/login", "-p")
 	var autoFeed *hostAutoFeed
 	if rec := h.machines.HostMachine(); rec.AuthType == sshmachines.AuthPassword && rec.User != "" {

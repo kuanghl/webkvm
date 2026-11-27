@@ -1188,6 +1188,8 @@ func xzFile(src, dst string) error {
 	if _, err := exec.LookPath("xz"); err != nil {
 		return fmt.Errorf("xz is required to decompress this image (install xz-utils)")
 	}
+	// Deliberately raw exec: stdout streams straight into the destination file,
+	// so a runner that buffers the output would load a multi-GB image in RAM.
 	cmd := exec.Command("xz", "-dc", src)
 	out, err := os.Create(dst)
 	if err != nil {

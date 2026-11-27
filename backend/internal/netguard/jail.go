@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -901,11 +900,11 @@ func (j *Jail) applyNftBan(ip string, duration time.Duration) {
 	// The table and set may not exist yet (the firewall can be applied after
 	// the first failed login). Create them best-effort; both commands are
 	// no-ops/ignored when they already exist.
-	_ = exec.Command("nft", "add", "table", "ip", "webkvm").Run()
-	_ = exec.Command("nft", "add", "set", "ip", "webkvm", "jail_blacklist",
-		"{ type ipv4_addr; flags timeout; }").Run()
+	_, _ = runHost("nft", "add", "table", "ip", "webkvm")
+	_, _ = runHost("nft", "add", "set", "ip", "webkvm", "jail_blacklist",
+		"{ type ipv4_addr; flags timeout; }")
 	// Best-effort insertion into nftables set if nft is present
-	_ = exec.Command("nft", "add", "element", "ip", "webkvm", "jail_blacklist", fmt.Sprintf("{ %s timeout %ds }", parsed.String(), secs)).Run()
+	_, _ = runHost("nft", "add", "element", "ip", "webkvm", "jail_blacklist", fmt.Sprintf("{ %s timeout %ds }", parsed.String(), secs))
 }
 
 func (j *Jail) removeNftBan(ip string) error {
@@ -914,6 +913,6 @@ func (j *Jail) removeNftBan(ip string) error {
 		return errors.New("invalid or unsupported IP address (must be IPv4)")
 	}
 	// Best-effort removal from nftables set; set element may have already expired in kernel
-	_ = exec.Command("nft", "delete", "element", "ip", "webkvm", "jail_blacklist", fmt.Sprintf("{ %s }", parsed.String())).Run()
+	_, _ = runHost("nft", "delete", "element", "ip", "webkvm", "jail_blacklist", fmt.Sprintf("{ %s }", parsed.String()))
 	return nil
 }

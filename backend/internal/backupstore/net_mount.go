@@ -3,7 +3,6 @@ package backupstore
 import (
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 )
@@ -33,7 +32,7 @@ func backupCredentialsPath(targetID string) string {
 // this path must use — a .mount unit's name is required to be the
 // escaped form of its own target path.
 func mountUnitName(mountpoint string) (string, error) {
-	out, err := exec.Command("systemd-escape", "--path", "--suffix=mount", mountpoint).Output()
+	out, err := runHostOutput("systemd-escape", "--path", "--suffix=mount", mountpoint)
 	if err != nil {
 		return "", fmt.Errorf("systemd-escape: %w", err)
 	}
@@ -45,14 +44,14 @@ func writeMountUnit(unitName, unitContent string) error {
 	if err := os.WriteFile(unitPath, []byte(unitContent), 0644); err != nil {
 		return fmt.Errorf("write mount unit: %w", err)
 	}
-	if out, err := exec.Command("systemctl", "daemon-reload").CombinedOutput(); err != nil {
+	if out, err := runHost("systemctl", "daemon-reload"); err != nil {
 		os.Remove(unitPath)
 		return fmt.Errorf("daemon-reload: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
-	if out, err := exec.Command("systemctl", "enable", "--now", unitName).CombinedOutput(); err != nil {
-		exec.Command("systemctl", "disable", unitName).Run() //nolint:errcheck
+	if out, err := runHost("systemctl", "enable", "--now", unitName); err != nil {
+		_, _ = runHost("systemctl", "disable", unitName) //nolint:errcheck
 		os.Remove(unitPath)
-		exec.Command("systemctl", "daemon-reload").Run() //nolint:errcheck
+		_, _ = runHost("systemctl", "daemon-reload") //nolint:errcheck
 		return fmt.Errorf("mount failed: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
 	return nil
@@ -186,14 +185,14 @@ func unmountTarget(targetID, mountpoint string) error {
 	// are hidden behind the autofs mount. Deleting both is the only way
 	// to actually release the path.
 	automountName := strings.TrimSuffix(unitName, ".mount") + ".automount"
-	exec.Command("systemctl", "disable", "--now", automountName).Run() //nolint:errcheck
-	exec.Command("systemctl", "disable", "--now", unitName).Run()      //nolint:errcheck
+	_, _ = runHost("systemctl", "disable", "--now", automountName) //nolint:errcheck
+	_, _ = runHost("systemctl", "disable", "--now", unitName)      //nolint:errcheck
 	os.Remove(filepath.Join("/etc/systemd/system", automountName))
 	os.Remove(unitPath)
 	if cred := backupCredentialsPath(targetID); cred != "" {
 		os.Remove(cred)
 	}
-	exec.Command("systemctl", "daemon-reload").Run() //nolint:errcheck
+	_, _ = runHost("systemctl", "daemon-reload") //nolint:errcheck
 	return nil
 }
 

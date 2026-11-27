@@ -99,7 +99,7 @@ func checkRebootRequired() (bool, []string) {
 		}
 	}
 	if !required {
-		if out, err := exec.Command("uname", "-r").Output(); err == nil {
+		if out, err := runHostOutput("uname", "-r"); err == nil {
 			kver := strings.TrimSpace(string(out))
 			if kver != "" {
 				if _, err := os.Stat("/usr/lib/modules/" + kver); os.IsNotExist(err) {
@@ -635,7 +635,7 @@ func (h *Handler) RebootHost(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		defer safego.Recover("host_reboot")
 		time.Sleep(500 * time.Millisecond)
-		_ = exec.Command("systemctl", "reboot").Run()
+		_, _ = runHost("systemctl", "reboot")
 	}()
 	jsonResp(w, http.StatusAccepted, map[string]string{"status": "rebooting"})
 }

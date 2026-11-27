@@ -145,6 +145,8 @@ var hostLoginProbe = func(user, password string, timeout time.Duration) hostLogi
 	if _, err := os.Stat("/bin/login"); err != nil {
 		return hostLoginOutcome{status: "error", detail: "host login unavailable: /bin/login not found"}
 	}
+	// Deliberately raw exec: the probe drives a real PTY login, which the
+	// captured-output runner cannot express.
 	cmd := exec.Command("/bin/login", "-p", user)
 	cmd.Env = hostTerminalEnv()
 	ptmx, err := pty.StartWithAttrs(cmd, &pty.Winsize{Cols: 120, Rows: 30}, &syscall.SysProcAttr{Setsid: true})

@@ -144,7 +144,7 @@ func (c *Connector) ReleaseNetworkLease(br, ip, mac string) error {
 	if leaseClientID != "" {
 		args = append(args, leaseClientID)
 	}
-	out, err := exec.Command(path, args...).CombinedOutput()
+	out, err := runHost(path, args...)
 	if err != nil {
 		return fmt.Errorf("dhcp_release %s %s %s: %v (%s)", br, ip, mac, err, strings.TrimSpace(string(out)))
 	}

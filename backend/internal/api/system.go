@@ -500,7 +500,8 @@ func isMountpoint(path string) bool {
 	if path == "" {
 		return false
 	}
-	return exec.Command("mountpoint", "-q", path).Run() == nil
+	_, err := runHost("mountpoint", "-q", path)
+	return err == nil
 }
 
 // backupMountCandidate picks where the host-config quick-backup
@@ -673,7 +674,7 @@ func (h *Handler) SystemRestart(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		defer safego.Recover("system_restart")
 		time.Sleep(500 * time.Millisecond)
-		_ = exec.Command("systemctl", "restart", "webkvm").Run()
+		_, _ = runHost("systemctl", "restart", "webkvm")
 	}()
 	jsonResp(w, http.StatusAccepted, map[string]string{"status": "restarting"})
 }
@@ -710,7 +711,7 @@ func (h *Handler) ApplyRestartSettings(w http.ResponseWriter, r *http.Request) {
 		defer safego.Recover("system_restart")
 		time.Sleep(500 * time.Millisecond)
 		// systemd unit has Restart=always so it comes back up.
-		_ = exec.Command("systemctl", "restart", "webkvm").Run()
+		_, _ = runHost("systemctl", "restart", "webkvm")
 	}()
 	jsonResp(w, http.StatusAccepted, map[string]string{"status": "restarting"})
 }
@@ -931,7 +932,7 @@ func runUpdater(updater string, args []string, repoDir string) {
 	// The redirect below would fail silently (no file, no trace at all)
 	// if the log directory were missing, e.g. a hand-rolled unit.
 	if err := os.MkdirAll(filepath.Dir(updateLogPath), 0o750); err != nil {
-		exec.Command("logger", "-t", "webkvm-update", "cannot create "+filepath.Dir(updateLogPath)+": "+err.Error()).Run()
+		_, _ = runHost("logger", "-t", "webkvm-update", "cannot create "+filepath.Dir(updateLogPath)+": "+err.Error())
 	}
 	cmdline := strings.Join(append([]string{shellQuote(updater)}, args...), " ")
 	if repoDir != "" {
@@ -942,7 +943,7 @@ func runUpdater(updater string, args []string, repoDir string) {
 	// Re-checked here, not just in the handler: this runs detached, and by
 	// now the 202 is long gone, so a refusal has to leave a trace.
 	if err := updaterLaunchable(); err != nil {
-		_ = exec.Command("logger", "-t", "webkvm-update", "refusing to update: "+err.Error()).Run()
+		_, _ = runHost("logger", "-t", "webkvm-update", "refusing to update: "+err.Error())
 		return
 	}
 	_ = startTransientUnit(script) // already journalled on failure
@@ -954,8 +955,8 @@ func runUpdater(updater string, args []string, repoDir string) {
 // started would otherwise fail without a trace.
 func startTransientUnit(script string) error {
 	unit := fmt.Sprintf("webkvm-update-%d", time.Now().UnixNano())
-	out, err := exec.Command("systemd-run", "--quiet", "--no-block", "--collect",
-		"--unit="+unit, "/bin/bash", "-c", script).CombinedOutput()
+	out, err := runHost("systemd-run", "--quiet", "--no-block", "--collect",
+		"--unit="+unit, "/bin/bash", "-c", script)
 	if err == nil {
 		return nil
 	}
@@ -963,7 +964,7 @@ func startTransientUnit(script string) error {
 	if msg == "" {
 		msg = err.Error()
 	}
-	_ = exec.Command("logger", "-t", "webkvm-update", "launch failed: "+msg).Run()
+	_, _ = runHost("logger", "-t", "webkvm-update", "launch failed: "+msg)
 	return errors.New(msg)
 }
 

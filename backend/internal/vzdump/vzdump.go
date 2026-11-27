@@ -52,11 +52,11 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
+	"webkvm/internal/sysutil"
 
 	"github.com/klauspost/compress/zstd"
 	"go.yaml.in/yaml/v3"
@@ -484,8 +484,7 @@ func ExportToProxmox(srcReader io.Reader, w io.Writer, zstdLevel int) error {
 		}
 		defer os.RemoveAll(rootfsDir)
 
-		cmd := exec.Command("unsquashfs", "-f", "-d", rootfsDir, squashPath)
-		if out, err := cmd.CombinedOutput(); err != nil {
+		if out, err := sysutil.DefaultRunner.RunWithTimeout("unsquashfs", 10*time.Minute, "-f", "-d", rootfsDir, squashPath); err != nil {
 			return fmt.Errorf("vzdump: unsquashfs failed: %w: %s", err, out)
 		}
 	}

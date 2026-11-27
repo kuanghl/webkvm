@@ -1061,14 +1061,12 @@ func (c *Connector) restoreSnapshots(tarPath, resolvedName, poolPath string, dom
 		volPath := filepath.Join(poolPath, resolvedName+"."+name)
 		if prevPath != "" {
 			// Fix the backing file reference.
-			cmd := exec.Command(qemuImg, "rebase", "-u", "-b", prevPath, volPath)
-			if output, rerr := cmd.CombinedOutput(); rerr != nil {
+			if output, rerr := runHost(qemuImg, "rebase", "-u", "-b", prevPath, volPath); rerr != nil {
 				return fmt.Sprintf("restore snapshots: rebase %s: %v: %s", name, rerr, string(output))
 			}
 		} else {
 			// No backing file reference — make it standalone.
-			cmd := exec.Command(qemuImg, "rebase", "-u", "-b", "", volPath)
-			_ = cmd.Run()
+			_, _ = runHost(qemuImg, "rebase", "-u", "-b", "", volPath)
 		}
 		prevPath = volPath
 	}
@@ -1077,14 +1075,12 @@ func (c *Connector) restoreSnapshots(tarPath, resolvedName, poolPath string, dom
 	// to the last overlay in the chain (or the base if no overlays).
 	activePath := filepath.Join(poolPath, resolvedName+".qcow2")
 	if prevPath != "" {
-		cmd := exec.Command(qemuImg, "rebase", "-u", "-b", prevPath, activePath)
-		if output, rerr := cmd.CombinedOutput(); rerr != nil {
+		if output, rerr := runHost(qemuImg, "rebase", "-u", "-b", prevPath, activePath); rerr != nil {
 			return fmt.Sprintf("restore snapshots: rebase active disk: %v: %s", rerr, string(output))
 		}
 	} else if baseVolumeArc != "" {
 		// Only the base exists — rebase active to base.
-		cmd := exec.Command(qemuImg, "rebase", "-u", "-b", baseVolumeArc, activePath)
-		if output, rerr := cmd.CombinedOutput(); rerr != nil {
+		if output, rerr := runHost(qemuImg, "rebase", "-u", "-b", baseVolumeArc, activePath); rerr != nil {
 			return fmt.Sprintf("restore snapshots: rebase active to base: %v: %s", rerr, string(output))
 		}
 	}
