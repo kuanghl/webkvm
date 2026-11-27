@@ -215,27 +215,55 @@ func (m *MetricsCollector) Get(uuid string) (models.VMMetrics, error) {
 
 // Run starts the polling loop. Returns when ctx is cancelled.
 func (m *MetricsCollector) Run(ctx context.Context) {
-	t := time.NewTicker(m.interval)
+	iv := m.interval
+	t := time.NewTicker(iv)
 	defer t.Stop()
 	// Take an initial sample immediately so the first UI request gets data.
-	m.sampleOnce()
+	n := m.sampleOnce()
+	if want := sampleIntervalFor(n); want != iv {
+		t.Reset(want)
+		iv = want
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			m.sampleOnce()
+			n := m.sampleOnce()
+			if want := sampleIntervalFor(n); want != iv {
+				t.Reset(want)
+				iv = want
+			}
 		}
 	}
 }
 
-func (m *MetricsCollector) sampleOnce() {
+// sampleIntervalFor bounds the steady-state libvirt load. One sample costs
+// ~4-5 RPCs per running domain (CPU stats, domain info, memory stats, one
+// block-stat call per disk and one interface-stat call per NIC), so a 40-VM
+// host at the 5 s default would issue ~200 calls every 5 s. Small hosts keep
+// the smooth 5 s chart; bigger ones stretch the interval instead of starving
+// libvirtd. The ring buffer keeps 720 points, so the visible window grows from
+// 1 h (5 s) to 2 h (10 s) or 4 h (20 s) — the rates stay correct because every
+// delta is divided by the real elapsed time.
+func sampleIntervalFor(running int) time.Duration {
+	switch {
+	case running <= 8:
+		return 5 * time.Second
+	case running <= 24:
+		return 10 * time.Second
+	default:
+		return 20 * time.Second
+	}
+}
+
+func (m *MetricsCollector) sampleOnce() int {
 	if err := m.lv.EnsureConnected(); err != nil {
-		return
+		return 0
 	}
 	doms, err := m.lv.conn.ListAllDomains(libvirt.CONNECT_LIST_DOMAINS_RUNNING)
 	if err != nil {
-		return
+		return 0
 	}
 	now := time.Now()
 	for i := range doms {
@@ -244,6 +272,7 @@ func (m *MetricsCollector) sampleOnce() {
 		m.collectOne(&doms[i], uuid, state, now)
 		doms[i].Free()
 	}
+	return len(doms)
 }
 
 // upsertState gets-or-creates the per-VM state, cleaning up VMs that no
@@ -260,6 +289,11 @@ func (m *MetricsCollector) upsertState(uuid string) *vmMetricsState {
 }
 
 func (m *MetricsCollector) collectOne(dom *libvirt.Domain, uuid string, st *vmMetricsState, now time.Time) {
+	// One GetInfo for the whole sample: the CPU block needs NrVirtCpu and the
+	// RAM block needs Memory, and this used to be two separate RPCs per VM per
+	// tick. Cheap to share, and it halves the per-VM info round trips.
+	info, infoErr := dom.GetInfo()
+
 	// --- CPU ---
 	// nCpus=0 means "all vCPUs" in libvirt. We sum them up to get a single
 	// "total CPU time" counter, then compute a delta-vs-elapsed percentage.
@@ -275,7 +309,7 @@ func (m *MetricsCollector) collectOne(dom *libvirt.Domain, uuid string, st *vmMe
 				delta := float64(int64(abs) - int64(st.lastCPUAbs))
 				// nanoseconds -> fraction of 1 CPU; divide by vCPUs for [0, 100]% range
 				vcpus := 1
-				if info, ierr := dom.GetInfo(); ierr == nil && info.NrVirtCpu > 0 {
+				if infoErr == nil && info.NrVirtCpu > 0 {
 					vcpus = int(info.NrVirtCpu)
 				}
 				pct := ((delta / 1e9) / elapsed * 100) / float64(vcpus)
@@ -302,7 +336,7 @@ func (m *MetricsCollector) collectOne(dom *libvirt.Domain, uuid string, st *vmMe
 	//
 	// If the guest agent IS available, prefer (balloon - available)
 	// which is the most accurate measure of guest memory pressure.
-	if info, err := dom.GetInfo(); err == nil && info.Memory > 0 {
+	if infoErr == nil && info.Memory > 0 {
 		var pct float64
 		if stats, mErr := dom.MemoryStats(8, 0); mErr == nil {
 			var total, rss, unused, available uint64

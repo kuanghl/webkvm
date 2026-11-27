@@ -96,11 +96,30 @@ func (h *Handler) operatorFor(node string) (domainOperator, func(), error) {
 		// for every request made through the operator.
 		return h.openIncusNode(context.Background(), n, remoteIncusOperationTimeout)
 	}
-	c, err := h.openRemoteLibvirt(n)
+	c, err := h.remoteConnectorFor(n)
 	if err != nil {
 		return nil, nil, err
 	}
-	return c, func() { c.Close() }, nil
+	return c, func() {}, nil
+}
+
+// remoteConnectorFor returns a connection to a remote libvirt node, preferring
+// the shared pool. openRemoteLibvirt dialed a fresh SSH + libvirt connection
+// for every single operation (open a VM detail, power it on, attach a
+// console), which costs a full handshake per request and leaks the dialing
+// goroutine when libvirt gives up. The pool owns pooled connections, so the
+// caller must not Close them (the returned release is a no-op). Without a pool
+// (unit tests) it falls back to the bounded one-shot dial.
+func (h *Handler) remoteConnectorFor(n nodes.Node) (*libvirt.Connector, error) {
+	if !libvirtURIUsable(n.URI) {
+		return nil, fmt.Errorf("node %q has an unsafe libvirt URI; re-create it with a plain qemu+ssh URI", n.Name)
+	}
+	if h.libvirtPool != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), remoteLibvirtConnectTimeout)
+		defer cancel()
+		return h.libvirtPool.Connector(ctx, n)
+	}
+	return h.openRemoteLibvirt(n)
 }
 
 // openRemoteLibvirt connects to a remote libvirt node with a bounded wait

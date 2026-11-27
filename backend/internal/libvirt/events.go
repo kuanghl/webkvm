@@ -77,7 +77,9 @@ func (c *Connector) StartEventLoop(ctx context.Context, hub *events.Hub, pollInt
 		}
 	}
 
-	// Polling fallback (also runs as a backup alongside native events)
+	// Polling fallback. Reached only when the native event API is unavailable
+	// (the success path above returns before this point), so a host with
+	// lifecycle events does not pay for a 4-second full domain enumeration.
 	go pollLoop(ctx, hub, c, pollInterval, stopCh)
 
 	return func() {
