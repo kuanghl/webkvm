@@ -2,6 +2,7 @@
   import { SvelteSet } from 'svelte/reactivity';
   import { onMount, onDestroy } from 'svelte';
   import { api } from '$lib/stores/auth.svelte.js';
+  import { events } from '$lib/stores/events.svelte.js';
   import { t } from '$lib/i18n.svelte.js';
   import { isContainer } from '$lib/utils/computeType.js';
   import Alert from '$lib/components/Alert.svelte';
@@ -415,7 +416,23 @@
 
   onMount(() => {
     loadVMs();
-    pollInterval = setInterval(loadVMs, 15000);
+    // Tile state comes from the SSE stream; the interval below is only a slow
+    // reconciliation for VMs created after the last list.
+    const offState = events.onVmState((e) => {
+      if (!e || !e.vm_id) return;
+      const known = vms.some((v) => v.id === e.vm_id);
+      if (!known) {
+        loadVMs();
+        return;
+      }
+      vms = vms.map((v) => (v.id === e.vm_id ? { ...v, state: e.state } : v));
+    });
+    const offRemoved = events.onVmRemoved((e) => {
+      if (!e || !e.vm_id) return;
+      vms = vms.filter((v) => v.id !== e.vm_id);
+    });
+    const offOpen = events.onOpen(() => loadVMs());
+    pollInterval = setInterval(loadVMs, 30000);
     const fsHandler = () => {
       isFullscreen = !!document.fullscreenElement;
     };
@@ -432,6 +449,9 @@
 
     return () => {
       document.removeEventListener('fullscreenchange', fsHandler);
+      offState();
+      offRemoved();
+      offOpen();
       if (pollInterval) clearInterval(pollInterval);
       if (timerInterval) clearInterval(timerInterval);
     };

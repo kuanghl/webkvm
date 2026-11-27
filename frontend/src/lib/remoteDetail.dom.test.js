@@ -392,7 +392,10 @@ describe('VmDetail remote VM: class-L panels and requests', () => {
     await open({ vmId: 'v1', node: 'kvm-b', hv: 'kvm' });
     expect(count('getConsoleTicket')).toBe(0);
     await clickTab('Serial');
-    expect(count('getConsoleTicket')).toBe(1);
+    // TerminalPanel is a lazy chunk (xterm is ~125 KB gzip), so its mount — and
+    // the ticket the panel asks for on mount — lands after the microtasks
+    // clickTab settles.
+    await vi.waitFor(() => expect(count('getConsoleTicket')).toBe(1));
     await clickTab('Overview');
     await clickTab('Serial');
     expect(count('getConsoleTicket')).toBe(1);

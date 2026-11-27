@@ -694,7 +694,9 @@ apt-get update -y
     });
     // Subscribe to metrics for live sparkline updates.
     const offMetrics = events.onVmMetrics((e) => {
-      metricsByVm = { ...metricsByVm, [e.vm_id]: e.data };
+      // Per-key write: replacing the whole object invalidated every row and
+      // re-rendered the entire grid on each 5 s metrics tick.
+      metricsByVm[e.vm_id] = e.data;
     });
     // The socket never replays what it missed: a shutoff that landed
     // while the SSE was down would leave this table (and its "N

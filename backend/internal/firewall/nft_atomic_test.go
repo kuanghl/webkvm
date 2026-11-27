@@ -67,7 +67,14 @@ func TestRulesetIsValidNft(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("nft -c needs root to read the current ruleset")
 	}
-	rs := newTestManager(t).BuildRuleset()
+	// Cover the jail_blacklist elements too: a timeout set with elements is the
+	// shape that keeps netguard's bans alive across a rebuild, and it is the
+	// part most likely to be rejected by the parser.
+	m := newTestManager(t)
+	m.SetJailBans(func() []string {
+		return []string{"198.51.100.7 timeout 300s", "203.0.113.9 timeout 59s"}
+	})
+	rs := m.BuildRuleset()
 
 	f, err := os.CreateTemp(t.TempDir(), "webkvm-nft-*.rules")
 	if err != nil {

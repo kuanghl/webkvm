@@ -59,14 +59,33 @@
   // here (not on every navigation); Snapshots.svelte's own load()
   // refreshes the same store, so visiting it directly self-heals this.
   // The badge can only go stale by missing a vm.state event — the hub
-  // never replays what the socket missed — so the (re)open is the
-  // resync point: re-list on it, exactly like on a live state event.
+  // never replays what the socket missed — so this does a full re-list
+  // on mount and on every SSE (re)open, while live state events patch
+  // the map in place (no list fetch per start/stop).
+  const runningState = new Map();
+
+  function recountRunning() {
+    let n = 0;
+    for (const state of runningState.values()) {
+      if (state === 'running') n += 1;
+    }
+    runningCount = n;
+  }
+
+  function applyVmState(e) {
+    if (!e || !e.vm_id) return;
+    runningState.set(e.vm_id, e.state);
+    recountRunning();
+  }
+
   function refreshRunningCount() {
     api
       .listVMs()
       .then((vms) => {
         if (Array.isArray(vms)) {
-          runningCount = vms.filter((v) => v.state === 'running').length;
+          runningState.clear();
+          for (const v of vms) runningState.set(v.id, v.state);
+          recountRunning();
         }
       })
       .catch(() => {});
@@ -89,7 +108,13 @@
       })
       .catch(() => {});
 
-    const offState = events.onVmState(refreshRunningCount);
+    const offState = events.onVmState(applyVmState);
+
+    const offRemoved = events.onVmRemoved((e) => {
+      if (!e || !e.vm_id) return;
+      runningState.delete(e.vm_id);
+      recountRunning();
+    });
 
     const offHost = events.onHostMetrics((data) => {
       if (data && data.total_disk > 0) {
@@ -101,6 +126,7 @@
 
     return () => {
       offState?.();
+      offRemoved?.();
       offHost?.();
       offOpen?.();
     };

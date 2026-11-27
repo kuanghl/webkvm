@@ -30,7 +30,6 @@
   import DeleteVmDialog from '$lib/components/DeleteVmDialog.svelte';
   import BatchCloneModal from '$lib/components/BatchCloneModal.svelte';
   import BlockCard from '$lib/components/BlockCard.svelte';
-  import TerminalPanel from '$lib/components/TerminalPanel.svelte';
   import VmAlertsTab from '$lib/components/vm-detail/VmAlertsTab.svelte';
   import VmScheduleTab from '$lib/components/vm-detail/VmScheduleTab.svelte';
   import VmHistoryTab from '$lib/components/vm-detail/VmHistoryTab.svelte';
@@ -381,6 +380,19 @@
       (vm?.state === 'running' || vm?.state === 'paused')
     ) {
       serialWanted = true;
+    }
+  });
+
+  // TerminalPanel pulls xterm + addons (~125 KB gzip). A static import put that
+  // chunk on the VM-detail route, so opening any VM downloaded the console
+  // bundle even when the terminal tab was never opened. Import on first need
+  // and keep it once loaded.
+  let TerminalPanel = $state(null);
+  $effect(() => {
+    if (serialWanted && !TerminalPanel) {
+      import('$lib/components/TerminalPanel.svelte').then((m) => {
+        TerminalPanel = m.default;
+      });
     }
   });
 
@@ -1914,7 +1926,11 @@
               title={isContainerVm ? 'Terminal Shell (xterm)' : t('vmDetail.serialConsoleTitle')}
             >
               {#if serialWanted}
-                <TerminalPanel mode="vm" {vmId} node={remoteVm ? vmNode : ''} hv={vmHvSel} />
+                {#if TerminalPanel}
+                  <TerminalPanel mode="vm" {vmId} node={remoteVm ? vmNode : ''} hv={vmHvSel} />
+                {:else}
+                  <p class="text-sm text-muted-foreground">{t('common.loading')}</p>
+                {/if}
               {:else}
                 <p class="text-sm text-muted-foreground" data-testid="serial-vm-off">
                   {t('vmDetail.serialStartHint')}
