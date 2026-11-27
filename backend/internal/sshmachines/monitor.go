@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,6 +27,17 @@ import (
 // (telnet, serial, the built-in host card, which has its own host monitor).
 var ErrMetricsUnsupported = errors.New("resource metrics need an ssh machine")
 
+// DiskUsage is one mounted filesystem, as `df -P -k` reports it. Pseudo
+// filesystems (tmpfs, devtmpfs, proc, …) are filtered out at parse time: they
+// are noise on a resource panel and their "size" is a memory limit.
+type DiskUsage struct {
+	Filesystem string  `json:"filesystem"`
+	Mount      string  `json:"mount"`
+	TotalBytes uint64  `json:"total_bytes"`
+	UsedBytes  uint64  `json:"used_bytes"`
+	UsedPct    float64 `json:"used_percent"`
+}
+
 // Metrics is one resource sample of a remote machine.
 type Metrics struct {
 	SampledAt  time.Time `json:"sampled_at"`
@@ -37,12 +49,14 @@ type Metrics struct {
 	MemTotalKB uint64    `json:"mem_total_kb"`
 	MemAvailKB uint64    `json:"mem_available_kb"`
 	MemUsedPct float64   `json:"mem_used_percent"`
-	// Disk is the filesystem holding "/", which is what an operator means by
-	// "how full is this box" for every practical purpose here.
-	DiskTotalBytes uint64  `json:"disk_total_bytes"`
-	DiskUsedBytes  uint64  `json:"disk_used_bytes"`
-	DiskUsedPct    float64 `json:"disk_used_percent"`
-	UptimeSeconds  int64   `json:"uptime_seconds"`
+	// Disk is the filesystem holding "/" (the dashboard's headline number);
+	// Disks carries every real mount so a data volume filling up does not go
+	// unnoticed.
+	DiskTotalBytes uint64      `json:"disk_total_bytes"`
+	DiskUsedBytes  uint64      `json:"disk_used_bytes"`
+	DiskUsedPct    float64     `json:"disk_used_percent"`
+	Disks          []DiskUsage `json:"disks,omitempty"`
+	UptimeSeconds  int64       `json:"uptime_seconds"`
 }
 
 // sampleScript emits the raw files between markers so one round trip is enough
@@ -53,7 +67,7 @@ const sampleScript = `export LC_ALL=C
 echo '@@load'; cat /proc/loadavg
 echo '@@cpu1'; head -1 /proc/stat
 echo '@@mem'; grep -E '^(MemTotal|MemAvailable|MemFree):' /proc/meminfo
-echo '@@disk'; df -P -k / | tail -1
+echo '@@disk'; df -P -k
 echo '@@up'; cat /proc/uptime
 echo '@@ncpu'; (nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo)
 sleep 0.3
@@ -267,19 +281,20 @@ func parseMetrics(raw string) (Metrics, error) {
 		}
 	}
 
-	if line := firstLine(sections["disk"]); line != "" {
-		f := strings.Fields(line)
-		// Filesystem 1024-blocks Used Available Capacity Mounted
-		if len(f) >= 3 {
-			if totalKB, err := strconv.ParseUint(f[1], 10, 64); err == nil && totalKB > 0 {
-				usedKB, _ := strconv.ParseUint(f[2], 10, 64)
-				metrics.DiskTotalBytes = totalKB * 1024
-				metrics.DiskUsedBytes = usedKB * 1024
-				if usedKB <= totalKB {
-					metrics.DiskUsedPct = round1(float64(usedKB) / float64(totalKB) * 100)
-				}
+	if disks := parseDisks(sections["disk"]); len(disks) > 0 {
+		metrics.Disks = disks
+		// Headline: the root filesystem when present, else the first real
+		// mount (a chroot/container may not mount anything at "/").
+		root := disks[0]
+		for _, d := range disks {
+			if d.Mount == "/" {
+				root = d
+				break
 			}
 		}
+		metrics.DiskTotalBytes = root.TotalBytes
+		metrics.DiskUsedBytes = root.UsedBytes
+		metrics.DiskUsedPct = root.UsedPct
 	}
 
 	if line := firstLine(sections["up"]); line != "" {
@@ -308,6 +323,69 @@ func splitSections(raw string) map[string][]string {
 			continue
 		}
 		out[current] = append(out[current], line)
+	}
+	return out
+}
+
+// maxDisks bounds the payload: a host with hundreds of bind mounts (containers,
+// snaps) would otherwise turn every sample into a large document.
+const maxDisks = 24
+
+// pseudoFS prefixes/sources that are not real storage. tmpfs and devtmpfs
+// report a memory limit as their size; squashfs is a snap package; the rest are
+// kernel interfaces.
+var pseudoFS = map[string]bool{
+	"tmpfs": true, "devtmpfs": true, "devpts": true, "proc": true, "sysfs": true,
+	"cgroup": true, "cgroup2": true, "pstore": true, "bpf": true, "debugfs": true,
+	"tracefs": true, "securityfs": true, "configfs": true, "fusectl": true,
+	"mqueue": true, "hugetlbfs": true, "ramfs": true, "squashfs": true, "nsfs": true,
+	"autofs": true, "binfmt_misc": true, "none": true, "udev": true, "shm": true,
+}
+
+// parseDisks turns `df -P -k` output into one row per real mount, sorted by
+// mount point and capped. The header line is skipped by name, so a locale that
+// translates it only costs the first row (which then fails the numeric parse).
+func parseDisks(lines []string) []DiskUsage {
+	seen := map[string]bool{}
+	out := make([]DiskUsage, 0, len(lines))
+	for _, line := range lines {
+		f := strings.Fields(line)
+		// Filesystem 1024-blocks Used Available Capacity Mounted-on
+		if len(f) < 6 || f[0] == "Filesystem" {
+			continue
+		}
+		if pseudoFS[strings.ToLower(f[0])] {
+			continue
+		}
+		totalKB, err := strconv.ParseUint(f[1], 10, 64)
+		if err != nil || totalKB == 0 {
+			continue
+		}
+		usedKB, err := strconv.ParseUint(f[2], 10, 64)
+		if err != nil {
+			continue
+		}
+		// A mount point may contain spaces; `df -P` keeps them raw, and the
+		// first five fields are fixed.
+		mount := strings.Join(f[5:], " ")
+		if seen[mount] {
+			continue
+		}
+		seen[mount] = true
+		d := DiskUsage{
+			Filesystem: f[0],
+			Mount:      mount,
+			TotalBytes: totalKB * 1024,
+			UsedBytes:  usedKB * 1024,
+		}
+		if usedKB <= totalKB {
+			d.UsedPct = round1(float64(usedKB) / float64(totalKB) * 100)
+		}
+		out = append(out, d)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Mount < out[j].Mount })
+	if len(out) > maxDisks {
+		out = out[:maxDisks]
 	}
 	return out
 }

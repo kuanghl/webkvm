@@ -8,24 +8,29 @@
    * the tool for one job — moving files between two machines — and it
    * earns its width when that job is asked for, not before.
    */
-  import { onMount, onDestroy } from 'svelte';
+  import { onMount } from 'svelte';
   import { t } from '$lib/i18n.svelte.js';
   import { toast } from '$lib/components/ui/toast';
   import { files } from '$lib/stores/files.svelte.js';
+  import { workspaceFor } from '$lib/stores/machineFiles.svelte.js';
   import { dirOf, entriesFromPayload } from '$lib/utils/fileTransfer.js';
   import { isTerminalStatus } from '$lib/utils/jobContract.js';
   import { copyEntries, destDirOf } from './fileActions.js';
-  import { messageOf, Pane } from './paneModel.svelte.js';
+  import { messageOf } from './paneModel.svelte.js';
   import FilePane from './FilePane.svelte';
   import TransferQueue from './TransferQueue.svelte';
 
   let { machineId = '' } = $props();
 
-  const left = new Pane({ side: 'left' });
-  const right = new Pane({ side: 'right' });
+  // One workspace per machine: the Files tab and the split view beside the
+  // terminal render the SAME panes, so a directory is listed once and a
+  // selection made in one view is still there in the other. Tracked through
+  // $derived so a machineId change (if the route stops keying this component)
+  // swaps workspaces instead of silently keeping the old machine's.
+  const ws = $derived(workspaceFor(machineId));
+  const left = $derived(ws.left);
+  const right = $derived(ws.right);
 
-  let transfer = $state(false);
-  let focus = $state('left');
   let root = $state(null);
   const machines = $derived(files.fileMachines);
   const others = $derived(machines.filter((m) => m.id !== machineId));
@@ -84,8 +89,13 @@
     files.ensureSSE();
     await files.loadMachines();
     if (!machineId) return;
-    left.setMachine(machineId);
-    await left.load('');
+    // A remount (switching tabs) must not re-list what the pane already has:
+    // that was the duplicate polling this store removes.
+    if (!ws.ready) {
+      ws.ready = true;
+      left.setMachine(machineId);
+      await left.load(left.path || '');
+    }
     files.refreshQueue(machines.map((m) => m.id));
   }
 
@@ -97,16 +107,16 @@
    */
   function openTransfer() {
     if (!others.length) return;
-    transfer = true;
-    focus = 'right';
+    ws.transfer = true;
+    ws.focus = 'right';
     if (right.machineId) return;
     right.setMachine(others[0].id);
     right.load('');
   }
 
   function closeTransfer() {
-    transfer = false;
-    focus = 'left';
+    ws.transfer = false;
+    ws.focus = 'left';
   }
 
   // Window-level because the two panes are separate tab sequences: a
@@ -114,9 +124,9 @@
   // containment test keeps the shortcut from stealing it from a terminal
   // or dialog mounted somewhere else on the page.
   function keydown(e) {
-    if (e.key !== 'F6' || !transfer || !root?.contains(e.target)) return;
+    if (e.key !== 'F6' || !ws.transfer || !root?.contains(e.target)) return;
     e.preventDefault();
-    focus = focus === 'left' ? 'right' : 'left';
+    ws.focus = ws.focus === 'left' ? 'right' : 'left';
   }
 
   /**
@@ -125,7 +135,7 @@
    * server understands, that is the only one that cannot overwrite.
    */
   async function onDropInternal(payload, target) {
-    if (!transfer || !payload?.m || payload.m === target.machineId) return;
+    if (!ws.transfer || !payload?.m || payload.m === target.machineId) return;
     const entries = entriesFromPayload(payload);
     if (!entries.length) return;
     try {
@@ -142,34 +152,32 @@
     }
   }
 
+  // The panes outlive this mount (that is the point of the shared store), so
+  // there is nothing to dispose here: releasing happens on delete/eviction.
   onMount(restore);
-  onDestroy(() => {
-    left.dispose();
-    right.dispose();
-  });
 </script>
 
 <svelte:window onkeydown={keydown} />
 
 <div bind:this={root} class="flex min-h-0 w-full flex-1 flex-col gap-2">
   <div class="flex min-h-0 w-full flex-1 gap-2" role="group" aria-label={t('files.title')}>
-    <section class="flex min-h-0 min-w-0 flex-col" style="flex:{transfer ? files.split : 100} 1 0%">
+    <section class="flex min-h-0 min-w-0 flex-col" style="flex:{ws.transfer ? files.split : 100} 1 0%">
       <FilePane
         pane={left}
-        other={transfer ? right : null}
+        other={ws.transfer ? right : null}
         side="left"
         {machines}
-        focused={focus === 'left'}
+        focused={ws.focus === 'left'}
         pinned
-        openTransfer={transfer ? null : openTransfer}
-        closeTransfer={transfer ? closeTransfer : null}
+        openTransfer={ws.transfer ? null : openTransfer}
+        closeTransfer={ws.transfer ? closeTransfer : null}
         hasOther={others.length > 0}
-        onfocus={() => (focus = 'left')}
+        onfocus={() => (ws.focus = 'left')}
         ondropinternal={onDropInternal}
       />
     </section>
 
-    {#if transfer}
+    {#if ws.transfer}
       <div
         class="w-1.5 shrink-0 cursor-col-resize self-stretch rounded-full bg-border/60 transition-colors hover:bg-accent/50"
         role="separator"
@@ -197,9 +205,9 @@
           other={left}
           side="right"
           {machines}
-          focused={focus === 'right'}
+          focused={ws.focus === 'right'}
           {closeTransfer}
-          onfocus={() => (focus = 'right')}
+          onfocus={() => (ws.focus = 'right')}
           ondropinternal={onDropInternal}
         />
       </section>

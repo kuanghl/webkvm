@@ -35,6 +35,7 @@
   import { navigate } from '$lib/router.svelte.js';
   import { toast } from '$lib/components/ui/toast';
   import { t } from '$lib/i18n.svelte.js';
+  import { releaseWorkspace } from '$lib/stores/machineFiles.svelte.js';
   import { Button } from '$lib/components/ui/button';
 
   let machines = $state([]);
@@ -168,6 +169,7 @@
     deleting = true;
     try {
       await api.deleteMachine(deletePending.id);
+      releaseWorkspace(deletePending.id);
       machines = machines.filter((m) => m.id !== deletePending.id);
       toast.success(t('machines.deletedOk'));
       deletePending = null;

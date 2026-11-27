@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { mount, unmount, flushSync } from 'svelte';
+import { resetWorkspaces } from './stores/machineFiles.svelte.js';
 
 /**
  * FilesWorkspace — one machine's pane, the transfer view behind a button
@@ -130,6 +131,9 @@ const entry = (name, extra = {}) => ({
 let target, app, anchorClick;
 
 beforeEach(() => {
+  // The workspace is shared per machine by design (Files tab + split view);
+  // tests mount it repeatedly, so each case starts from empty panes.
+  resetWorkspaces();
   setLocale('en');
   localStorage.clear();
   fx.machines = [SSH1, SSH2, TELNET, HOST];

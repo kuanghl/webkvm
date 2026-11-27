@@ -870,6 +870,7 @@ export const messages = {
       monDisk: 'Disk (/)',
       monUptime: 'Uptime',
       monSampled: 'Sampled at',
+      monMounts: 'Mounts',
       monHint:
         'Sampled over SSH from /proc and df (no agent). Cached for 5 seconds, refreshed every 5 seconds while this tab is visible.',
       settings: 'Settings',
@@ -7386,6 +7387,7 @@ export const messages = {
       monDisk: 'Disco (/)',
       monUptime: 'Actividad',
       monSampled: 'Muestreado a las',
+      monMounts: 'Montajes',
       monHint:
         'Muestreado por SSH desde /proc y df (sin agente). Se cachea 5 segundos y se refresca cada 5 segundos mientras esta pestaña está visible.',
       settings: 'Ajustes',
@@ -14000,6 +14002,7 @@ export const messages = {
       monDisk: 'Disc (/)',
       monUptime: 'Activitat',
       monSampled: 'Mostrejat a les',
+      monMounts: 'Muntatges',
       monHint:
         'Mostrejat per SSH des de /proc i df (sense agent). Es memoritza 5 segons i es refresca cada 5 segons mentre aquesta pestanya és visible.',
       settings: 'Configuració',

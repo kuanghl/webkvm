@@ -14,12 +14,19 @@ import { mount, unmount, flushSync } from 'svelte';
  * can store credentials for (auto-login + test), so its Settings tab and
  * the save call it makes are pinned too.
  */
-const fx = vi.hoisted(() => ({ machine: null, updateMachineCalls: [] }));
+const fx = vi.hoisted(() => ({ machine: null, updateMachineCalls: [], sftpListCalls: [] }));
 
 vi.mock('$lib/stores/auth.svelte.js', () => {
   const api = {
     me: () => Promise.resolve({ username: 'admin', role: 'admin' }),
     getMachine: () => Promise.resolve(fx.machine),
+    // Files workspace: one listing call per directory load, recorded so a test
+    // can prove the split view reuses it instead of polling again.
+    machineSFTPList: (id, path) => {
+      fx.sftpListCalls.push({ id, path: path || '' });
+      return Promise.resolve({ path: path || '/', entries: [] });
+    },
+    machineSFTPSizes: () => Promise.resolve({}),
     updateMachine: (id, body) => {
       fx.updateMachineCalls.push([id, body]);
       return Promise.resolve({
@@ -151,6 +158,40 @@ describe('MachineDetail Files tab', () => {
     const names = await tabNames(TELNET);
     expect(names).not.toContain('Files');
     expect(names).toContain('Terminal');
+  }, 30000);
+});
+
+describe('MachineDetail files/terminal workspace', () => {
+  const clickTab = async (label) => {
+    [...target.querySelectorAll('[role="tab"]')].find((b) => b.textContent.includes(label)).click();
+    await settle();
+  };
+
+  it('lists the directory once even when the split view opens', async () => {
+    fx.sftpListCalls = [];
+    fx.machine = SSH;
+    app = mount(MachineDetail, { target, props: { machineId: SSH.id } });
+    await settle();
+
+    await clickTab('Files');
+    const afterTab = fx.sftpListCalls.filter((c) => c.id === SSH.id).length;
+    expect(afterTab).toBeGreaterThan(0);
+
+    // Switching tabs remounts the workspace; the shared panes must not be
+    // re-listed, or the split view would be a second poller of the same path.
+    await clickTab('Terminal');
+    await clickTab('Files');
+    expect(fx.sftpListCalls.filter((c) => c.id === SSH.id).length).toBe(afterTab);
+
+    // Opening the split beside the terminal reuses that same workspace.
+    await clickTab('Terminal');
+    const toggle = [...target.querySelectorAll('button')].find((b) =>
+      b.textContent.includes('Show files')
+    );
+    expect(toggle).toBeTruthy();
+    toggle.click();
+    await settle();
+    expect(fx.sftpListCalls.filter((c) => c.id === SSH.id).length).toBe(afterTab);
   }, 30000);
 });
 

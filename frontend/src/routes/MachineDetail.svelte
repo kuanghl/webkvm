@@ -47,6 +47,7 @@
     targetLabel,
   } from '$lib/utils/machineProtocols.js';
   import { hostKeyOf } from '$lib/components/machine/hostKey.js';
+  import { releaseWorkspace } from '$lib/stores/machineFiles.svelte.js';
 
   // App.svelte pins machineId="host" for the persistent built-in host
   // terminal instance; every other visit resolves it from the route.
@@ -186,6 +187,8 @@
     deleting = true;
     try {
       await api.deleteMachine(machine.id);
+      // The cached panes belong to a machine that no longer exists.
+      releaseWorkspace(machine.id);
       toast.success(t('machines.deletedOk'));
       navigate('/machines');
     } catch (e) {
@@ -605,8 +608,10 @@
                 />
               </CardContent>
             </Card>
-            {#if terminalFiles && browsesFiles}
-              <!-- Same host, same tab: browse while the shell stays in view. -->
+            {#if terminalFiles && browsesFiles && activeSection === 'terminal'}
+              <!-- Same host, same tab: browse while the shell stays in view.
+                   It shares the Files tab's workspace, so opening both never
+                   means two listings of the same directory. -->
               <SftpBrowser machineId={machine.id} />
             {/if}
           </div>
@@ -643,9 +648,11 @@
       </div>
     {/if}
 
-    <!-- Files (ssh machines and the built-in host card) -->
-    {#if browsesFiles && activated.has('sftp')}
-      <div class="space-y-4 {activeSection === 'sftp' ? '' : 'hidden'}">
+    <!-- Files (ssh machines and the built-in host card). Mounted only while
+         the tab is on screen: the split view below shares the same workspace,
+         and two live mounts would poll the same listing twice. -->
+    {#if browsesFiles && activeSection === 'sftp'}
+      <div class="space-y-4">
         {#if needsTrust}
           <Card>
             <CardContent class="p-5">

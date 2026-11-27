@@ -57,6 +57,13 @@
     if (timer) clearInterval(timer);
   });
 
+  // The Disk card already shows "/", so the list earns its space only when
+  // there is another mount to report.
+  const mounts = $derived(Array.isArray(metrics?.disks) ? metrics.disks : []);
+  const showMounts = $derived(
+    mounts.length > 1 || (mounts.length === 1 && mounts[0].mount !== '/')
+  );
+
   const cpuPoints = $derived(seriesPoints(history, 'cpu_percent'));
   const memPoints = $derived(seriesPoints(history, 'mem_used_percent'));
   const diskPoints = $derived(seriesPoints(history, 'disk_used_percent'));
@@ -133,6 +140,38 @@
         </div>
       </div>
     </div>
+
+    {#if showMounts}
+      <div class="rounded-xl border border-border bg-card">
+        <div class="px-4 pt-3 pb-2 text-xs font-medium text-muted-foreground">
+          {t('machines.monMounts')}
+        </div>
+        <ul class="max-h-56 divide-y divide-border overflow-y-auto">
+          {#each mounts as disk (disk.mount)}
+            <li class="flex items-center gap-3 px-4 py-2 text-xs">
+              <div class="min-w-0 flex-1">
+                <div class="truncate font-mono text-foreground/90">{disk.mount}</div>
+                <div class="truncate text-[11px] text-muted-foreground">{disk.filesystem}</div>
+              </div>
+              <div class="hidden w-24 shrink-0 sm:block">
+                <div class="h-1.5 overflow-hidden rounded-full bg-muted">
+                  <div
+                    class="h-full {pctLabel(disk.used_percent) >= 90 ? 'bg-destructive' : 'bg-accent'}"
+                    style="width:{pctLabel(disk.used_percent)}%"
+                  ></div>
+                </div>
+              </div>
+              <div class="w-32 shrink-0 text-right tabular-nums text-muted-foreground">
+                {formatBytes(disk.used_bytes ?? 0)} / {formatBytes(disk.total_bytes ?? 0)}
+              </div>
+              <div class="w-10 shrink-0 text-right font-semibold tabular-nums">
+                {pctLabel(disk.used_percent)}%
+              </div>
+            </li>
+          {/each}
+        </ul>
+      </div>
+    {/if}
 
     <p class="text-[11px] text-muted-foreground">{t('machines.monHint')}</p>
   {/if}
