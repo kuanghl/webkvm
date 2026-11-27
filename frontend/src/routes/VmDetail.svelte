@@ -374,6 +374,10 @@
   // 30 s for serial_grace_exhausted and write console.serial.open to the
   // audit log. Once opened it stays mounted so switching tabs keeps it.
   let serialWanted = $state(false);
+  // Tracked so a reload of the same VM does not re-fetch the session-scoped
+  // picker bundle (networks, pools, ISOs) or the identity once.
+  let secondaryBundleFor = '';
+  let identityLoaded = false;
   $effect(() => {
     if (
       !serialWanted &&
@@ -563,83 +567,27 @@
     }
   }
 
+  // The page is split in two: what it needs to render, and what it only needs
+  // when a panel asks for it. `load()` used to wait for the VM, its snapshots
+  // and the boot device before painting anything, and it re-fetched the picker
+  // bundle (pools, networks, ISOs, identity, metadata) on every reload of the
+  // same VM. Now the VM paints first and everything else lands behind it.
   async function load(silent = false) {
     if (!vmId || deleting) return;
     if (!silent) loading = true;
     error = '';
     try {
-      const [vmData, snapData, bootData] = await Promise.all([
-        api.getVM(vmId, vmNode, hv),
-        api.listSnapshots(vmId, vmNode, vmHvSel).catch(() => []),
-        api.getBootDevice(vmId).catch(() => ({ boot_device: 'hd' })),
-      ]);
+      const vmData = await api.getVM(vmId, vmNode, hv);
       if (destroyed) return;
       vm = vmData;
       loadError = null;
-      loadRemoteContext();
-      snapshots = snapData;
-      if (bootData?.boot_device) bootDevice = bootData.boot_device;
+      loading = false;
       if (!metricsRequested) {
         metricsRequested = true;
         loadMetrics();
       }
-      // Class-L reads of a remote VM are skipped (they answer 501).
-      if (!remoteLoadUnsupported(vmData, 'firewall')) {
-        api
-          .getVMFirewall(vmId)
-          .then((fw) => {
-            if (destroyed) return;
-            fwRules = (fw.rules || []).map((r) => ({ ...r }));
-            fwForwards = (fw.forwards || []).map((f) => ({ ...f }));
-          })
-          .catch((e) => {
-            if (!destroyed && isRemoteUnsupported(e)) fwLoad501 = true;
-          });
-      }
-      if (!remoteLoadUnsupported(vmData, 'schedule')) {
-        api
-          .getVMSchedule(vmId)
-          .then((sc) => {
-            if (destroyed) return;
-            schedStart = sc.start_cron || '';
-            schedStop = sc.stop_cron || '';
-            schedSnap = sc.snapshot_cron || '';
-            schedSnapMax = sc.snapshot_max || 3;
-          })
-          .catch((e) => {
-            if (!destroyed && isRemoteUnsupported(e)) schedLoad501 = true;
-          });
-      }
-      Promise.all([
-        api
-          .listNetworks(remoteVm ? vmNode : undefined)
-          .then((n) => (networks = n))
-          .catch(() => {}),
-        api
-          .listPools(remoteVm ? vmNode : undefined)
-          .then((p) => (pools = p))
-          .catch(() => {}),
-        api
-          .listISOs()
-          .then((i) => (isos = i))
-          .catch(() => {}),
-        api
-          .me()
-          .then((me) => (myAllowedNetworks = me?.allowed_networks || []))
-          .catch(() => (myAllowedNetworks = [])),
-        // One metadata GET per load: it feeds vmMeta (app info) and keeps
-        // alias/cover/groups in sync after detail reloads.
-        api
-          .getVMMeta(vmId, vmNode, vmHvSel)
-          .then((m) => {
-            if (destroyed) return;
-            vmMeta = m;
-            if (vm && m) {
-              vm = { ...vm, alias: m.alias || '', cover: m.cover || '', groups: m.groups || [] };
-            }
-          })
-          .catch(() => {}),
-      ]);
+      // Secondary data, in the background: the page is already usable.
+      void loadSecondary(vmData);
     } catch (e) {
       if (
         e.status === 403 ||
@@ -655,6 +603,86 @@
     } finally {
       if (!silent) loading = false;
     }
+  }
+
+  async function loadSecondary(vmData) {
+    // Structural panels: snapshots and the boot override belong to this VM and
+    // are cheap, but nothing on screen depends on them.
+    const [snapRes, bootRes] = await Promise.allSettled([
+      api.listSnapshots(vmId, vmNode, vmHvSel),
+      api.getBootDevice(vmId),
+    ]);
+    if (destroyed) return;
+    if (snapRes.status === 'fulfilled') snapshots = snapRes.value || [];
+    if (bootRes.status === 'fulfilled' && bootRes.value?.boot_device) {
+      bootDevice = bootRes.value.boot_device;
+    }
+    loadRemoteContext();
+
+    // Class-L reads of a remote VM are skipped (they answer 501).
+    if (!remoteLoadUnsupported(vmData, 'firewall')) {
+      api
+        .getVMFirewall(vmId)
+        .then((fw) => {
+          if (destroyed) return;
+          fwRules = (fw.rules || []).map((r) => ({ ...r }));
+          fwForwards = (fw.forwards || []).map((f) => ({ ...f }));
+        })
+        .catch((e) => {
+          if (!destroyed && isRemoteUnsupported(e)) fwLoad501 = true;
+        });
+    }
+    if (!remoteLoadUnsupported(vmData, 'schedule')) {
+      api
+        .getVMSchedule(vmId)
+        .then((sc) => {
+          if (destroyed) return;
+          schedStart = sc.start_cron || '';
+          schedStop = sc.stop_cron || '';
+          schedSnap = sc.snapshot_cron || '';
+          schedSnapMax = sc.snapshot_max || 3;
+        })
+        .catch((e) => {
+          if (!destroyed && isRemoteUnsupported(e)) schedLoad501 = true;
+        });
+    }
+
+    // Picker bundle + metadata: session-scoped for the pickers (pools,
+    // networks, ISOs, identity) and per-VM for the metadata. Reloading the same
+    // VM (every vm.state, every onOpen) used to re-run all five.
+    const bundleForVm = secondaryBundleFor !== vmId;
+    secondaryBundleFor = vmId;
+    if (!identityLoaded) {
+      identityLoaded = true;
+      api
+        .me()
+        .then((me) => (myAllowedNetworks = me?.allowed_networks || []))
+        .catch(() => (myAllowedNetworks = []));
+    }
+    if (bundleForVm) {
+      api
+        .listNetworks(remoteVm ? vmNode : undefined)
+        .then((n) => (networks = n))
+        .catch(() => {});
+      api
+        .listPools(remoteVm ? vmNode : undefined)
+        .then((p) => (pools = p))
+        .catch(() => {});
+      api
+        .listISOs()
+        .then((i) => (isos = i))
+        .catch(() => {});
+    }
+    api
+      .getVMMeta(vmId, vmNode, vmHvSel)
+      .then((m) => {
+        if (destroyed) return;
+        vmMeta = m;
+        if (vm && m) {
+          vm = { ...vm, alias: m.alias || '', cover: m.cover || '', groups: m.groups || [] };
+        }
+      })
+      .catch(() => {});
   }
 
   async function openIdentity() {
