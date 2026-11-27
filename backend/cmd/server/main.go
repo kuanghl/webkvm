@@ -1026,6 +1026,15 @@ func main() {
 			notifier.Record(level, subject, msg)
 		})
 	}
+	// Backup/restore progress → SSE, so the task drawer and the Backup page
+	// stop polling /api/backup/jobs while a job runs.
+	backupStore.SetJobObserver(func(j backupstore.Job) {
+		hub.Broadcast(events.Event{
+			Type:      "backup.job",
+			Timestamp: time.Now().Unix(),
+			Data:      j,
+		})
+	})
 
 	if oc, err := oidc.FromEnv(); err != nil {
 		logger.Warn("oidc_config_invalid", "err", err)

@@ -24,6 +24,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/robfig/cron/v3"
@@ -1601,21 +1602,49 @@ func (s *Store) RecordJob(j Job) (Job, error) {
 	// Without this the caller's local copy still has ID == "" and
 	// UpdateJob returns "job not found", leaving the job stuck
 	// at status="running" on disk.
+	s.notifyJob(j)
 	return j, nil
 }
 
 func (s *Store) UpdateJob(j Job) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if _, ok := s.jobs[j.ID]; !ok {
+		s.mu.Unlock()
 		return errors.New("job not found")
 	}
 	s.jobs[j.ID] = &j
-	return s.saveJobs()
+	err := s.saveJobs()
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	s.notifyJob(j)
+	return nil
 }
 
 func newID(prefix string) string {
 	var b [8]byte
 	_, _ = rand.Read(b[:])
 	return prefix + "_" + hex.EncodeToString(b[:])
+}
+
+// jobObserver receives every persisted backup/restore job update so the API
+// can push it over SSE instead of making the UI poll /api/backup/jobs while a
+// job runs. It is called after the store lock is released, so a slow consumer
+// can never stall a backup.
+var jobObserver atomic.Pointer[func(Job)]
+
+// SetJobObserver wires the publisher. Calling it with nil disables updates.
+func (s *Store) SetJobObserver(fn func(Job)) {
+	if fn == nil {
+		jobObserver.Store(nil)
+		return
+	}
+	jobObserver.Store(&fn)
+}
+
+func (s *Store) notifyJob(j Job) {
+	if fn := jobObserver.Load(); fn != nil {
+		(*fn)(j)
+	}
 }

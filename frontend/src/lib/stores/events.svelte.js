@@ -43,6 +43,8 @@ class EventsStore {
     this._metricsListeners = new Set();
     this._hostMetricsListeners = new Set();
     this._transferListeners = new Set();
+    this._jobListeners = new Set();
+    this._backupJobListeners = new Set();
     this._openListeners = new Set();
     this._reconnectTimer = null;
   }
@@ -119,6 +121,16 @@ class EventsStore {
 
     es.addEventListener('transfer.progress', (e) => {
       this._dispatch('transferProgress', e, this._transferListeners);
+    });
+
+    // Async backend jobs (clone/snapshot/migrate/deploy/download/upload) and
+    // backup-runner jobs. The server drops frames the caller may not see.
+    es.addEventListener('job', (e) => {
+      this._dispatch('job', e, this._jobListeners);
+    });
+
+    es.addEventListener('backup.job', (e) => {
+      this._dispatch('backupJob', e, this._backupJobListeners);
     });
 
     es.addEventListener('error', () => {
@@ -223,6 +235,26 @@ class EventsStore {
     this.connect();
     return () => {
       this._hostMetricsListeners.delete(fn);
+    };
+  }
+
+  // Async job progress (SSE "job" events). The listener receives the job row
+  // the REST endpoints serve: { id, name, status, progress, stage, message,
+  // error, owner, ... }.
+  onJob(fn) {
+    this._jobListeners.add(fn);
+    this.connect();
+    return () => {
+      this._jobListeners.delete(fn);
+    };
+  }
+
+  // Backup/restore progress (SSE "backup.job" events), admin-only server-side.
+  onBackupJob(fn) {
+    this._backupJobListeners.add(fn);
+    this.connect();
+    return () => {
+      this._backupJobListeners.delete(fn);
     };
   }
 

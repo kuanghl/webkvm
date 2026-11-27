@@ -274,10 +274,10 @@
     await load();
   });
 
-  // The live-jobs poller must die with this component. The
-  // global TaskCenter poller keeps the task list in sync while the user
-  // is away from the Backup page; Backup's own poller only makes sense
-  // while it is mounted.
+  // The live-jobs poller must die with this component. The global job sync
+  // (stores/jobs.svelte.js, fed by SSE) keeps the task drawer in sync while
+  // the user is away from the Backup page; Backup's own poller only makes
+  // sense while it is mounted, for this page's job table.
   onDestroy(() => {
     forceStopJobsPoller();
   });

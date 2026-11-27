@@ -137,6 +137,21 @@ func newHandler(deps RouterDeps) *Handler {
 		deps.HostScheduler.SetRun(h.runScheduledUpgrade)
 	}
 
+	// Publish async job progress on the SSE hub. Until now the task drawer
+	// only learned about clone/snapshot/deploy/download work by polling
+	// /api/jobs from a component that was usually not mounted; the same rows
+	// now arrive as events, and the SSE handler applies the owner ACL.
+	if deps.Events != nil {
+		bus := deps.Events
+		SetJobEventSink(func(j models.DownloadJob) {
+			bus.Broadcast(events.Event{
+				Type:      "job",
+				Timestamp: time.Now().Unix(),
+				Data:      j,
+			})
+		})
+	}
+
 	h.EnsureMediaDirs()
 	return h
 }

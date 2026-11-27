@@ -55,7 +55,9 @@ func storeJob(j *models.DownloadJob) {
 	jobsMu.Lock()
 	j.UpdatedAt = time.Now().Unix()
 	isoJobs[j.ID] = j
+	snap := *j
 	jobsMu.Unlock()
+	publishJob(snap)
 }
 
 func getJob(id string) (models.DownloadJob, bool) {
@@ -84,7 +86,9 @@ func updateJobError(id, code, text string) {
 
 func updateJobErrorAtProgress(id, code, text string, progress float64) {
 	var owner, name string
+	var snap models.DownloadJob
 	notify := false
+	found := false
 	jobsMu.Lock()
 	if j, ok := isoJobs[id]; ok {
 		wasTerminal := j.Status == "completed" || j.Status == "done" || j.Status == "error"
@@ -98,12 +102,17 @@ func updateJobErrorAtProgress(id, code, text string, progress float64) {
 		j.UpdatedAt = time.Now().Unix()
 		notify = !wasTerminal
 		owner, name = j.Owner, j.Name
+		snap = *j
+		found = true
 		if notify {
 			snapshot := *j
 			go recordJobHistory(snapshot)
 		}
 	}
 	jobsMu.Unlock()
+	if found {
+		publishJob(snap)
+	}
 	if notify {
 		notifyJobDone(owner, name, "error", text)
 	}
@@ -120,7 +129,9 @@ func codeOf(err error) string {
 
 func updateJobFull(id string, progress float64, status string, text string, bytesDone, bytesTotal, speedBps, etaSeconds int64) {
 	var owner, name string
+	var snap models.DownloadJob
 	notify := false
+	found := false
 	jobsMu.Lock()
 	if j, ok := isoJobs[id]; ok {
 		wasTerminal := j.Status == "completed" || j.Status == "done" || j.Status == "error"
@@ -149,12 +160,17 @@ func updateJobFull(id string, progress float64, status string, text string, byte
 		terminal := status == "completed" || status == "done" || status == "error"
 		notify = terminal && !wasTerminal
 		owner, name = j.Owner, j.Name
+		snap = *j
+		found = true
 		if notify {
 			snapshot := *j
 			go recordJobHistory(snapshot)
 		}
 	}
 	jobsMu.Unlock()
+	if found {
+		publishJob(snap)
+	}
 	if notify {
 		notifyJobDone(owner, name, status, text)
 	}

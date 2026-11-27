@@ -318,3 +318,56 @@ func TestEventsSSE_HostCardJobsHiddenFromNonAdmins(t *testing.T) {
 		t.Fatalf("admin must receive host-card job frames:\n%s", out)
 	}
 }
+
+// Job frames now travel over the same stream as VM events. They carry no VmID,
+// so the VM gate does not reach them: without an explicit rule every connected
+// user would receive every other user's clone/deploy/download names.
+func TestEventsSSE_JobsAreOwnerScoped(t *testing.T) {
+	cases := []struct {
+		name        string
+		user        string
+		role        string
+		jobOwner    string
+		kind        string
+		wantVisible bool
+	}{
+		{"own job", "alice", models.RoleOperator, "alice", "job", true},
+		{"other user's job", "alice", models.RoleOperator, "bob", "job", false},
+		{"admin sees any job", "root", models.RoleAdmin, "bob", "job", true},
+		{"backup job is admin-only", "alice", models.RoleOperator, "", "backup.job", false},
+		{"admin sees backup jobs", "root", models.RoleAdmin, "", "backup.job", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hub := events.NewHub()
+			defer hub.Close()
+			h := &Handler{hub: hub}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			req := httptest.NewRequest(http.MethodGet, "/api/events", nil).WithContext(ctx)
+			req.Header.Set("X-User", tc.user)
+			req.Header.Set("X-Role", tc.role)
+			rec := httptest.NewRecorder()
+
+			done := make(chan struct{})
+			go func() {
+				h.EventsSSE(rec, req)
+				close(done)
+			}()
+			time.Sleep(50 * time.Millisecond)
+
+			hub.Broadcast(events.Event{
+				Type: tc.kind,
+				Data: models.DownloadJob{ID: "job_1", Name: "clone-payload", Owner: tc.jobOwner},
+			})
+			time.Sleep(50 * time.Millisecond)
+			cancel()
+			<-done
+
+			out := rec.Body.String()
+			if got := strings.Contains(out, "clone-payload"); got != tc.wantVisible {
+				t.Fatalf("visible=%v, want %v. stream:\n%s", got, tc.wantVisible, out)
+			}
+		})
+	}
+}

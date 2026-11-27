@@ -5,6 +5,7 @@
   import { getRoute, navigate } from './lib/router.svelte.js';
   import { events } from './lib/stores/events.svelte.js';
   import { refreshBranding } from './lib/stores/branding.svelte.js';
+  import { initJobSync } from './lib/stores/jobs.svelte.js';
   import { t } from './lib/i18n.svelte.js';
   import Login from './routes/Login.svelte';
   import Layout from './lib/components/Layout.svelte';
@@ -137,6 +138,9 @@
   // shows a bootstrap spinner instead of flashing the login page.
   onMount(() => {
     auth.bootstrap();
+    // One subscriber for every async backend job: the drawer used to depend on
+    // a per-page poller (and on TaskCenter.svelte, which was never mounted).
+    initJobSync();
     // Branding is unauthenticated, so it can load in parallel and also
     // applies to the login screen.
     refreshBranding();

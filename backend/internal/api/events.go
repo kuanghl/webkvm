@@ -106,6 +106,31 @@ func (h *Handler) EventsSSE(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			}
+			// Job progress is owner-scoped exactly like GET /api/jobs; backup
+			// jobs are admin-only endpoints on the REST plane, so their frames
+			// are too. Without this the hub would fan every user's clone,
+			// deploy and download names out to every connected session.
+			if e.Type == "job" || e.Type == "backup.job" {
+				if e.Type == "backup.job" {
+					if !requestIsAdmin(r) {
+						continue
+					}
+				} else if !requestIsAdmin(r) {
+					user, _, _ := audit.FromRequest(r)
+					owner := ""
+					switch p := e.Data.(type) {
+					case models.DownloadJob:
+						owner = p.Owner
+					case *models.DownloadJob:
+						owner = p.Owner
+					case map[string]any:
+						owner, _ = p["owner"].(string)
+					}
+					if owner != "" && owner != user {
+						continue
+					}
+				}
+			}
 			// Multi-tenant isolation: drop events for instances the caller
 			// is not authorized to see.
 			if e.VmID != "" {
