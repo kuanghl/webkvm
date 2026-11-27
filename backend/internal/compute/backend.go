@@ -330,8 +330,16 @@ type Capabilities struct {
 // instance/storage/network/backup OPERATION — the metric collectors and
 // event loop are hypervisor infrastructure and deliberately NOT here
 // (handlers keep a raw *libvirt.Connector for those).
-type Backend interface {
-	// --- Instance lifecycle ---
+// The seam is split into role interfaces so a consumer (or a test fake) can
+// depend on the slice it actually uses: handing every caller the 100+-method
+// union forced test doubles to embed the whole thing and made "add one method"
+// a change that recompiled every adapter and every fake.
+//
+// Backend stays the union of all roles, so existing call sites, kvmBackend and
+// Combined keep compiling unchanged. New code should take the narrow role.
+
+// InstanceLifecycle groups the instance lifecycle operations.
+type InstanceLifecycle interface {
 	ListDomains() ([]models.VM, error)
 	GetDomain(id string) (models.VM, error)
 	DomainExists(name string) (bool, error)
@@ -372,8 +380,10 @@ type Backend interface {
 	// pool, creating the volume if it does not exist. An empty pool
 	// restores the default location.
 	SetIncusImagesVolume(pool, volume string) error
+}
 
-	// --- Disks / devices / USB ---
+// DeviceAdmin groups the disks / devices / usb operations.
+type DeviceAdmin interface {
 	AttachDisk(id string, req models.AttachDiskRequest) error
 	DetachDisk(id, target string) error
 	ChangeDiskBus(id, target, newBus string) error
@@ -399,15 +409,19 @@ type Backend interface {
 	UnbindHostPCIDeviceVFIO(address string) error
 	AttachSharedFolder(id, hostPath, tag string, readOnly bool) error
 	DetachSharedFolder(id, tag string) error
+}
 
-	// --- Snapshots ---
+// SnapshotAdmin groups the snapshots operations.
+type SnapshotAdmin interface {
 	ListSnapshots(domainID string) ([]models.Snapshot, error)
 	CreateSnapshot(domainID string, req models.CreateSnapshotRequest) (models.Snapshot, error)
 	DeleteSnapshot(domainID, snapID string) (int64, error)
 	RevertSnapshot(domainID, snapID string) error
 	ExportSnapshots(domainID string) ([]backupstore.SnapshotBackup, error)
+}
 
-	// --- Storage / pools / volumes / ISO ---
+// StorageAdmin groups the storage / pools / volumes / iso operations.
+type StorageAdmin interface {
 	ListStoragePools() ([]models.StoragePool, error)
 	CreateStoragePool(ctx context.Context, req models.CreatePoolRequest) (models.StoragePool, error)
 	UpdateStoragePool(ctx context.Context, name string, req models.UpdatePoolRequest) (models.StoragePool, error)
@@ -450,8 +464,10 @@ type Backend interface {
 	MoveVolume(srcPool, volName, destPool string, opts MoveVolumeOpts) error
 	DeleteVMDiskFiles(vmName string, exact ...string) (deleted []string, skipped []string, err error)
 	RefreshCIFSSecretIfNeeded(ctx context.Context, poolName string) (*SecretRef, error)
+}
 
-	// --- Networking ---
+// NetworkAdmin groups the networking operations.
+type NetworkAdmin interface {
 	ListNetworks() ([]models.Network, error)
 	CreateNetwork(req models.CreateNetworkRequest) (models.Network, error)
 	UpdateNetwork(name string, req models.UpdateNetworkRequest) (models.Network, error)
@@ -461,8 +477,10 @@ type Backend interface {
 	CheckVLANSupport(networkName string) (models.VlanSupport, error)
 	NetworkLeases(name string) ([]models.DHCPLease, error)
 	ReleaseNetworkLease(br, ip, mac string) error
+}
 
-	// --- Console / cloud-init / metadata ---
+// ConsoleAdmin groups the console / cloud-init / metadata operations.
+type ConsoleAdmin interface {
 	OpenSerialConsole(id string) (ConsoleStream, error)
 	SetUserPassword(id, user, password string) error
 	GetVMMeta(uuid string) (models.VMMeta, error)
@@ -480,14 +498,29 @@ type Backend interface {
 	FSFreeze(id string, freeze bool) (int, error)
 	FSFreezeStatus(id string) (string, error)
 	GuestSyncTime(id string) error
+}
 
-	// --- Backup / export / OVA / import ---
+// BackupAdmin groups the backup / export / ova / import operations.
+type BackupAdmin interface {
 	ExportDomain(ctx context.Context, id string, opts ExportBackupOptions, w io.Writer) (backupstore.ProducerResult, error)
 	ExportDomainOVA(ctx context.Context, id string, opts OVAOptions, w io.Writer) error
 	EstimateExportSize(ctx context.Context, id string, compress bool) (int64, error)
 	EstimateOVASize(ctx context.Context, id string, target OVATarget) (int64, error)
 	ImportDomain(tarPath, newName, poolName string, opts ImportOpts) (string, string, []string, error)
 	ImportOVA(ovaPath, newName, poolName string) (string, string, error)
+}
+
+// Backend is the full compute seam: every instance, storage, network and
+// backup operation. Kept as the union so the adapters and the existing
+// handlers do not change; prefer the role interfaces above for new code.
+type Backend interface {
+	InstanceLifecycle
+	DeviceAdmin
+	SnapshotAdmin
+	StorageAdmin
+	NetworkAdmin
+	ConsoleAdmin
+	BackupAdmin
 }
 
 // BackendHelpers are hypervisor-agnostic predicates used by handlers
