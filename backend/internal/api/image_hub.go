@@ -242,26 +242,26 @@ func (h *Handler) PullContainerImage(w http.ResponseWriter, r *http.Request) {
 		Progress: 10,
 		Status:   "downloading",
 	}
-	storeJob(job)
+	h.jobsRegistry().store(job)
 
 	go func() {
 		defer func() {
 			if rec := recover(); rec != nil {
-				updateJob(jobID, 99, "error", fmt.Sprintf("panic in image pull: %v", rec))
+				h.jobsRegistry().update(jobID, 99, "error", fmt.Sprintf("panic in image pull: %v", rec))
 			}
 		}()
 
-		updateJob(jobID, 30, "downloading", "Downloading image metadata and layers from image server...")
+		h.jobsRegistry().update(jobID, 30, "downloading", "Downloading image metadata and layers from image server...")
 
 		// Copy the image straight into the local Incus image store. This
 		// talks only to the remote image server + the local image API —
 		// no instance is created, so it needs no network/bridge at all
 		// (unlike the old approach of spinning up a throwaway container).
 		if err := h.compute.PullIncusImage(ref); err != nil {
-			updateJob(jobID, 99, "error", "Failed to cache image: "+err.Error())
+			h.jobsRegistry().update(jobID, 99, "error", "Failed to cache image: "+err.Error())
 			return
 		}
-		updateJob(jobID, 100, "completed", "Image successfully downloaded and cached in local pool.")
+		h.jobsRegistry().update(jobID, 100, "completed", "Image successfully downloaded and cached in local pool.")
 	}()
 
 	if h.audit != nil {
@@ -416,12 +416,12 @@ func (h *Handler) PullBaseCloudImage(w http.ResponseWriter, r *http.Request) {
 		Progress: 0,
 		Status:   "queued",
 	}
-	storeJob(job)
+	h.jobsRegistry().store(job)
 
 	go func() {
 		defer func() {
 			if rec := recover(); rec != nil {
-				updateJob(jobID, 99, "error", fmt.Sprintf("panic in base image download: %v", rec))
+				h.jobsRegistry().update(jobID, 99, "error", fmt.Sprintf("panic in base image download: %v", rec))
 			}
 		}()
 
@@ -431,11 +431,11 @@ func (h *Handler) PullBaseCloudImage(w http.ResponseWriter, r *http.Request) {
 		release := h.acquireDeployLock("base-image:" + id)
 		defer release()
 		if cached := h.findAllCachedBaseImages(id); len(cached) > 0 {
-			updateJob(jobID, 100, "completed", app.Name+" is already cached.")
+			h.jobsRegistry().update(jobID, 100, "completed", app.Name+" is already cached.")
 			return
 		}
 
-		updateJob(jobID, 5, "downloading", "Starting download of "+app.Name+" from official mirror...")
+		h.jobsRegistry().update(jobID, 5, "downloading", "Starting download of "+app.Name+" from official mirror...")
 		destPath := filepath.Join(poolDir, baseImageName(app.ID))
 		tmpDest := destPath + ".tmp"
 		_ = os.Remove(tmpDest)
@@ -444,12 +444,12 @@ func (h *Handler) PullBaseCloudImage(w http.ResponseWriter, r *http.Request) {
 		// straight through http.DefaultClient, bypassing every SSRF guard the
 		// other download call sites enforce.
 		const maxBaseImageBytes int64 = 10 << 30
-		if _, err := secureDownloadWithProgress(jobID, app.URL, tmpDest, 30*time.Minute, maxBaseImageBytes); err != nil {
-			updateJob(jobID, 99, "error", "Download error: "+err.Error())
+		if _, err := h.secureDownloadWithProgress(jobID, app.URL, tmpDest, 30*time.Minute, maxBaseImageBytes); err != nil {
+			h.jobsRegistry().update(jobID, 99, "error", "Download error: "+err.Error())
 			return
 		}
 
-		updateJob(jobID, 95, "downloading", "Finalizing and converting image...")
+		h.jobsRegistry().update(jobID, 95, "downloading", "Finalizing and converting image...")
 
 		// Handle decompression if needed
 		compression := app.Compression
@@ -478,7 +478,7 @@ func (h *Handler) PullBaseCloudImage(w http.ResponseWriter, r *http.Request) {
 			if derr != nil {
 				_ = os.Remove(tmpDest)
 				_ = os.Remove(decompressed)
-				updateJob(jobID, 99, "error", fmt.Sprintf("decompress %s failed: %v", compression, derr))
+				h.jobsRegistry().update(jobID, 99, "error", fmt.Sprintf("decompress %s failed: %v", compression, derr))
 				return
 			}
 			_ = os.Remove(tmpDest)
@@ -493,7 +493,7 @@ func (h *Handler) PullBaseCloudImage(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if err := os.Rename(tmpDest, destPath); err != nil {
-			updateJob(jobID, 99, "error", "Failed to finalize file: "+err.Error())
+			h.jobsRegistry().update(jobID, 99, "error", "Failed to finalize file: "+err.Error())
 			return
 		}
 
@@ -504,7 +504,7 @@ func (h *Handler) PullBaseCloudImage(w http.ResponseWriter, r *http.Request) {
 			slog.Warn("base_image_pool_refresh_failed", "pool", poolName, "err", err)
 		}
 
-		updateJob(jobID, 100, "completed", app.Name+" is now cached in pool "+poolName+".")
+		h.jobsRegistry().update(jobID, 100, "completed", app.Name+" is now cached in pool "+poolName+".")
 	}()
 
 	if h.audit != nil {

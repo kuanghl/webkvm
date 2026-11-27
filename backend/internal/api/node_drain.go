@@ -249,7 +249,7 @@ func (h *Handler) EvacuateNode(w http.ResponseWriter, r *http.Request) {
 	// copy in flight.
 	stopCtx, stop := context.WithCancel(context.Background())
 	em.setCancel(src.ID, stop)
-	job := submitJob(jobOwner(r), "evacuate:"+src.Name, func() (any, error) {
+	job := h.jobsRegistry().submitJob(jobOwner(r), "evacuate:"+src.Name, func() (any, error) {
 		return h.runEvacuation(em, stopCtx, mig, src, dst, plan, req.SharedStorage, total)
 	})
 	em.setJobID(src.ID, job.ID)

@@ -99,6 +99,10 @@ type Handler struct {
 	// hostMonitor collects comprehensive host metrics for the monitoring panel.
 	hostMonitor *monitor.HostMonitor
 
+	// jobs is this Handler's async job table (live rows, terminal history,
+	// notification hook and SSE publisher). It used to be package-level state.
+	jobs *jobRegistry
+
 	// Optional integrations wired through RouterDeps. They used to be
 	// package-level singletons (SetOIDCProvider / SetWebPushManager), which made
 	// two Handlers in one process indistinguishable and every test order-

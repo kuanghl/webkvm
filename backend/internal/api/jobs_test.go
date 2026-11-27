@@ -15,21 +15,18 @@ func TestPublishJobThrottlesProgressAndAlwaysSendsTerminal(t *testing.T) {
 	var mu sync.Mutex
 	var got []models.DownloadJob
 
-	SetJobEventSink(func(j models.DownloadJob) {
+	r := newJobRegistry("")
+	r.setSink(func(j models.DownloadJob) {
 		mu.Lock()
 		got = append(got, j)
 		mu.Unlock()
 	})
-	t.Cleanup(func() {
-		SetJobEventSink(nil)
-		lastJobPublish.Delete("job_throttle")
-	})
 
 	const id = "job_throttle"
-	publishJob(models.DownloadJob{ID: id, Status: "running"}) // sent
-	publishJob(models.DownloadJob{ID: id, Status: "running"}) // throttled
-	publishJob(models.DownloadJob{ID: id, Status: "done"})    // sent (terminal)
-	publishJob(models.DownloadJob{ID: id, Status: "running"}) // sent (entry cleared)
+	r.publish(models.DownloadJob{ID: id, Status: "running"}) // sent
+	r.publish(models.DownloadJob{ID: id, Status: "running"}) // throttled
+	r.publish(models.DownloadJob{ID: id, Status: "done"})    // sent (terminal)
+	r.publish(models.DownloadJob{ID: id, Status: "running"}) // sent (entry cleared)
 
 	mu.Lock()
 	n := len(got)
@@ -45,6 +42,5 @@ func TestPublishJobThrottlesProgressAndAlwaysSendsTerminal(t *testing.T) {
 // A nil sink (unit tests, or a build without the hub) must be a no-op rather
 // than a nil-pointer panic from a background job.
 func TestPublishJobWithoutSinkIsNoop(t *testing.T) {
-	SetJobEventSink(nil)
-	publishJob(models.DownloadJob{ID: "job_nosink", Status: "done"})
+	newJobRegistry("").publish(models.DownloadJob{ID: "job_nosink", Status: "done"})
 }

@@ -544,8 +544,8 @@ func (h *Handler) DownloadISO(w http.ResponseWriter, r *http.Request) {
 		Status:   "queued",
 		Pool:     poolName,
 	}
-	storeJob(job)
-	pruneExpiredJobs(time.Now(), jobTTL)
+	h.jobsRegistry().store(job)
+	h.jobsRegistry().prune(time.Now(), jobTTL)
 
 	user, role, ip := audit.FromRequest(r)
 	h.audit.Log(audit.Entry{
@@ -560,28 +560,28 @@ func (h *Handler) DownloadISO(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) doDownloadISO(jobID string, name, poolName string) {
 	if strings.Contains(name, "/") || strings.Contains(name, "\\") || strings.Contains(name, "..") {
-		updateJob(jobID, 0, "error", "invalid filename")
+		h.jobsRegistry().update(jobID, 0, "error", "invalid filename")
 		return
 	}
 	poolPath, err := h.compute.GetPoolPath(poolName)
 	if err != nil {
-		updateJob(jobID, 0, "error", "failed to resolve pool: "+err.Error())
+		h.jobsRegistry().update(jobID, 0, "error", "failed to resolve pool: "+err.Error())
 		return
 	}
 	destPath := filepath.Join(poolPath, name)
 	if rel, rerr := filepath.Rel(poolPath, destPath); rerr != nil || strings.HasPrefix(rel, "..") || rel == ".." {
-		updateJob(jobID, 0, "error", "invalid destination path")
+		h.jobsRegistry().update(jobID, 0, "error", "invalid destination path")
 		return
 	}
 
-	j, ok := getJob(jobID)
+	j, ok := h.jobsRegistry().get(jobID)
 	if !ok || j.Status != "queued" {
 		return
 	}
 
 	const maxDownloadBytes int64 = 10 << 30
-	if _, err := secureDownloadWithProgress(jobID, j.URL, destPath, 30*time.Minute, maxDownloadBytes); err != nil {
-		updateJob(jobID, 0, "error", err.Error())
+	if _, err := h.secureDownloadWithProgress(jobID, j.URL, destPath, 30*time.Minute, maxDownloadBytes); err != nil {
+		h.jobsRegistry().update(jobID, 0, "error", err.Error())
 		return
 	}
 
@@ -589,5 +589,5 @@ func (h *Handler) doDownloadISO(jobID string, name, poolName string) {
 		slog.Warn("refresh pool failed after ISO download", "pool", poolName, "err", err)
 	}
 
-	updateJob(jobID, 100, "completed", "")
+	h.jobsRegistry().update(jobID, 100, "completed", "")
 }

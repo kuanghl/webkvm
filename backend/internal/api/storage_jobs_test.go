@@ -9,16 +9,12 @@ import (
 
 func TestUpdateJobErrorStoresStableCodeAndFinalProgress(t *testing.T) {
 	job := &models.DownloadJob{ID: "job-test-progress", Status: "running"}
-	storeJob(job)
-	t.Cleanup(func() {
-		jobsMu.Lock()
-		delete(isoJobs, job.ID)
-		jobsMu.Unlock()
-	})
+	r := newJobRegistry("")
+	r.store(job)
 
-	updateJobErrorAtProgress(job.ID, "quota_exceeded_after_materialization", "quota exceeded", 99)
+	r.updateErrorAtProgress(job.ID, "quota_exceeded_after_materialization", "quota exceeded", 99)
 
-	got, ok := getJob(job.ID)
+	got, ok := r.get(job.ID)
 	if !ok || got.Status != "error" || got.ErrorCode != "quota_exceeded_after_materialization" || got.Error != "quota exceeded" || got.Progress != 99 {
 		t.Fatalf("failed job = %+v, exists=%t", got, ok)
 	}

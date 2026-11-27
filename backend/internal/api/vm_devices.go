@@ -242,7 +242,7 @@ func (h *Handler) ProbeDisk(w http.ResponseWriter, r *http.Request) {
 		// of seconds; run it in a background job so the HTTP request does
 		// not block, and let the caller poll the job like any other.
 		inspector, ok := diskprobe.InspectorAvailable()
-		job := submitJob(jobOwner(r), "disk-probe", func() (any, error) {
+		job := h.jobsRegistry().submitJob(jobOwner(r), "disk-probe", func() (any, error) {
 			cctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
 			defer cancel()
 			if !ok {

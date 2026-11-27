@@ -612,7 +612,7 @@ func (h *Handler) UpgradeHostUpdates(w http.ResponseWriter, r *http.Request) {
 	if len(req.Packages) > 0 {
 		jobTitle = fmt.Sprintf("Host Package Upgrade (%s, %d pkg)", strings.ToUpper(string(pm)), len(req.Packages))
 	}
-	job := submitJobWithPool(owner, jobTitle, "", h.upgradeJob(pm, req.Packages))
+	job := h.jobsRegistry().submitJobWithPool(owner, jobTitle, "", h.upgradeJob(pm, req.Packages))
 
 	h.audit.Log(auditFor(r, "host.updates_upgrade_started", "host", map[string]any{
 		"job_id": job.ID,
@@ -655,7 +655,7 @@ func (h *Handler) runScheduledUpgrade() {
 	}
 
 	title := fmt.Sprintf("Scheduled Host Upgrade (%s)", strings.ToUpper(string(pm)))
-	submitJobWithPool("system", title, "", h.upgradeJob(pm, nil))
+	h.jobsRegistry().submitJobWithPool("system", title, "", h.upgradeJob(pm, nil))
 }
 
 // GetHostUpdateSchedule returns the current host-update schedule.

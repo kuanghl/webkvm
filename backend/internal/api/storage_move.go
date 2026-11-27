@@ -137,7 +137,7 @@ func (h *Handler) MoveVMStorage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	user, role, ip := audit.FromRequest(r)
-	job := submitJobWithPool(jobOwner(r), fmt.Sprintf("move %s → %s", id, destPool), destPool, func(progress func(float64, string)) (any, error) {
+	job := h.jobsRegistry().submitJobWithPool(jobOwner(r), fmt.Sprintf("move %s → %s", id, destPool), destPool, func(progress func(float64, string)) (any, error) {
 		if err := h.compute.MoveDomainStorage(id, destPool, progress); err != nil {
 			return nil, err
 		}
@@ -239,7 +239,7 @@ func (h *Handler) MoveVolume(w http.ResponseWriter, r *http.Request) {
 	if req.Copy {
 		verb = "copy"
 	}
-	job := submitJobWithPool(
+	job := h.jobsRegistry().submitJobWithPool(
 		jobOwner(r), fmt.Sprintf("%s %s → %s", verb, volName, destPool), destPool,
 		func(progress func(float64, string)) (any, error) {
 			if isBaseImage {

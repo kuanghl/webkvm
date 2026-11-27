@@ -23,7 +23,8 @@ func TestDownloadWithClient_HappyPath(t *testing.T) {
 
 	dir := t.TempDir()
 	dest := filepath.Join(dir, "out.bin")
-	n, err := downloadWithClient(http.DefaultClient, "test-job-1", srv.URL, dest, 1<<20)
+	h := &Handler{jobs: newJobRegistry("")}
+	n, err := h.downloadWithClient(http.DefaultClient, "test-job-1", srv.URL, dest, 1<<20)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -47,7 +48,8 @@ func TestDownloadWithClient_EnforcesMaxBytes(t *testing.T) {
 
 	dir := t.TempDir()
 	dest := filepath.Join(dir, "out.bin")
-	_, err := downloadWithClient(http.DefaultClient, "test-job-2", srv.URL, dest, 50)
+	h := &Handler{jobs: newJobRegistry("")}
+	_, err := h.downloadWithClient(http.DefaultClient, "test-job-2", srv.URL, dest, 50)
 	if err == nil {
 		t.Fatal("expected error for oversized download, got nil")
 	}
@@ -64,7 +66,8 @@ func TestDownloadWithClient_HTTPErrorStatus(t *testing.T) {
 
 	dir := t.TempDir()
 	dest := filepath.Join(dir, "out.bin")
-	_, err := downloadWithClient(http.DefaultClient, "test-job-3", srv.URL, dest, 1<<20)
+	h := &Handler{jobs: newJobRegistry("")}
+	_, err := h.downloadWithClient(http.DefaultClient, "test-job-3", srv.URL, dest, 1<<20)
 	if err == nil {
 		t.Fatal("expected error for 404 response, got nil")
 	}
@@ -76,7 +79,8 @@ func TestDownloadWithClient_HTTPErrorStatus(t *testing.T) {
 func TestSecureDownloadWithProgress_RejectsLoopback(t *testing.T) {
 	dir := t.TempDir()
 	dest := filepath.Join(dir, "out.bin")
-	_, err := secureDownloadWithProgress("test-job-4", "http://127.0.0.1:1/nope", dest, 5*time.Second, 1<<20)
+	h := &Handler{jobs: newJobRegistry("")}
+	_, err := h.secureDownloadWithProgress("test-job-4", "http://127.0.0.1:1/nope", dest, 5*time.Second, 1<<20)
 	if err == nil {
 		t.Fatal("expected error for loopback URL, got nil")
 	}
@@ -88,7 +92,8 @@ func TestSecureDownloadWithProgress_RejectsLoopback(t *testing.T) {
 func TestSecureDownloadWithProgress_RejectsNonHTTPScheme(t *testing.T) {
 	dir := t.TempDir()
 	dest := filepath.Join(dir, "out.bin")
-	_, err := secureDownloadWithProgress("test-job-5", "file:///etc/passwd", dest, 5*time.Second, 1<<20)
+	h := &Handler{jobs: newJobRegistry("")}
+	_, err := h.secureDownloadWithProgress("test-job-5", "file:///etc/passwd", dest, 5*time.Second, 1<<20)
 	if err == nil {
 		t.Fatal("expected error for file:// URL, got nil")
 	}

@@ -298,7 +298,7 @@ func TestEvacuationInterruptedOnRestart(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "evacuations.json"), data, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	m := newEvacuationManager(dir)
+	m := newEvacuationManager(dir, newJobRegistry(""))
 	rec, ok := m.get("node-1")
 	if !ok || rec.Status != "interrupted" {
 		t.Fatalf("loaded = %+v ok=%v, want interrupted", rec, ok)
@@ -318,7 +318,7 @@ func TestEvacuationCorruptFileFailClosed(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "evacuations.json"), []byte("{not json"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	m := newEvacuationManager(dir)
+	m := newEvacuationManager(dir, newJobRegistry(""))
 	if m.isRunning("anything") {
 		t.Fatal("corrupt file produced running state")
 	}

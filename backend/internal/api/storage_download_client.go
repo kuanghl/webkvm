@@ -111,16 +111,16 @@ func isBlockedIP(ip net.IP) bool {
 }
 
 // secureDownloadWithProgress downloads url to destPath using a
-// DNS-rebind-safe transport, reporting progress via updateJob(jobID, ...)
+// DNS-rebind-safe transport, reporting progress via h.jobsRegistry().update(jobID, ...)
 // as it goes. This is the single entry point every server-side fetch must
 // use: ISO downloads, appliance/OVA images and cloud base images all share
 // it, so the SSRF protections (blocked address ranges, redirect
 // re-validation) can never drift apart between call sites again.
-func secureDownloadWithProgress(jobID, url, destPath string, timeout time.Duration, maxBytes int64) (int64, error) {
+func (h *Handler) secureDownloadWithProgress(jobID, url, destPath string, timeout time.Duration, maxBytes int64) (int64, error) {
 	if err := safeDownloadURL(url); err != nil {
 		return 0, err
 	}
-	return downloadWithClient(newSafeDownloadClient(timeout), jobID, url, destPath, maxBytes)
+	return h.downloadWithClient(newSafeDownloadClient(timeout), jobID, url, destPath, maxBytes)
 }
 
 // newSafeDownloadClient builds the DNS-rebind-safe http.Client shared by
@@ -180,7 +180,7 @@ func newSafeDownloadClient(timeout time.Duration) *http.Client {
 // tests can inject a plain client against httptest.NewServer, which is
 // unavoidably on 127.0.0.1 and would otherwise always be refused by the
 // loopback check in safeDownloadURL.
-func downloadWithClient(client *http.Client, jobID, url, destPath string, maxBytes int64) (int64, error) {
+func (h *Handler) downloadWithClient(client *http.Client, jobID, url, destPath string, maxBytes int64) (int64, error) {
 	if strings.Contains(destPath, "..") {
 		return 0, fmt.Errorf("invalid destination path: traversal not allowed")
 	}
@@ -209,7 +209,7 @@ func downloadWithClient(client *http.Client, jobID, url, destPath string, maxByt
 	if total < 0 {
 		total = 0
 	}
-	updateJobFull(jobID, 0, "downloading", "", 0, total, 0, 0)
+	h.jobsRegistry().updateFull(jobID, 0, "downloading", "", 0, total, 0, 0)
 	// Progress updates are throttled to ~4/s so a fast download can't
 	// hammer the job mutex.
 	var lastReport time.Time
@@ -251,7 +251,7 @@ func downloadWithClient(client *http.Client, jobID, url, destPath string, maxByt
 					pct = 100
 				}
 			}
-			updateJobFull(jobID, pct, "downloading", "", n, total, speedBps, etaSeconds)
+			h.jobsRegistry().updateFull(jobID, pct, "downloading", "", n, total, speedBps, etaSeconds)
 		},
 	}
 	written, err := io.Copy(prog, limitReader)

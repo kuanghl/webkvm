@@ -137,7 +137,7 @@ func (h *Handler) ProbeStorageDisk(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			inspector = ""
 		}
-		job := submitJob(jobOwner(r), "disk-probe", func() (any, error) {
+		job := h.jobsRegistry().submitJob(jobOwner(r), "disk-probe", func() (any, error) {
 			cctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
 			defer cancel()
 			return diskprobe.Deep(cctx, req.Path, inspector), nil

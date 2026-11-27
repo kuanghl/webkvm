@@ -40,13 +40,13 @@ func peticionJob(h *Handler, id, user, role string) *httptest.ResponseRecorder {
 // Control: the owner must still be able to poll their own job. A fix
 // that breaks this has just swapped one bug for a worse one.
 func TestGetDownloadJob_ElDuenoPuedeLeerlo(t *testing.T) {
-	resetJobs()
-	storeJob(&models.DownloadJob{
+	h := &Handler{jobs: newJobRegistry("")}
+	h.jobs.store(&models.DownloadJob{
 		ID: "job-de-alice", Status: "running", Owner: "alice",
 		Name: "descarga.iso", Pool: "webkvm-isos",
 	})
 
-	rr := peticionJob(&Handler{}, "job-de-alice", "alice", "operator")
+	rr := peticionJob(h, "job-de-alice", "alice", "operator")
 	if rr.Code != http.StatusOK {
 		t.Fatalf("el dueno debe poder leer su propio job; got %d: %s", rr.Code, rr.Body.String())
 	}
@@ -54,14 +54,14 @@ func TestGetDownloadJob_ElDuenoPuedeLeerlo(t *testing.T) {
 
 // EL FALLO: bob pide el job de alice y lo recibe entero.
 func TestGetDownloadJob_OtroUsuarioNoDebeLeerlo(t *testing.T) {
-	resetJobs()
-	storeJob(&models.DownloadJob{
+	h := &Handler{jobs: newJobRegistry("")}
+	h.jobs.store(&models.DownloadJob{
 		ID: "job-de-alice", Status: "running", Owner: "alice",
 		Name: "privado.iso", Pool: "webkvm-isos",
 		URL: "https://interno.example/privado.iso",
 	})
 
-	rr := peticionJob(&Handler{}, "job-de-alice", "bob", "viewer")
+	rr := peticionJob(h, "job-de-alice", "bob", "viewer")
 	if rr.Code == http.StatusOK {
 		var j models.DownloadJob
 		_ = json.Unmarshal(rr.Body.Bytes(), &j)
@@ -74,10 +74,10 @@ func TestGetDownloadJob_OtroUsuarioNoDebeLeerlo(t *testing.T) {
 
 // Un admin sí puede: es quien diagnostica por que una descarga ajena falla.
 func TestGetDownloadJob_AdminPuedeLeerlo(t *testing.T) {
-	resetJobs()
-	storeJob(&models.DownloadJob{ID: "job-de-alice", Status: "running", Owner: "alice"})
+	h := &Handler{jobs: newJobRegistry("")}
+	h.jobs.store(&models.DownloadJob{ID: "job-de-alice", Status: "running", Owner: "alice"})
 
-	rr := peticionJob(&Handler{}, "job-de-alice", "root", models.RoleAdmin)
+	rr := peticionJob(h, "job-de-alice", "root", models.RoleAdmin)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("un admin debe poder leer cualquier job; got %d: %s", rr.Code, rr.Body.String())
 	}
@@ -87,10 +87,10 @@ func TestGetDownloadJob_AdminPuedeLeerlo(t *testing.T) {
 // sin acceso para su dueno legitimo durante el despliegue, asi que un
 // job sin dueno se sirve a cualquier usuario autenticado, igual que antes.
 func TestGetDownloadJob_JobSinDuenoSigueAccesible(t *testing.T) {
-	resetJobs()
-	storeJob(&models.DownloadJob{ID: "job-viejo", Status: "running"})
+	h := &Handler{jobs: newJobRegistry("")}
+	h.jobs.store(&models.DownloadJob{ID: "job-viejo", Status: "running"})
 
-	rr := peticionJob(&Handler{}, "job-viejo", "quien-sea", "viewer")
+	rr := peticionJob(h, "job-viejo", "quien-sea", "viewer")
 	if rr.Code != http.StatusOK {
 		t.Fatalf("un job sin Owner (creado antes del cambio) debe seguir siendo legible; got %d", rr.Code)
 	}

@@ -116,7 +116,7 @@ func (h *Handler) CreateSnapshot(w http.ResponseWriter, r *http.Request) {
 	// A memory (RAM+disk) snapshot can take a while on a busy VM; run it
 	// as a background job so the request returns immediately (202) and
 	// the client polls /api/jobs/{id}.
-	job := submitJob(jobOwner(r), "snapshot:"+req.Name, func() (any, error) {
+	job := h.jobsRegistry().submitJob(jobOwner(r), "snapshot:"+req.Name, func() (any, error) {
 		snap, err := h.compute.CreateSnapshot(id, req)
 		if err != nil {
 			return nil, err

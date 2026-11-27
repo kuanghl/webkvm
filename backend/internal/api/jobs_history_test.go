@@ -13,10 +13,10 @@ import (
 	"webkvm/internal/models"
 )
 
-func setHistoryDir(t *testing.T, dir string) {
+// newHistoryRegistry returns a registry whose history file lives in dir.
+func newHistoryRegistry(t *testing.T, dir string) *jobRegistry {
 	t.Helper()
-	SetJobsHistoryDir(dir)
-	t.Cleanup(func() { SetJobsHistoryDir("") })
+	return newJobRegistry(dir)
 }
 
 // TestJobLogRingCapsLines: the per-job log ring keeps only the last
@@ -38,10 +38,10 @@ func TestJobLogRingCapsLines(t *testing.T) {
 // jobs-history.json, deduped by ID, and survive a reload.
 func TestJobHistoryPersistAndReload(t *testing.T) {
 	dir := t.TempDir()
-	setHistoryDir(t, dir)
-	recordJobHistory(models.DownloadJob{ID: "j1", Status: "done", Owner: "alice", UpdatedAt: time.Now().Unix()})
-	recordJobHistory(models.DownloadJob{ID: "j2", Status: "error", Owner: "bob", UpdatedAt: time.Now().Unix()})
-	recordJobHistory(models.DownloadJob{ID: "j1", Status: "error", Owner: "alice", UpdatedAt: time.Now().Unix()})
+	r := newHistoryRegistry(t, dir)
+	r.recordHistory(models.DownloadJob{ID: "j1", Status: "done", Owner: "alice", UpdatedAt: time.Now().Unix()})
+	r.recordHistory(models.DownloadJob{ID: "j2", Status: "error", Owner: "bob", UpdatedAt: time.Now().Unix()})
+	r.recordHistory(models.DownloadJob{ID: "j1", Status: "error", Owner: "alice", UpdatedAt: time.Now().Unix()})
 
 	data, err := os.ReadFile(filepath.Join(dir, "jobs-history.json"))
 	if err != nil {
@@ -54,9 +54,9 @@ func TestJobHistoryPersistAndReload(t *testing.T) {
 	if len(recs) != 2 {
 		t.Fatalf("history entries = %d, want 2 (j1 deduped)", len(recs))
 	}
-	// Reload through SetJobsHistoryDir (fresh process equivalent).
-	SetJobsHistoryDir(dir)
-	got := jobHistorySnapshot()
+	// Reload through a second registry (fresh process equivalent).
+	r2 := newHistoryRegistry(t, dir)
+	got := r2.historySnapshot()
 	if len(got) != 2 {
 		t.Fatalf("reloaded = %d, want 2", len(got))
 	}
@@ -66,16 +66,16 @@ func TestJobHistoryPersistAndReload(t *testing.T) {
 // and drops entries older than the TTL window.
 func TestJobHistoryCapsAndTTL(t *testing.T) {
 	dir := t.TempDir()
-	setHistoryDir(t, dir)
+	r := newHistoryRegistry(t, dir)
 	now := time.Now().Unix()
 	// One ancient record, evicted by the cap before the TTL could.
-	recordJobHistory(models.DownloadJob{ID: "old", Status: "done", UpdatedAt: now - int64(8*24*time.Hour/time.Second)})
+	r.recordHistory(models.DownloadJob{ID: "old", Status: "done", UpdatedAt: now - int64(8*24*time.Hour/time.Second)})
 	for i := 0; i < jobHistoryCap+30; i++ {
-		recordJobHistory(models.DownloadJob{
+		r.recordHistory(models.DownloadJob{
 			ID: fmt.Sprintf("j%03d", i), Status: "done", UpdatedAt: now,
 		})
 	}
-	snap := jobHistorySnapshot()
+	snap := r.historySnapshot()
 	if len(snap) != jobHistoryCap {
 		t.Fatalf("history = %d, want %d", len(snap), jobHistoryCap)
 	}
@@ -93,12 +93,12 @@ func TestJobHistoryCapsAndTTL(t *testing.T) {
 // terminal jobs.
 func TestGetJobHistoryOwnerFilter(t *testing.T) {
 	dir := t.TempDir()
-	setHistoryDir(t, dir)
+	r := newHistoryRegistry(t, dir)
 	now := time.Now().Unix()
-	recordJobHistory(models.DownloadJob{ID: "a", Status: "done", Owner: "alice", UpdatedAt: now})
-	recordJobHistory(models.DownloadJob{ID: "b", Status: "done", Owner: "bob", UpdatedAt: now + 1})
+	r.recordHistory(models.DownloadJob{ID: "a", Status: "done", Owner: "alice", UpdatedAt: now})
+	r.recordHistory(models.DownloadJob{ID: "b", Status: "done", Owner: "bob", UpdatedAt: now + 1})
 
-	h := &Handler{}
+	h := &Handler{jobs: r}
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/api/jobs/history", nil)
 	req.Header.Set("X-User", "alice")
@@ -134,14 +134,14 @@ func TestGetJobHistoryOwnerFilter(t *testing.T) {
 // endpoint still serves the persisted copy.
 func TestGetJobLogFromHistory(t *testing.T) {
 	dir := t.TempDir()
-	setHistoryDir(t, dir)
+	r := newHistoryRegistry(t, dir)
 	now := time.Now().Unix()
-	recordJobHistory(models.DownloadJob{
+	r.recordHistory(models.DownloadJob{
 		ID: "gone", Status: "done", Owner: "alice", UpdatedAt: now,
 		Logs: []models.JobLogLine{{Ts: now, Msg: "step one"}, {Ts: now, Msg: "step two"}},
 	})
 
-	h := &Handler{}
+	h := &Handler{jobs: r}
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/api/jobs/gone/log", nil)
 	req.Header.Set("X-User", "alice")
@@ -171,8 +171,8 @@ func TestGetJobLogFromHistory(t *testing.T) {
 // Asserts on deltas: the shared isoJobs map carries jobs from other tests.
 func TestGetJobStatsCountsWindows(t *testing.T) {
 	dir := t.TempDir()
-	setHistoryDir(t, dir)
-	h := &Handler{}
+	r := newHistoryRegistry(t, dir)
+	h := &Handler{jobs: r}
 	fetch := func() map[string]any {
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, "/api/jobs/stats", nil)
@@ -192,11 +192,11 @@ func TestGetJobStatsCountsWindows(t *testing.T) {
 	num := func(m map[string]any, k string) float64 { return m[k].(float64) }
 
 	now := time.Now().Unix()
-	storeJob(&models.DownloadJob{ID: "live", Status: "running", Owner: "a"})
-	recordJobHistory(models.DownloadJob{ID: "h1", Status: "done", Owner: "a", UpdatedAt: now})
-	recordJobHistory(models.DownloadJob{ID: "h2", Status: "error", Owner: "a", UpdatedAt: now - 3600})
-	recordJobHistory(models.DownloadJob{ID: "h3", Status: "error", Owner: "a", UpdatedAt: now - 3*86400}) // outside window
-	recordJobHistory(models.DownloadJob{ID: "ev1", Status: "done", Owner: "a", UpdatedAt: now, Name: "evacuate:node-x"})
+	r.store(&models.DownloadJob{ID: "live", Status: "running", Owner: "a"})
+	r.recordHistory(models.DownloadJob{ID: "h1", Status: "done", Owner: "a", UpdatedAt: now})
+	r.recordHistory(models.DownloadJob{ID: "h2", Status: "error", Owner: "a", UpdatedAt: now - 3600})
+	r.recordHistory(models.DownloadJob{ID: "h3", Status: "error", Owner: "a", UpdatedAt: now - 3*86400}) // outside window
+	r.recordHistory(models.DownloadJob{ID: "ev1", Status: "done", Owner: "a", UpdatedAt: now, Name: "evacuate:node-x"})
 
 	after := fetch()
 	if got := num(after, "running") - num(before, "running"); got != 1 {
@@ -230,7 +230,7 @@ func TestEvacuationWritesJobLog(t *testing.T) {
 		return rec.Status != "running"
 	})
 	jobID, _ := start["job"].(string)
-	job, ok := getJob(jobID)
+	job, ok := h.jobs.get(jobID)
 	if !ok {
 		t.Fatal("job disappeared")
 	}
@@ -245,12 +245,12 @@ func TestEvacuationWritesJobLog(t *testing.T) {
 	}
 }
 
-// TestHistoryDisabledInUnitContext: without SetJobsHistoryDir the recorder
-// is a no-op (memory-only behavior for tests that don't opt in).
+// TestHistoryDisabledInUnitContext: a registry built without a data dir keeps
+// history in memory only (no path), which is what unit tests get for free.
 func TestHistoryDisabledInUnitContext(t *testing.T) {
-	SetJobsHistoryDir("")
-	recordJobHistory(models.DownloadJob{ID: "nope", Status: "done", UpdatedAt: time.Now().Unix()})
-	if got := jobHistorySnapshot(); len(got) != 0 {
+	r := newJobRegistry("")
+	r.recordHistory(models.DownloadJob{ID: "nope", Status: "done", UpdatedAt: time.Now().Unix()})
+	if got := r.historySnapshot(); len(got) != 0 {
 		t.Fatalf("snapshot = %+v, want empty", got)
 	}
 }

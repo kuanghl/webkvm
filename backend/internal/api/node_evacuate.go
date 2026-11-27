@@ -44,13 +44,15 @@ type domainMigrator interface {
 
 type evacuationManager struct {
 	mu      sync.Mutex
+	jobs    *jobRegistry
 	path    string // "" keeps the state in memory only (unit tests)
 	records map[string]*evacuationRecord
 	cancels map[string]context.CancelFunc
 }
 
-func newEvacuationManager(dataDir string) *evacuationManager {
+func newEvacuationManager(dataDir string, jobs *jobRegistry) *evacuationManager {
 	m := &evacuationManager{
+		jobs:    jobs,
 		path:    filepath.Join(dataDir, "evacuations.json"),
 		records: make(map[string]*evacuationRecord),
 		cancels: make(map[string]context.CancelFunc),
@@ -184,12 +186,12 @@ func (m *evacuationManager) append(nodeID, kind string, row nodeEvacuateResult) 
 // publish updates the live job entry (Result and, optionally, progress)
 // under jobsMu. The record copy avoids racing on the shared struct.
 func (m *evacuationManager) publish(jobID string, rec evacuationRecord, done, total int) {
-	if jobID == "" {
+	if jobID == "" || m.jobs == nil {
 		return
 	}
-	jobsMu.Lock()
-	defer jobsMu.Unlock()
-	j, ok := isoJobs[jobID]
+	m.jobs.mu.Lock()
+	defer m.jobs.mu.Unlock()
+	j, ok := m.jobs.jobs[jobID]
 	if !ok {
 		return
 	}
@@ -251,7 +253,7 @@ func (h *Handler) evacuationManager() *evacuationManager {
 		if h.cfg != nil {
 			dir = h.cfg.DataDir
 		}
-		h.evac = newEvacuationManager(dir)
+		h.evac = newEvacuationManager(dir, h.jobsRegistry())
 	}
 	return h.evac
 }
@@ -363,12 +365,12 @@ func (h *Handler) runEvacuation(em *evacuationManager, stopCtx context.Context, 
 			row.Status = "failed"
 			row.Error = err.Error()
 			em.append(src.ID, "failed", row)
-			addJobLog(em.jobIDFor(src.ID), fmt.Sprintf("failed %s (%s): %s", vm.Name, vm.ID, err.Error()))
+			h.jobsRegistry().addLog(em.jobIDFor(src.ID), fmt.Sprintf("failed %s (%s): %s", vm.Name, vm.ID, err.Error()))
 			continue
 		}
 		row.Status = "migrated"
 		em.append(src.ID, "migrated", row)
-		addJobLog(em.jobIDFor(src.ID), fmt.Sprintf("migrated %s (%s) to %s", vm.Name, vm.ID, dst.Name))
+		h.jobsRegistry().addLog(em.jobIDFor(src.ID), fmt.Sprintf("migrated %s (%s) to %s", vm.Name, vm.ID, dst.Name))
 		if h.audit != nil {
 			h.audit.Log(audit.Entry{
 				Action: "vm.migrate", Resource: vm.ID, Detail: map[string]any{

@@ -645,7 +645,7 @@ func (h *Handler) DeployAppliance(w http.ResponseWriter, r *http.Request) {
 		Status:   "queued",
 		Pool:     poolName,
 	}
-	storeJob(job)
+	h.jobsRegistry().store(job)
 
 	if h.audit != nil {
 		h.audit.Log(auditFor(r, "vm.appliance_deploy", id, map[string]any{
@@ -830,7 +830,7 @@ func (h *Handler) deployApplianceJob(jobID string, app appliances.Appliance, vmN
 
 	poolPath, err := h.compute.GetPoolPath(poolName)
 	if err != nil {
-		updateJob(jobID, 0, "error", "resolve pool: "+err.Error())
+		h.jobsRegistry().update(jobID, 0, "error", "resolve pool: "+err.Error())
 		return
 	}
 
@@ -839,7 +839,7 @@ func (h *Handler) deployApplianceJob(jobID string, app appliances.Appliance, vmN
 	// request raced with another one). Fail-closed on verification errors.
 	exists, verr := h.verifyDeployTargetFree(poolName, vmName)
 	if verr != nil {
-		updateJob(jobID, 0, "error", verr.Error())
+		h.jobsRegistry().update(jobID, 0, "error", verr.Error())
 		if h.audit != nil {
 			h.audit.Log(audit.Entry{Time: time.Now().UTC().Format(time.RFC3339), User: owner,
 				Action: "vm.appliance_deploy_blocked", Resource: vmName,
@@ -848,7 +848,7 @@ func (h *Handler) deployApplianceJob(jobID string, app appliances.Appliance, vmN
 		return
 	}
 	if exists {
-		updateJob(jobID, 0, "error", fmt.Sprintf("deploy target taken: VM or volume named %q already exists", vmName))
+		h.jobsRegistry().update(jobID, 0, "error", fmt.Sprintf("deploy target taken: VM or volume named %q already exists", vmName))
 		if h.audit != nil {
 			h.audit.Log(audit.Entry{Time: time.Now().UTC().Format(time.RFC3339), User: owner,
 				Action: "vm.appliance_deploy_blocked", Resource: vmName,
@@ -864,7 +864,7 @@ func (h *Handler) deployApplianceJob(jobID string, app appliances.Appliance, vmN
 	if app.BaseImageID != "" {
 		base, ok := h.appStore.Get(app.BaseImageID)
 		if !ok {
-			updateJob(jobID, 0, "error", "base image "+app.BaseImageID+" not found")
+			h.jobsRegistry().update(jobID, 0, "error", "base image "+app.BaseImageID+" not found")
 			return
 		}
 		effective.URL = base.URL
@@ -879,7 +879,7 @@ func (h *Handler) deployApplianceJob(jobID string, app appliances.Appliance, vmN
 
 	tmpDir := filepath.Join(h.cfg.DataDir, "appliances")
 	if err := os.MkdirAll(tmpDir, 0o700); err != nil {
-		updateJob(jobID, 0, "error", "create temp dir: "+err.Error())
+		h.jobsRegistry().update(jobID, 0, "error", "create temp dir: "+err.Error())
 		return
 	}
 	rawPath := filepath.Join(tmpDir, vmName+".download")
@@ -895,8 +895,8 @@ func (h *Handler) deployApplianceJob(jobID string, app appliances.Appliance, vmN
 	}()
 
 	// 1) Download with the DNS-rebind-safe transport.
-	if err := downloadTo(jobID, effective.URL, rawPath); err != nil {
-		updateJob(jobID, 0, "error", err.Error())
+	if err := h.downloadTo(jobID, effective.URL, rawPath); err != nil {
+		h.jobsRegistry().update(jobID, 0, "error", err.Error())
 		return
 	}
 	// The catalog SizeBytes is the COMPRESSED download size: validate the
@@ -905,14 +905,14 @@ func (h *Handler) deployApplianceJob(jobID string, app appliances.Appliance, vmN
 	// image is why OPNsense/IPFire/FreeBSD/OpenWrt deploys never finished
 	// — bz2/xz/gz routinely compress 3-6x.
 	if rawFi, rerr := os.Stat(rawPath); rerr == nil && effective.SizeBytes > 0 && rawFi.Size() > effective.SizeBytes*2 {
-		updateJob(jobID, 99, "error", fmt.Sprintf("downloaded archive size (%d) far exceeds expected compressed (%d)", rawFi.Size(), effective.SizeBytes))
+		h.jobsRegistry().update(jobID, 99, "error", fmt.Sprintf("downloaded archive size (%d) far exceeds expected compressed (%d)", rawFi.Size(), effective.SizeBytes))
 		return
 	}
 
 	// 2) Decompress. Supported: gz, xz, bz2.
 	switch effective.Compression {
 	case "gz", "xz", "bz2":
-		updateJob(jobID, 99, "processing", "")
+		h.jobsRegistry().update(jobID, 99, "processing", "")
 		decompPath = filepath.Join(tmpDir, vmName+".unpacked")
 		var derr error
 		switch effective.Compression {
@@ -924,7 +924,7 @@ func (h *Handler) deployApplianceJob(jobID string, app appliances.Appliance, vmN
 			derr = bz2File(rawPath, decompPath)
 		}
 		if derr != nil {
-			updateJob(jobID, 99, "error", "decompress: "+derr.Error())
+			h.jobsRegistry().update(jobID, 99, "error", "decompress: "+derr.Error())
 			return
 		}
 		_ = os.Remove(rawPath)
@@ -932,22 +932,22 @@ func (h *Handler) deployApplianceJob(jobID string, app appliances.Appliance, vmN
 	case "none":
 		// nothing to do
 	default:
-		updateJob(jobID, 99, "error", "unsupported compression "+effective.Compression)
+		h.jobsRegistry().update(jobID, 99, "error", "unsupported compression "+effective.Compression)
 		return
 	}
 
 	// 3) Validate the result before it becomes a VM disk.
 	fi, err := os.Stat(finalPath)
 	if err != nil {
-		updateJob(jobID, 99, "error", "stat downloaded image: "+err.Error())
+		h.jobsRegistry().update(jobID, 99, "error", "stat downloaded image: "+err.Error())
 		return
 	}
 	if fi.Size() < 5<<20 { // minimum ~5 MiB
-		updateJob(jobID, 99, "error", fmt.Sprintf("downloaded image too small (%d bytes)", fi.Size()))
+		h.jobsRegistry().update(jobID, 99, "error", fmt.Sprintf("downloaded image too small (%d bytes)", fi.Size()))
 		return
 	}
 	if effective.Format == "qcow2" && !isQCow2(finalPath) {
-		updateJob(jobID, 99, "error", "downloaded file is not a valid qcow2 image")
+		h.jobsRegistry().update(jobID, 99, "error", "downloaded file is not a valid qcow2 image")
 		return
 	}
 
@@ -959,7 +959,7 @@ func (h *Handler) deployApplianceJob(jobID string, app appliances.Appliance, vmN
 	poolFileName := vmName + ext
 	poolDest := filepath.Join(poolPath, poolFileName)
 	if err := moveFile(finalPath, poolDest); err != nil {
-		updateJob(jobID, 99, "error", "move image to pool: "+err.Error())
+		h.jobsRegistry().update(jobID, 99, "error", "move image to pool: "+err.Error())
 		return
 	}
 
@@ -976,7 +976,7 @@ func (h *Handler) deployApplianceJob(jobID string, app appliances.Appliance, vmN
 		if cur := fileInode(poolDest); cur == poolIno {
 			return true
 		}
-		updateJob(jobID, 99, "error", "deploy target was replaced concurrently ("+stage+"); conserving foreign file")
+		h.jobsRegistry().update(jobID, 99, "error", "deploy target was replaced concurrently ("+stage+"); conserving foreign file")
 		return false
 	}
 
@@ -1029,7 +1029,7 @@ func (h *Handler) deployApplianceJob(jobID string, app appliances.Appliance, vmN
 				}
 				args = append(args, poolDest, fmt.Sprintf("%dG", effective.DiskGB))
 				if out, err := sysutil.DefaultRunner.Run(context.Background(), "qemu-img", args...); err != nil {
-					updateJob(jobID, 99, "error", fmt.Sprintf("resize disk to %dG: %v: %s", effective.DiskGB, err, strings.TrimSpace(string(out))))
+					h.jobsRegistry().update(jobID, 99, "error", fmt.Sprintf("resize disk to %dG: %v: %s", effective.DiskGB, err, strings.TrimSpace(string(out))))
 					removePoolImage("qemu-img resize failed")
 					return
 				}
@@ -1042,7 +1042,7 @@ func (h *Handler) deployApplianceJob(jobID string, app appliances.Appliance, vmN
 	}
 	if _, err := h.compute.GetStorageVolume(poolName, poolFileName); err != nil {
 		removePoolImage("volume did not register after refresh")
-		updateJob(jobID, 99, "error", "image did not register as volume: "+err.Error())
+		h.jobsRegistry().update(jobID, 99, "error", "image did not register as volume: "+err.Error())
 		return
 	}
 	if !assertStillOurs("after volume registration") {
@@ -1058,7 +1058,7 @@ func (h *Handler) deployApplianceJob(jobID string, app appliances.Appliance, vmN
 	if owner != "" {
 		if rerr := h.recheckDiskQuota(owner, poolName, poolFileName); rerr != nil {
 			removePoolImage("quota re-check failed after disk materialization")
-			updateJobErrorAtProgress(jobID, "quota_exceeded_after_materialization", "Quota exceeded after disk materialization. Resources cleaned up for safety.", 99)
+			h.jobsRegistry().updateErrorAtProgress(jobID, "quota_exceeded_after_materialization", "Quota exceeded after disk materialization. Resources cleaned up for safety.", 99)
 			if h.audit != nil {
 				h.audit.Log(audit.Entry{Time: time.Now().UTC().Format(time.RFC3339), User: owner,
 					Action: "appliance.deploy_quota_rollback", Resource: poolFileName,
@@ -1089,7 +1089,7 @@ func (h *Handler) deployApplianceJob(jobID string, app appliances.Appliance, vmN
 	}
 	vm, err := h.compute.CreateDomain(req)
 	if err != nil {
-		updateJob(jobID, 99, "error", "create VM: "+err.Error())
+		h.jobsRegistry().update(jobID, 99, "error", "create VM: "+err.Error())
 		removePoolImage("create VM failed")
 		return
 	}
@@ -1122,7 +1122,7 @@ func (h *Handler) deployApplianceJob(jobID string, app appliances.Appliance, vmN
 		// credentials for an unprovisioned app. The VM is kept (its disk is
 		// valid) and the audit trail documents the partial state.
 		if err := h.applyCloudInit(vm.ID, vm.Name, req.CloudInit); err != nil {
-			updateJob(jobID, 99, "error", "cloud-init seed failed: "+err.Error())
+			h.jobsRegistry().update(jobID, 99, "error", "cloud-init seed failed: "+err.Error())
 			if h.audit != nil {
 				h.audit.Log(audit.Entry{Time: time.Now().UTC().Format(time.RFC3339), User: owner,
 					Action: "appliance.deploy_cloudinit_failed", Resource: vm.ID,
@@ -1138,17 +1138,17 @@ func (h *Handler) deployApplianceJob(jobID string, app appliances.Appliance, vmN
 			}
 		}
 	}
-	updateJob(jobID, 100, "completed", "VM "+vm.Name+" created")
+	h.jobsRegistry().update(jobID, 100, "completed", "VM "+vm.Name+" created")
 }
 
 // downloadTo downloads url to destPath with progress, delegating to the
 // shared DNS-rebind-safe helper in storage.go.
-func downloadTo(jobID, url, destPath string) error {
+func (h *Handler) downloadTo(jobID, url, destPath string) error {
 	const maxBytes int64 = 10 << 30
 	// destPath is a WebKVM-owned scratch file; a leftover from a crashed
 	// deploy must not block a retry now that downloads never overwrite.
 	_ = os.Remove(destPath)
-	_, err := secureDownloadWithProgress(jobID, url, destPath, 60*time.Minute, maxBytes)
+	_, err := h.secureDownloadWithProgress(jobID, url, destPath, 60*time.Minute, maxBytes)
 	return err
 }
 

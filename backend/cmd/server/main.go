@@ -307,12 +307,6 @@ func main() {
 	tokensStore := id.tokens
 	auditLogger := id.audit
 
-	// Job sweeper: purge finished ISO/appliance jobs older
-	// than 24h on a 5-minute ticker. queued/running jobs are never
-	// removed, regardless of age.
-	api.StartJobSweeper(eventCtx, 5*time.Minute, 24*time.Hour, logger.Info)
-	logger.Info("job_sweeper_started", "interval", "5m", "ttl", "24h")
-
 	// Nodes registry: every libvirt host the backend knows about.
 	// The local node is auto-created from cfg.LibvirtURI; remote
 	// nodes are added via /api/nodes (admin only).
@@ -495,6 +489,7 @@ func main() {
 	// indistinguishable and every test order-dependent).
 	var ssoProvider api.OIDCProvider
 	var pushManager *webpush.Manager
+	var jobNotifier func(owner, name, status, detail string)
 
 	if oc, err := oidc.FromEnv(); err != nil {
 		logger.Warn("oidc_config_invalid", "err", err)
@@ -518,9 +513,8 @@ func main() {
 		logger.Warn("webpush_init_failed", "err", err)
 	} else {
 		pushManager = wp
-		api.SetJobNotifier(wp.NotifyJob)
+		jobNotifier = wp.NotifyJob
 	}
-	api.SetJobsHistoryDir(cfg.DataDir)
 
 	// Repair installs that still carry the issue #14 broken mount/automount
 	// units: the templates are only regenerated on disk re-init, so the
@@ -539,6 +533,7 @@ func main() {
 		Libvirt:           lv,
 		OIDC:              ssoProvider,
 		WebPush:           pushManager,
+		JobNotifier:       jobNotifier,
 		LibvirtPool:       libvirtPool,
 		Compute:           computeBackend,
 		Auth:              authMgr,
@@ -566,6 +561,12 @@ func main() {
 		Alerter:           alerter,
 		IncusMetrics:      incusMetrics,
 	})
+
+	// Job sweeper: purge finished ISO/appliance jobs older than 24h on a
+	// 5-minute ticker (queued/running jobs are never removed). It lives with
+	// the Handler's job registry now, so it starts after the router exists.
+	apiHandler.StartJobSweeper(eventCtx, 5*time.Minute, 24*time.Hour, logger.Info)
+	logger.Info("job_sweeper_started", "interval", "5m", "ttl", "24h")
 
 	// Orphaned SSH transfer files: a crash between a spool and its
 	// publish leaves files nobody will fetch again. The job table is

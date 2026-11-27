@@ -62,7 +62,9 @@ type RouterDeps struct {
 	// LibvirtPool is the shared pool of remote libvirt connections. It used to
 	// be read from the libvirt package default, which made "SetDefaultPool must
 	// run before NewRouter" an invisible ordering contract.
-	LibvirtPool    *libvirt.Pool
+	LibvirtPool *libvirt.Pool
+	// JobNotifier receives terminal job states (browser push). Optional.
+	JobNotifier    func(owner, name, status, detail string)
 	Audit          *audit.Logger
 	Settings       *configstore.Store
 	Tokens         *tokens.Store
@@ -117,6 +119,7 @@ func newHandler(deps RouterDeps) *Handler {
 		nodes:         deps.Nodes,
 		sshKeys:       nodes.SharedSSHKeyStore(cfg.DataDir),
 		libvirtPool:   deps.LibvirtPool,
+		jobs:          newJobRegistry(cfg.DataDir),
 		backupStore:   deps.BackupStore,
 		backupRunner:  deps.BackupRunner,
 		notifier:      deps.Notifier,
@@ -140,6 +143,20 @@ func newHandler(deps RouterDeps) *Handler {
 		webPush:       deps.WebPush,
 		machines:      sshmachines.NewStore(cfg.SSHMachinesFile(), cfg.SSHMachineSecretsFile()),
 	}
+	// Job events are owner-filtered by the SSE handler, exactly like the REST
+	// endpoints; without a hub (tests) publishing is a no-op.
+	if deps.Events != nil {
+		bus := deps.Events
+		h.jobsRegistry().setSink(func(j models.DownloadJob) {
+			bus.Broadcast(events.Event{
+				Type:      "job",
+				Timestamp: time.Now().Unix(),
+				Data:      j,
+			})
+		})
+	}
+	h.jobsRegistry().setNotifier(deps.JobNotifier)
+
 	if h.libvirtPool == nil {
 		// Tests (and any caller that has not built a pool) keep the historical
 		// behaviour instead of nil-panicking on the first remote operation.
@@ -151,21 +168,6 @@ func newHandler(deps RouterDeps) *Handler {
 	// Wire the scheduled-upgrade callback now that the Handler exists.
 	if deps.HostScheduler != nil {
 		deps.HostScheduler.SetRun(h.runScheduledUpgrade)
-	}
-
-	// Publish async job progress on the SSE hub. Until now the task drawer
-	// only learned about clone/snapshot/deploy/download work by polling
-	// /api/jobs from a component that was usually not mounted; the same rows
-	// now arrive as events, and the SSE handler applies the owner ACL.
-	if deps.Events != nil {
-		bus := deps.Events
-		SetJobEventSink(func(j models.DownloadJob) {
-			bus.Broadcast(events.Event{
-				Type:      "job",
-				Timestamp: time.Now().Unix(),
-				Data:      j,
-			})
-		})
 	}
 
 	h.EnsureMediaDirs()

@@ -106,7 +106,7 @@ func (h *Handler) CloneVM(w http.ResponseWriter, r *http.Request) {
 		}
 		req.Pool = clonePool
 	}
-	job := submitJob(jobOwner(r), "clone:"+req.Name, func() (any, error) {
+	job := h.jobsRegistry().submitJob(jobOwner(r), "clone:"+req.Name, func() (any, error) {
 		vm, err := h.compute.CloneDomain(id, req)
 		if err != nil {
 			return nil, err
@@ -256,7 +256,7 @@ func (h *Handler) BatchCloneVM(w http.ResponseWriter, r *http.Request) {
 	}
 
 	jOwner := jobOwner(r)
-	job := submitJob(jOwner, fmt.Sprintf("batch-clone:%s[%d]", req.BaseName, req.Count), func() (any, error) {
+	job := h.jobsRegistry().submitJob(jOwner, fmt.Sprintf("batch-clone:%s[%d]", req.BaseName, req.Count), func() (any, error) {
 		var cloned []models.VM
 		for i := 0; i < req.Count; i++ {
 			instanceName := fmt.Sprintf("%s-%02d", req.BaseName, req.Start+i)

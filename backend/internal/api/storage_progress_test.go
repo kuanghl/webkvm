@@ -51,12 +51,8 @@ func TestProgressReportingWriterReportsCumulativeBytes(t *testing.T) {
 // percentage on the tracked job.
 func TestDownloadProgressUpdatesJob(t *testing.T) {
 	jobID := "dl_progress_test"
-	storeJob(&models.DownloadJob{ID: jobID, Status: "queued", Progress: 0})
-	defer func() {
-		jobsMu.Lock()
-		delete(isoJobs, jobID)
-		jobsMu.Unlock()
-	}()
+	r := newJobRegistry("")
+	r.store(&models.DownloadJob{ID: jobID, Status: "queued", Progress: 0})
 
 	total := int64(1000)
 	var lastReport time.Time
@@ -75,7 +71,7 @@ func TestDownloadProgressUpdatesJob(t *testing.T) {
 					pct = 100
 				}
 			}
-			updateJob(jobID, pct, "downloading", "")
+			r.update(jobID, pct, "downloading", "")
 		},
 	}
 
@@ -83,7 +79,7 @@ func TestDownloadProgressUpdatesJob(t *testing.T) {
 		t.Fatalf("write: %v", err)
 	}
 
-	job, ok := getJob(jobID)
+	job, ok := r.get(jobID)
 	if !ok {
 		t.Fatal("job not found after write")
 	}
@@ -102,15 +98,11 @@ func TestDownloadProgressUpdatesJob(t *testing.T) {
 // clients, which only read Error when the job failed.
 func TestUpdateJobSeparatesMessageFromError(t *testing.T) {
 	id := "job_update_test"
-	storeJob(&models.DownloadJob{ID: id, Status: "queued"})
-	t.Cleanup(func() {
-		jobsMu.Lock()
-		delete(isoJobs, id)
-		jobsMu.Unlock()
-	})
+	r := newJobRegistry("")
+	r.store(&models.DownloadJob{ID: id, Status: "queued"})
 
-	updateJob(id, 30, "downloading", "Finalizing and converting image...")
-	j, ok := getJob(id)
+	r.update(id, 30, "downloading", "Finalizing and converting image...")
+	j, ok := r.get(id)
 	if !ok {
 		t.Fatal("job vanished")
 	}
@@ -121,15 +113,15 @@ func TestUpdateJobSeparatesMessageFromError(t *testing.T) {
 		t.Errorf("Error = %q, want empty while the job is healthy", j.Error)
 	}
 
-	updateJob(id, 99, "error", "mirror unreachable")
-	j, _ = getJob(id)
+	r.update(id, 99, "error", "mirror unreachable")
+	j, _ = r.get(id)
 	if j.Error != "mirror unreachable" {
 		t.Errorf("Error = %q, want the failure reason", j.Error)
 	}
 
 	// A retry that succeeds must not keep showing the earlier failure.
-	updateJob(id, 100, "completed", "cached in pool Lexar-Discos")
-	j, _ = getJob(id)
+	r.update(id, 100, "completed", "cached in pool Lexar-Discos")
+	j, _ = r.get(id)
 	if j.Error != "" {
 		t.Errorf("Error = %q, want it cleared once the job recovered", j.Error)
 	}

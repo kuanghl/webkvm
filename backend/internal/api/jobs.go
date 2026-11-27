@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"sync"
 	"time"
 
 	"webkvm/internal/models"
@@ -26,37 +25,37 @@ func jobOwner(r *http.Request) string {
 // owner is the username the job belongs to (see models.DownloadJob.Owner);
 // pass jobOwner(r) at every call site so GetDownloadJob can keep one
 // user's transfers out of another's reach.
-func submitJob(owner, name string, fn func() (any, error)) *models.DownloadJob {
+func (r *jobRegistry) submitJob(owner, name string, fn func() (any, error)) *models.DownloadJob {
 	job := &models.DownloadJob{
 		ID:     fmt.Sprintf("vm_%d", time.Now().UnixNano()),
 		Name:   name,
 		Owner:  owner,
 		Status: "running",
 	}
-	storeJob(job)
+	r.store(job)
 	initial := *job
 	go func() {
 		defer safego.Recover("job:" + name)
 		result, err := fn()
 		if err != nil {
 			slog.Warn("job_failed", "job", job.ID, "name", name, "err", err)
-			updateJobError(job.ID, codeOf(err), err.Error())
+			r.updateError(job.ID, codeOf(err), err.Error())
 			return
 		}
-		jobsMu.Lock()
+		r.mu.Lock()
 		var done models.DownloadJob
-		if j, ok := isoJobs[job.ID]; ok {
+		if j, ok := r.jobs[job.ID]; ok {
 			j.Status = "done"
 			j.Result = result
 			j.UpdatedAt = time.Now().Unix()
 			appendJobLog(j, "completed")
 			done = *j
 			snapshot := *j
-			go recordJobHistory(snapshot)
+			go r.recordHistory(snapshot)
 		}
-		jobsMu.Unlock()
-		publishJob(done)
-		notifyJobDone(owner, name, "done", "")
+		r.mu.Unlock()
+		r.publish(done)
+		r.notifyDone(owner, name, "done", "")
 	}()
 	return &initial
 }
@@ -72,7 +71,7 @@ func submitJob(owner, name string, fn func() (any, error)) *models.DownloadJob {
 // backends (Incus) that report a human-readable transfer string rather
 // than a number, where overwriting a real percentage with 0 would make
 // the bar jump backwards.
-func submitJobWithPool(owner, name, pool string, fn func(progress func(pct float64, stage string)) (any, error)) *models.DownloadJob {
+func (r *jobRegistry) submitJobWithPool(owner, name, pool string, fn func(progress func(pct float64, stage string)) (any, error)) *models.DownloadJob {
 	job := &models.DownloadJob{
 		ID:     fmt.Sprintf("job_%d", time.Now().UnixNano()),
 		Name:   name,
@@ -80,15 +79,15 @@ func submitJobWithPool(owner, name, pool string, fn func(progress func(pct float
 		Status: "running",
 		Pool:   pool,
 	}
-	storeJob(job)
+	r.store(job)
 	initial := *job
 	go func() {
 		defer safego.Recover("job:" + name)
 		progress := func(pct float64, stage string) {
-			jobsMu.Lock()
+			r.mu.Lock()
 			var snap models.DownloadJob
 			found := false
-			if j, ok := isoJobs[job.ID]; ok {
+			if j, ok := r.jobs[job.ID]; ok {
 				if pct >= 0 {
 					j.Progress = pct
 				}
@@ -97,20 +96,20 @@ func submitJobWithPool(owner, name, pool string, fn func(progress func(pct float
 				snap = *j
 				found = true
 			}
-			jobsMu.Unlock()
+			r.mu.Unlock()
 			if found {
-				publishJob(snap)
+				r.publish(snap)
 			}
 		}
 		result, err := fn(progress)
 		if err != nil {
 			slog.Warn("job_failed", "job", job.ID, "name", name, "err", err)
-			updateJobError(job.ID, codeOf(err), err.Error())
+			r.updateError(job.ID, codeOf(err), err.Error())
 			return
 		}
-		jobsMu.Lock()
+		r.mu.Lock()
 		var done models.DownloadJob
-		if j, ok := isoJobs[job.ID]; ok {
+		if j, ok := r.jobs[job.ID]; ok {
 			j.Status = "done"
 			j.Stage = "move_done"
 			j.Progress = 100
@@ -119,71 +118,11 @@ func submitJobWithPool(owner, name, pool string, fn func(progress func(pct float
 			appendJobLog(j, "completed")
 			done = *j
 			snapshot := *j
-			go recordJobHistory(snapshot)
+			go r.recordHistory(snapshot)
 		}
-		jobsMu.Unlock()
-		publishJob(done)
-		notifyJobDone(owner, name, "done", "")
+		r.mu.Unlock()
+		r.publish(done)
+		r.notifyDone(owner, name, "done", "")
 	}()
 	return &initial
-}
-
-// Job progress on the SSE stream.
-//
-// The UI used to learn about async work (clone, snapshot, migration, appliance
-// deploy, ISO download, upload) only by polling /api/jobs every second or two,
-// from a component that was frequently not even mounted. Publishing the same
-// rows the REST endpoint serves lets a single store-level subscriber drive the
-// task drawer, and removes the pollers.
-//
-// Two sources share the wire shape: `job` (this table) and `backup.job` (the
-// backup runner's store). The SSE handler drops frames the caller may not see,
-// exactly like it does for VM events.
-
-// jobPublishInterval throttles progress frames per job. A terminal status is
-// always published; intermediate ones at most this often, matching the 300 ms
-// rhythm the transfer stream already uses.
-const jobPublishInterval = 500 * time.Millisecond
-
-var (
-	jobSinkMu sync.RWMutex
-	jobSink   func(models.DownloadJob)
-	// lastJobPublish is a per-job timestamp for the throttle above. Entries are
-	// dropped when the job finishes, so it cannot grow with job history.
-	lastJobPublish sync.Map
-)
-
-// SetJobEventSink wires the publisher (the SSE hub). Called once from
-// newHandler; nil disables publishing, which is what unit tests want.
-func SetJobEventSink(fn func(models.DownloadJob)) {
-	jobSinkMu.Lock()
-	jobSink = fn
-	jobSinkMu.Unlock()
-}
-
-// publishJob emits one job snapshot, throttled unless it is terminal.
-func publishJob(j models.DownloadJob) {
-	if j.ID == "" {
-		return
-	}
-	jobSinkMu.RLock()
-	sink := jobSink
-	jobSinkMu.RUnlock()
-	if sink == nil {
-		return
-	}
-	terminal := j.Status == "completed" || j.Status == "done" || j.Status == "error"
-	if !terminal {
-		if last, ok := lastJobPublish.Load(j.ID); ok {
-			if t, ok := last.(time.Time); ok && time.Since(t) < jobPublishInterval {
-				return
-			}
-		}
-	}
-	if terminal {
-		lastJobPublish.Delete(j.ID)
-	} else {
-		lastJobPublish.Store(j.ID, time.Now())
-	}
-	sink(j)
 }
