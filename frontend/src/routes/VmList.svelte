@@ -732,9 +732,6 @@ apt-get update -y
   // (no flicker of remote VMs). VMs just created from this browser are
   // merged in until a listing includes them (utils/pendingVms.js).
   async function loadVMs({ localFirst = false, silent = false } = {}) {
-    // This page is where the fleet changes (create/delete/clone/import), so the
-    // shared cache must not keep serving the pre-action list to other views.
-    fleet.invalidate();
     if (!silent) {
       loading = true;
       error = '';
@@ -757,6 +754,10 @@ apt-get update -y
     }
     try {
       const list = await api.listVMs();
+      // This page is where the fleet changes, so publish its fresh listing:
+      // other views (Media, Firewall, Backup, CommandPalette) read it from the
+      // cache instead of re-fetching after a VmList reload.
+      fleet.set(list);
       fullArrived = true;
       if (destroyed) return;
       vms = mergePendingVms(list);

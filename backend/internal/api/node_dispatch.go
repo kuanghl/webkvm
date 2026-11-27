@@ -70,6 +70,11 @@ func (h *Handler) forBackend(be compute.Backend, lv *libvirt.Connector, node nod
 	h.sshTestState()
 	h.routerCache()
 	h.workloadStore()
+	// Same for the job table: newHandler always sets it, but resolving it here
+	// means a Handler assembled by hand (tests) cannot end up with a clone that
+	// lazily creates a SECOND registry, which would hide every job created
+	// through the other one.
+	h.jobsRegistry()
 	c := *h
 	c.compute = be
 	c.lv = lv

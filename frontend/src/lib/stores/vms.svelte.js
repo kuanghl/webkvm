@@ -12,7 +12,7 @@
 // `fleet.vms`; consumers that need a guaranteed-fresh array await
 // `fleet.load({ force: true })`.
 import { events } from './events.svelte.js';
-import { api } from './auth.svelte.js';
+import { api, auth } from './auth.svelte.js';
 
 // A listing younger than this is good enough for a picker or a palette: the
 // event stream keeps the state fields current, and the only thing a fetch adds
@@ -100,6 +100,19 @@ export const fleet = {
         inflight = null;
       });
     return inflight;
+  },
+
+  /**
+   * Publishes a listing a view fetched itself (VmList, which owns the
+   * local-first/pending merge and therefore keeps its own request). The cache
+   * is refreshed instead of invalidated, so every other reader gets this
+   * listing without asking again.
+   */
+  set(list) {
+    vms = Array.isArray(list) ? list : Array.isArray(list?.vms) ? list.vms : [];
+    loaded = true;
+    lastAt = Date.now();
+    cachedFor = auth.user || '';
   },
 
   /** Forces the next load() to hit the API (create, delete, import, clone). */

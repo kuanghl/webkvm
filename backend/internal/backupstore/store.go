@@ -340,6 +340,12 @@ type Store struct {
 	// always delivered.
 	notifyMu   sync.Mutex
 	notifyLast map[string]time.Time
+	// jobsSaveAt is the last time jobs.json was written. The runner reports
+	// progress once per percent per VM, and rewriting the whole file for every
+	// tick is pure I/O: progress is coalesced to one write per
+	// jobsSaveInterval, while a terminal state (the one that has to survive a
+	// restart) is always flushed.
+	jobsSaveAt time.Time
 }
 
 // File is the on-disk shape. The store is split into three files so
@@ -1604,6 +1610,7 @@ func (s *Store) RecordJob(j Job) (Job, error) {
 	if err := s.saveJobs(); err != nil {
 		return j, err
 	}
+	s.jobsSaveAt = time.Now()
 	// Return the canonical job (with the generated ID) so the
 	// caller can later call UpdateJob on the same Job value.
 	// Without this the caller's local copy still has ID == "" and
@@ -1614,13 +1621,23 @@ func (s *Store) RecordJob(j Job) (Job, error) {
 }
 
 func (s *Store) UpdateJob(j Job) error {
+	terminal := j.Status == "success" || j.Status == "error"
 	s.mu.Lock()
 	if _, ok := s.jobs[j.ID]; !ok {
 		s.mu.Unlock()
 		return errors.New("job not found")
 	}
 	s.jobs[j.ID] = &j
-	err := s.saveJobs()
+	// Progress ticks are coalesced; creation (RecordJob) and terminal states
+	// are persisted immediately, so a restart never resurrects a finished job
+	// as running and never loses more than one interval of progress.
+	flush := terminal || time.Since(s.jobsSaveAt) >= jobsSaveInterval
+	var err error
+	if flush {
+		if err = s.saveJobs(); err == nil {
+			s.jobsSaveAt = time.Now()
+		}
+	}
 	s.mu.Unlock()
 	if err != nil {
 		return err
@@ -1649,6 +1666,10 @@ func (s *Store) SetJobObserver(fn func(Job)) {
 	}
 	jobObserver.Store(&fn)
 }
+
+// jobsSaveInterval is the minimum gap between two progress writes of
+// jobs.json. A variable so tests can shrink it instead of sleeping a second.
+var jobsSaveInterval = time.Second
 
 // jobNotifyInterval is the minimum gap between two progress frames for the same
 // job. A backup reports once per percent, per VM. Variable so tests can shrink
