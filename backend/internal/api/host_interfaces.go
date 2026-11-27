@@ -2,18 +2,20 @@ package api
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
 	"webkvm/internal/models"
+	"webkvm/internal/sysutil"
 )
 
 // listHostInterfaces returns the host's physical/wireless network interfaces
@@ -27,10 +29,33 @@ import (
 // creating a Linux bridge with move_ip=true on a DHCP iface will
 // inherit the lease — which the operator should reserve on the
 // router before it's lost on lease renewal.
+// hostIfaceRunner executes the ip(8) commands behind the host-interface API.
+// It is a package variable so tests can swap it (MockCommandRunner) instead of
+// depending on the host's real network configuration.
+var hostIfaceRunner sysutil.CommandRunner = sysutil.DefaultRunner
+
+// SetHostIfaceRunner replaces the runner (tests).
+func SetHostIfaceRunner(r sysutil.CommandRunner) {
+	if r != nil {
+		hostIfaceRunner = r
+	}
+}
+
+// ipRun runs one bounded ip(8) command. These are local netlink calls; anything
+// that takes longer is a hung kernel/interface and the request must fail
+// instead of blocking the handler forever (the previous raw exec.Command had
+// no deadline at all).
+func ipRun(ctx context.Context, args ...string) ([]byte, error) {
+	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	return hostIfaceRunner.Run(cctx, "ip", args...)
+}
+
 func (h *Handler) ListHostInterfaces(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	out := []models.HostInterface{}
 
-	dhcpIfaces := dhcpInterfacesByRoute()
+	dhcpIfaces := dhcpInterfacesByRoute(r.Context())
 
 	entries, err := os.ReadDir("/sys/class/net")
 	if err != nil {
@@ -122,7 +147,7 @@ func (h *Handler) ListHostInterfaces(w http.ResponseWriter, r *http.Request) {
 		// default route with proto dhcp, "static" if it has any
 		// global IPv4 but isn't on the DHCP list, "none" if it has
 		// no IPv4 at all.
-		ipVal, hasIP := hasGlobalIPv4(name)
+		ipVal, hasIP := hasGlobalIPv4(ctx, name)
 		if hasIP {
 			iface.IPv4 = ipVal
 		}
@@ -149,10 +174,9 @@ func (h *Handler) ListHostInterfaces(w http.ResponseWriter, r *http.Request) {
 // because the kernel is the source of truth: the iface might be
 // configured for DHCP but if no lease is currently active, the
 // route table will reflect that.
-func dhcpInterfacesByRoute() map[string]bool {
+func dhcpInterfacesByRoute(ctx context.Context) map[string]bool {
 	out := map[string]bool{}
-	cmd := exec.Command("ip", "route")
-	data, err := cmd.Output()
+	data, err := ipRun(ctx, "route")
 	if err != nil {
 		return out
 	}
@@ -181,8 +205,8 @@ func dhcpInterfacesByRoute() map[string]bool {
 
 // globalAddrs returns the global (non-link-local) IPv4 and IPv6
 // addresses of the interface, as CIDRs.
-func globalAddrs(name string) []string {
-	out, err := exec.Command("ip", "-o", "addr", "show", "dev", name, "scope", "global").Output()
+func globalAddrs(ctx context.Context, name string) []string {
+	out, err := ipRun(ctx, "-o", "addr", "show", "dev", name, "scope", "global")
 	if err != nil {
 		return nil
 	}
@@ -200,8 +224,8 @@ func globalAddrs(name string) []string {
 }
 
 // hasGlobalIPv4 returns the first global IPv4 address, if any.
-func hasGlobalIPv4(name string) (string, bool) {
-	for _, addr := range globalAddrs(name) {
+func hasGlobalIPv4(ctx context.Context, name string) (string, bool) {
+	for _, addr := range globalAddrs(ctx, name) {
 		host := strings.SplitN(addr, "/", 2)[0]
 		if ip := net.ParseIP(host); ip != nil && ip.To4() != nil {
 			return addr, true
@@ -212,8 +236,8 @@ func hasGlobalIPv4(name string) (string, bool) {
 
 // defaultRoutesFor returns the IPv4 default routes currently using the
 // interface, so a failed multi-step change can put them back.
-func defaultRoutesFor(name string) []string {
-	out, err := exec.Command("ip", "-4", "route", "show", "default", "dev", name).Output()
+func defaultRoutesFor(ctx context.Context, name string) []string {
+	out, err := ipRun(ctx, "-4", "route", "show", "default", "dev", name)
 	if err != nil {
 		return nil
 	}
@@ -249,7 +273,7 @@ func validHostInterfaceName(name string) bool {
 	return err == nil
 }
 
-func getInterfaceMaster(iface string) string {
+func getInterfaceMaster(ctx context.Context, iface string) string {
 	p, err := cleanSysfsNetPath(iface, "master")
 	if err != nil {
 		return ""
@@ -264,8 +288,8 @@ func getInterfaceMaster(iface string) string {
 // isHostPrimaryUplink checks whether the given interface is the primary network
 // uplink connecting the host to the network (e.g. holds default route or is the
 // sole physical/bond uplink for the bridge holding the default route).
-func isHostPrimaryUplink(name string) (bool, string) {
-	out, err := exec.Command("ip", "-4", "route", "show", "default").Output()
+func isHostPrimaryUplink(ctx context.Context, name string) (bool, string) {
+	out, err := ipRun(ctx, "-4", "route", "show", "default")
 	if err != nil {
 		return false, ""
 	}
@@ -312,12 +336,12 @@ func isHostPrimaryUplink(name string) (bool, string) {
 	}
 
 	// Check if name's master is defaultDev or a bond attached to defaultDev
-	master := getInterfaceMaster(name)
+	master := getInterfaceMaster(ctx, name)
 	if master != "" {
 		if master == defaultDev {
 			return true, defaultDev
 		}
-		if bMaster := getInterfaceMaster(master); bMaster == defaultDev {
+		if bMaster := getInterfaceMaster(ctx, master); bMaster == defaultDev {
 			return true, defaultDev
 		}
 	}
@@ -357,6 +381,7 @@ func validateHostInterfaceChange(req *models.ConfigureHostInterfaceRequest) erro
 
 // ConfigureHostInterface applies state/IP/isolation changes with safe rollback.
 func (h *Handler) ConfigureHostInterface(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	name := chi.URLParam(r, "name")
 	if !validHostInterfaceName(name) {
 		jsonErr(w, http.StatusBadRequest, fmt.Sprintf("invalid or non-existent interface %q", name))
@@ -377,8 +402,8 @@ func (h *Handler) ConfigureHostInterface(w http.ResponseWriter, r *http.Request)
 	}
 
 	// Capture the original state once, before the first mutation.
-	oldAddrs := globalAddrs(name)
-	oldRoutes := defaultRoutesFor(name)
+	oldAddrs := globalAddrs(ctx, name)
+	oldRoutes := defaultRoutesFor(ctx, name)
 	oldState := "down"
 	if data, err := os.ReadFile(filepath.Join("/sys/class/net", name, "operstate")); err == nil {
 		oldState = strings.TrimSpace(string(data))
@@ -396,32 +421,32 @@ func (h *Handler) ConfigureHostInterface(w http.ResponseWriter, r *http.Request)
 			if oldState == "up" {
 				restore = "up"
 			}
-			_ = exec.Command("ip", "link", "set", name, restore).Run()
+			_, _ = ipRun(ctx, "link", "set", name, restore)
 		}
 		if addedGW != "" {
-			_ = exec.Command("ip", "route", "del", "default", "via", addedGW, "dev", name, "metric", "1024").Run()
+			_, _ = ipRun(ctx, "route", "del", "default", "via", addedGW, "dev", name, "metric", "1024")
 		}
 		for _, line := range oldRoutes {
 			args := append([]string{"route", "replace"}, strings.Fields(line)...)
-			_ = exec.Command("ip", args...).Run()
+			_, _ = ipRun(ctx, args...)
 		}
 		if ipChanged {
-			_ = exec.Command("ip", "addr", "flush", "dev", name).Run()
+			_, _ = ipRun(ctx, "addr", "flush", "dev", name)
 			for _, cidr := range oldAddrs {
-				_ = exec.Command("ip", "addr", "add", cidr, "dev", name).Run()
+				_, _ = ipRun(ctx, "addr", "add", cidr, "dev", name)
 			}
 		}
 		if isolated && oldMaster != "" {
-			_ = exec.Command("ip", "link", "set", name, "master", oldMaster).Run()
+			_, _ = ipRun(ctx, "link", "set", name, "master", oldMaster)
 		}
 	}
 
 	if req.Isolate {
-		if isPrimary, defBridge := isHostPrimaryUplink(name); isPrimary {
+		if isPrimary, defBridge := isHostPrimaryUplink(ctx, name); isPrimary {
 			jsonErr(w, http.StatusBadRequest, fmt.Sprintf("cannot isolate interface %q: it is the primary uplink for bridge %s holding the host default route; isolating it would disconnect the server", name, defBridge))
 			return
 		}
-		if out, err := exec.Command("ip", "link", "set", name, "nomaster").CombinedOutput(); err != nil {
+		if out, err := ipRun(ctx, "link", "set", name, "nomaster"); err != nil {
 			jsonErr(w, http.StatusInternalServerError, fmt.Sprintf("failed to isolate %s: %s", name, strings.TrimSpace(string(out))))
 			return
 		}
@@ -430,14 +455,14 @@ func (h *Handler) ConfigureHostInterface(w http.ResponseWriter, r *http.Request)
 
 	if req.IPv4 != nil {
 		newCIDR := *req.IPv4
-		if out, err := exec.Command("ip", "addr", "flush", "dev", name).CombinedOutput(); err != nil {
+		if out, err := ipRun(ctx, "addr", "flush", "dev", name); err != nil {
 			rollback()
 			jsonErr(w, http.StatusInternalServerError, fmt.Sprintf("failed to flush addresses on %s: %s", name, strings.TrimSpace(string(out))))
 			return
 		}
 		ipChanged = true
 		if newCIDR != "" {
-			if out, err := exec.Command("ip", "addr", "add", newCIDR, "dev", name).CombinedOutput(); err != nil {
+			if out, err := ipRun(ctx, "addr", "add", newCIDR, "dev", name); err != nil {
 				rollback()
 				jsonErr(w, http.StatusInternalServerError, fmt.Sprintf("failed to add address %s to %s: %s", newCIDR, name, strings.TrimSpace(string(out))))
 				return
@@ -448,20 +473,20 @@ func (h *Handler) ConfigureHostInterface(w http.ResponseWriter, r *http.Request)
 	if req.Gateway != nil {
 		gw := *req.Gateway
 		if gw != "" {
-			if out, err := exec.Command("ip", "route", "append", "default", "via", gw, "dev", name, "metric", "1024").CombinedOutput(); err != nil {
+			if out, err := ipRun(ctx, "route", "append", "default", "via", gw, "dev", name, "metric", "1024"); err != nil {
 				rollback()
 				jsonErr(w, http.StatusInternalServerError, fmt.Sprintf("failed to set gateway %s for %s: %s", gw, name, strings.TrimSpace(string(out))))
 				return
 			}
 			addedGW = gw
 		} else {
-			_ = exec.Command("ip", "route", "del", "default", "dev", name).Run()
+			_, _ = ipRun(ctx, "route", "del", "default", "dev", name)
 		}
 	}
 
 	if req.State != nil {
 		st := *req.State
-		if out, err := exec.Command("ip", "link", "set", name, st).CombinedOutput(); err != nil {
+		if out, err := ipRun(ctx, "link", "set", name, st); err != nil {
 			rollback()
 			jsonErr(w, http.StatusInternalServerError, fmt.Sprintf("failed to set link %s %s: %s", name, st, strings.TrimSpace(string(out))))
 			return
@@ -479,6 +504,7 @@ func (h *Handler) ConfigureHostInterface(w http.ResponseWriter, r *http.Request)
 
 // CreateHostBond creates a Linux bonding interface (e.g. bond0).
 func (h *Handler) CreateHostBond(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	var req models.CreateHostBondRequest
 	if err := decodeBody(r, &req); err != nil {
 		jsonErr(w, http.StatusBadRequest, err.Error())
@@ -536,7 +562,7 @@ func (h *Handler) CreateHostBond(w http.ResponseWriter, r *http.Request) {
 			jsonErr(w, http.StatusBadRequest, fmt.Sprintf("invalid member interface %q", iface))
 			return
 		}
-		if isPrimary, defBridge := isHostPrimaryUplink(iface); isPrimary {
+		if isPrimary, defBridge := isHostPrimaryUplink(ctx, iface); isPrimary {
 			if targetBridge != defBridge {
 				jsonErr(w, http.StatusBadRequest, fmt.Sprintf("cannot enslave primary uplink interface %q into bond %q unless target bridge is %q (holding default route); otherwise the server will lose connectivity", iface, name, defBridge))
 				return
@@ -548,7 +574,7 @@ func (h *Handler) CreateHostBond(w http.ResponseWriter, r *http.Request) {
 	if primaryIface == "" && mode == "active-backup" {
 		// Prefer the interface that is already attached to targetBridge
 		for _, iface := range req.Interfaces {
-			if getInterfaceMaster(iface) == targetBridge {
+			if getInterfaceMaster(ctx, iface) == targetBridge {
 				primaryIface = iface
 				break
 			}
@@ -581,7 +607,7 @@ func (h *Handler) CreateHostBond(w http.ResponseWriter, r *http.Request) {
 	if mode == "active-backup" && primaryIface != "" {
 		bondArgs = append(bondArgs, "primary", primaryIface)
 	}
-	if out, err := exec.Command("ip", bondArgs...).CombinedOutput(); err != nil {
+	if out, err := ipRun(ctx, bondArgs...); err != nil {
 		jsonErr(w, http.StatusInternalServerError, fmt.Sprintf("create bond %s: %v (%s)", name, err, strings.TrimSpace(string(out))))
 		return
 	}
@@ -590,33 +616,33 @@ func (h *Handler) CreateHostBond(w http.ResponseWriter, r *http.Request) {
 	prevMasters := make(map[string]string)
 	prevAddrs := make(map[string][]string, len(req.Interfaces))
 	for _, iface := range req.Interfaces {
-		if m := getInterfaceMaster(iface); m != "" {
+		if m := getInterfaceMaster(ctx, iface); m != "" {
 			prevMasters[iface] = m
 		}
-		prevAddrs[iface] = globalAddrs(iface)
+		prevAddrs[iface] = globalAddrs(ctx, iface)
 	}
 	flushed := make(map[string]bool)
 
 	rollback := func(reason error) {
 		for _, iface := range req.Interfaces {
-			_ = exec.Command("ip", "link", "set", iface, "nomaster").Run()
+			_, _ = ipRun(ctx, "link", "set", iface, "nomaster")
 			if oldM, ok := prevMasters[iface]; ok && oldM != "" {
-				_ = exec.Command("ip", "link", "set", iface, "master", oldM).Run()
+				_, _ = ipRun(ctx, "link", "set", iface, "master", oldM)
 			}
-			_ = exec.Command("ip", "link", "set", iface, "up").Run()
+			_, _ = ipRun(ctx, "link", "set", iface, "up")
 			if flushed[iface] {
-				_ = exec.Command("ip", "addr", "flush", "dev", iface).Run()
+				_, _ = ipRun(ctx, "addr", "flush", "dev", iface)
 				for _, cidr := range prevAddrs[iface] {
-					_ = exec.Command("ip", "addr", "add", cidr, "dev", iface).Run()
+					_, _ = ipRun(ctx, "addr", "add", cidr, "dev", iface)
 				}
 			}
 		}
-		_ = exec.Command("ip", "link", "set", name, "down").Run()
-		_ = exec.Command("ip", "link", "del", name).Run()
+		_, _ = ipRun(ctx, "link", "set", name, "down")
+		_, _ = ipRun(ctx, "link", "del", name)
 	}
 
 	// 2. Bring bond UP
-	if out, err := exec.Command("ip", "link", "set", name, "up").CombinedOutput(); err != nil {
+	if out, err := ipRun(ctx, "link", "set", name, "up"); err != nil {
 		rollback(err)
 		jsonErr(w, http.StatusInternalServerError, fmt.Sprintf("bring up bond %s: %v (%s)", name, err, strings.TrimSpace(string(out))))
 		return
@@ -624,7 +650,7 @@ func (h *Handler) CreateHostBond(w http.ResponseWriter, r *http.Request) {
 
 	// 3. Attach bond to master bridge if specified BEFORE moving member interfaces
 	if targetBridge != "" {
-		if out, err := exec.Command("ip", "link", "set", name, "master", targetBridge).CombinedOutput(); err != nil {
+		if out, err := ipRun(ctx, "link", "set", name, "master", targetBridge); err != nil {
 			rollback(err)
 			jsonErr(w, http.StatusInternalServerError, fmt.Sprintf("attach bond %s to bridge %s: %v (%s)", name, targetBridge, err, strings.TrimSpace(string(out))))
 			return
@@ -646,20 +672,20 @@ func (h *Handler) CreateHostBond(w http.ResponseWriter, r *http.Request) {
 	}
 
 	for _, iface := range sortedIfaces {
-		_ = exec.Command("ip", "link", "set", iface, "nomaster").Run()
-		if out, err := exec.Command("ip", "addr", "flush", "dev", iface).CombinedOutput(); err != nil {
+		_, _ = ipRun(ctx, "link", "set", iface, "nomaster")
+		if out, err := ipRun(ctx, "addr", "flush", "dev", iface); err != nil {
 			rollback(err)
 			jsonErr(w, http.StatusInternalServerError, fmt.Sprintf("flush addresses on %s: %v (%s)", iface, err, strings.TrimSpace(string(out))))
 			return
 		}
 		flushed[iface] = true
-		_ = exec.Command("ip", "link", "set", iface, "down").Run()
-		if out, err := exec.Command("ip", "link", "set", iface, "master", name).CombinedOutput(); err != nil {
+		_, _ = ipRun(ctx, "link", "set", iface, "down")
+		if out, err := ipRun(ctx, "link", "set", iface, "master", name); err != nil {
 			rollback(err)
 			jsonErr(w, http.StatusInternalServerError, fmt.Sprintf("enslave %s to %s: %v (%s)", iface, name, err, strings.TrimSpace(string(out))))
 			return
 		}
-		if out, err := exec.Command("ip", "link", "set", iface, "up").CombinedOutput(); err != nil {
+		if out, err := ipRun(ctx, "link", "set", iface, "up"); err != nil {
 			rollback(err)
 			jsonErr(w, http.StatusInternalServerError, fmt.Sprintf("bring up bond member %s: %v (%s)", iface, err, strings.TrimSpace(string(out))))
 			return
@@ -674,7 +700,7 @@ func (h *Handler) CreateHostBond(w http.ResponseWriter, r *http.Request) {
 			jsonErr(w, http.StatusBadRequest, fmt.Sprintf("invalid CIDR %q", cidr))
 			return
 		}
-		if out, err := exec.Command("ip", "addr", "add", cidr, "dev", name).CombinedOutput(); err != nil {
+		if out, err := ipRun(ctx, "addr", "add", cidr, "dev", name); err != nil {
 			rollback(err)
 			jsonErr(w, http.StatusInternalServerError, fmt.Sprintf("assign %s to %s: %v (%s)", cidr, name, err, strings.TrimSpace(string(out))))
 			return
@@ -688,7 +714,7 @@ func (h *Handler) CreateHostBond(w http.ResponseWriter, r *http.Request) {
 			jsonErr(w, http.StatusBadRequest, fmt.Sprintf("invalid gateway IP %q", gw))
 			return
 		}
-		if out, err := exec.Command("ip", "route", "append", "default", "via", gw, "dev", name, "metric", "1024").CombinedOutput(); err != nil {
+		if out, err := ipRun(ctx, "route", "append", "default", "via", gw, "dev", name, "metric", "1024"); err != nil {
 			rollback(err)
 			jsonErr(w, http.StatusInternalServerError, fmt.Sprintf("set gateway %s for %s: %v (%s)", gw, name, err, strings.TrimSpace(string(out))))
 			return
@@ -708,6 +734,7 @@ func (h *Handler) CreateHostBond(w http.ResponseWriter, r *http.Request) {
 
 // DeleteHostBond removes a bonding interface safely restoring original slave if attached to host bridge.
 func (h *Handler) DeleteHostBond(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	name := chi.URLParam(r, "name")
 	if !bondNameRE.MatchString(name) {
 		jsonErr(w, http.StatusBadRequest, fmt.Sprintf("invalid bond name %q", name))
@@ -744,7 +771,7 @@ func (h *Handler) DeleteHostBond(w http.ResponseWriter, r *http.Request) {
 			jsonErr(w, http.StatusInternalServerError, fmt.Sprintf("failed to revert netplan bond: %v", err))
 			return
 		}
-		_ = exec.Command("ip", "link", "del", name).Run()
+		_, _ = ipRun(ctx, "link", "del", name)
 		jsonResp(w, http.StatusOK, map[string]any{
 			"status":         "ok",
 			"deleted":        name,
@@ -759,18 +786,18 @@ func (h *Handler) DeleteHostBond(w http.ResponseWriter, r *http.Request) {
 	// A failed restore must abort the delete: removing the bond would leave the
 	// uplink detached and the host unreachable.
 	if masterBridge != "" && primarySlave != "" {
-		if out, err := exec.Command("ip", "link", "set", primarySlave, "nomaster").CombinedOutput(); err != nil {
+		if out, err := ipRun(ctx, "link", "set", primarySlave, "nomaster"); err != nil {
 			jsonErr(w, http.StatusInternalServerError, fmt.Sprintf("detach primary slave %s from bond %s: %v (%s)", primarySlave, name, err, strings.TrimSpace(string(out))))
 			return
 		}
-		if out, err := exec.Command("ip", "link", "set", primarySlave, "master", masterBridge).CombinedOutput(); err != nil {
+		if out, err := ipRun(ctx, "link", "set", primarySlave, "master", masterBridge); err != nil {
 			// Put the uplink back on the bond so a failed restore does not strand it.
-			_ = exec.Command("ip", "link", "set", primarySlave, "master", name).Run()
-			_ = exec.Command("ip", "link", "set", primarySlave, "up").Run()
+			_, _ = ipRun(ctx, "link", "set", primarySlave, "master", name)
+			_, _ = ipRun(ctx, "link", "set", primarySlave, "up")
 			jsonErr(w, http.StatusInternalServerError, fmt.Sprintf("restore primary slave %s to bridge %s: %v (%s)", primarySlave, masterBridge, err, strings.TrimSpace(string(out))))
 			return
 		}
-		if out, err := exec.Command("ip", "link", "set", primarySlave, "up").CombinedOutput(); err != nil {
+		if out, err := ipRun(ctx, "link", "set", primarySlave, "up"); err != nil {
 			jsonErr(w, http.StatusInternalServerError, fmt.Sprintf("bring up restored slave %s: %v (%s)", primarySlave, err, strings.TrimSpace(string(out))))
 			return
 		}
@@ -779,15 +806,15 @@ func (h *Handler) DeleteHostBond(w http.ResponseWriter, r *http.Request) {
 	// 2. Release other slaves
 	for _, s := range slaves {
 		if s != primarySlave || masterBridge == "" {
-			_ = exec.Command("ip", "link", "set", s, "nomaster").Run()
-			_ = exec.Command("ip", "link", "set", s, "up").Run()
+			_, _ = ipRun(ctx, "link", "set", s, "nomaster")
+			_, _ = ipRun(ctx, "link", "set", s, "up")
 		}
 	}
 
 	// 3. Remove bond
-	_ = exec.Command("ip", "link", "set", name, "nomaster").Run()
-	_ = exec.Command("ip", "link", "set", name, "down").Run()
-	if out, err := exec.Command("ip", "link", "del", name).CombinedOutput(); err != nil {
+	_, _ = ipRun(ctx, "link", "set", name, "nomaster")
+	_, _ = ipRun(ctx, "link", "set", name, "down")
+	if out, err := ipRun(ctx, "link", "del", name); err != nil {
 		jsonErr(w, http.StatusInternalServerError, fmt.Sprintf("delete bond %s: %v (%s)", name, err, strings.TrimSpace(string(out))))
 		return
 	}
