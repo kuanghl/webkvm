@@ -117,17 +117,36 @@ func TestRouterAdminOnlyRoutesAreGated(t *testing.T) {
 		}
 	}
 
+	// The table lives in router.go (health, events, console, …) plus one file
+	// per group, so walk every route source.
 	ast.Inspect(file, func(n ast.Node) bool {
 		fd, ok := n.(*ast.FuncDecl)
-		if !ok || fd.Name.Name != "NewRouter" {
+		if !ok || !isRouteFunc(fd.Name.Name) {
 			return true
 		}
 		walk(fd.Body, "", false)
 		return false
 	})
+	for _, name := range routeSourceFiles(t) {
+		if name == "router.go" {
+			continue
+		}
+		f, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatalf("parsing %s: %v", name, err)
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			fd, ok := n.(*ast.FuncDecl)
+			if !ok || !isRouteFunc(fd.Name.Name) {
+				return true
+			}
+			walk(fd.Body, "", false)
+			return false
+		})
+	}
 
 	if len(routes) == 0 {
-		t.Fatal("parsed no routes from router.go: the test needs updating")
+		t.Fatal("parsed no routes from the route sources: the test needs updating")
 	}
 
 	checked := 0
@@ -150,6 +169,12 @@ func TestRouterAdminOnlyRoutesAreGated(t *testing.T) {
 
 // callMentionsAdmin reports whether an r.Use(...) call installs a role
 // gate that admits only admins.
+// isRouteFunc reports whether fn declares routes: the composition root or one
+// of the per-group registrars (register*Routes).
+func isRouteFunc(name string) bool {
+	return name == "NewRouter" || strings.HasPrefix(name, "register")
+}
+
 func callMentionsAdmin(call *ast.CallExpr) bool {
 	found := false
 	ast.Inspect(call, func(n ast.Node) bool {

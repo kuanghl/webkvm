@@ -244,11 +244,8 @@ func TestHACompatRouteIsAdminOnly(t *testing.T) {
 // the compat route must live in the admin-gated /api/modules/ha block and
 // not behind requireClusterHA (it is needed before enabling the module).
 func TestRouterRegistersHACompatInAdminModuleGroup(t *testing.T) {
-	src, err := os.ReadFile("router.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	text := string(src)
+	// The registration moved to its own file; the canary follows it.
+	text := routeSourceFile(t, "routes_ha_module.go")
 	start := strings.Index(text, `r.Route("/api/modules/ha", func(r chi.Router) {`)
 	if start < 0 {
 		t.Fatal("/api/modules/ha group not found")

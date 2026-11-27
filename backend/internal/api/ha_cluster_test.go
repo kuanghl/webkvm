@@ -336,27 +336,24 @@ func TestRolesAndModuleGatingOnHARoutes(t *testing.T) {
 // groups); this canary fails if the real routes disappear or move out of the
 // admin/gated groups.
 func TestRouterSourceWiresClusterRoutes(t *testing.T) {
-	src, err := os.ReadFile("router.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	text := string(src)
+	// Two groups, two files: the cluster formation lives inside the admin
+	// module group, the runtime controls in the gated /api/ha group.
+	mod := routeSourceFile(t, "routes_ha_module.go")
+	apiGroup := routeSourceFile(t, "routes_ha.go")
+	text := mod + apiGroup
 	for _, want := range []string{
 		`r.Route("/cluster"`, `r.Use(h.requireHAPackages)`, `r.Post("/plan", h.PlanHACluster)`, `r.Post("/setup", h.SetupHACluster)`,
 		`r.Get("/status", h.GetHAClusterStatus)`, `r.Post("/fencing/test", h.TestHAFencing)`,
 		`r.Post("/nodes/{name}/standby", h.StandbyHANode)`, `r.Post("/nodes/{name}/unstandby", h.UnstandbyHANode)`,
 	} {
 		if !strings.Contains(text, want) {
-			t.Fatalf("router.go missing %s", want)
+			t.Fatalf("route sources missing %s", want)
 		}
 	}
-	mod := text[strings.Index(text, `r.Route("/api/modules/ha"`):]
-	mod = mod[:strings.Index(mod, `r.Route("/api/ha"`)]
 	if !strings.Contains(mod, "auth.RequireRole(modelsRoleAdmin())") || strings.Contains(mod, "requireClusterHA") {
 		t.Fatal("/api/modules/ha must be admin-only and not gated by cluster_ha")
 	}
-	api := text[strings.Index(text, `r.Route("/api/ha"`):]
-	api = api[:strings.Index(api, "})")]
+	api := apiGroup
 	if !strings.Contains(api, "h.requireClusterHA") || !strings.Contains(api, "RequireRole(modelsRoleAdmin())") || !strings.Contains(api, "/fencing/test") {
 		t.Fatal("/api/ha group lost its gates")
 	}
@@ -467,13 +464,7 @@ func TestFencingEvidenceEndpointAndReadinessFlip(t *testing.T) {
 }
 
 func TestFencingEvidenceRouteIsGated(t *testing.T) {
-	src, err := os.ReadFile("router.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	text := string(src)
-	api := text[strings.Index(text, `r.Route("/api/ha"`):]
-	api = api[:strings.Index(api, "})")]
+	api := routeSourceFile(t, "routes_ha.go")
 	if !strings.Contains(api, `"/fencing/evidence"`) || !strings.Contains(api, "h.requireClusterHA") {
 		t.Fatal("evidence route must live inside the gated /api/ha group")
 	}
