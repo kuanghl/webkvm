@@ -2,8 +2,10 @@ package netguard
 
 import (
 	"encoding/json"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -413,5 +415,32 @@ func TestJailBanRecordIsPersisted(t *testing.T) {
 	}
 	if !j2.IsBanned(r) {
 		t.Fatal("brute-force ban did not survive a restart")
+	}
+}
+
+// ActiveBans feeds the firewall renderer: every table rebuild recreates
+// jail_blacklist, so the bans must survive as set elements with their
+// remaining TTL.
+func TestActiveBansRendersRemainingTTL(t *testing.T) {
+	j, jerr := New("", slog.Default())
+	if jerr != nil {
+		t.Fatal(jerr)
+	}
+	now := time.Now()
+	j.banned["198.51.100.7"] = JailEntry{IP: "198.51.100.7", ExpiresAt: now.Add(10 * time.Minute)}
+	j.banned["203.0.113.9"] = JailEntry{IP: "203.0.113.9", ExpiresAt: now.Add(30 * time.Second)}
+	j.banned["192.0.2.99"] = JailEntry{IP: "192.0.2.99", ExpiresAt: now.Add(-time.Minute)} // expired
+
+	got := j.ActiveBans()
+	if len(got) != 2 {
+		t.Fatalf("want 2 active bans, got %v", got)
+	}
+	if got[0] != "198.51.100.7 timeout 599s" && !strings.HasPrefix(got[0], "198.51.100.7 timeout 5") {
+		t.Fatalf("unexpected element %q", got[0])
+	}
+	for _, e := range got {
+		if strings.HasPrefix(e, "192.0.2.99") {
+			t.Fatalf("expired ban must not be rendered: %v", got)
+		}
 	}
 }

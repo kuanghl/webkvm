@@ -109,6 +109,28 @@ func (m *Manager) SetManagementRestriction(cidrs []string) {
 	m.mgmtMu.Unlock()
 }
 
+// SetJailBans installs the provider of active netguard bans. Their kernel
+// state is authoritative (netguard adds/removes elements for immediate
+// effect); this only makes a table rebuild re-render them instead of
+// silently dropping every active ban.
+func (m *Manager) SetJailBans(fn JailBans) {
+	m.jailMu.Lock()
+	m.jailBansFn = fn
+	m.jailMu.Unlock()
+}
+
+// jailBans snapshots the provider output. A nil provider means "no jail
+// wired" (unit tests, or a build without netguard): the set is rendered empty.
+func (m *Manager) jailBans() []string {
+	m.jailMu.RLock()
+	fn := m.jailBansFn
+	m.jailMu.RUnlock()
+	if fn == nil {
+		return nil
+	}
+	return fn()
+}
+
 // managementPolicy resolves the @mgmt allow-set rendered into the ruleset.
 // enforce is false when the operator has not restricted the management
 // ports, in which case no drop is emitted at all.
@@ -125,6 +147,13 @@ func (m *Manager) managementPolicy() (mgmt []string, enforce bool) {
 
 // IPResolver returns the current IPv4 of a VM (empty when off/no lease).
 type IPResolver func(vmID string) string
+
+// JailBans returns the currently active netguard bans, as nft set elements
+// ("1.2.3.4 timeout 300s"). netguard owns the ban decisions and the kernel
+// add/delete for immediate effect; this provider lets the firewall renderer
+// rebuild the same set without losing them, since every Apply recreates the
+// table from scratch.
+type JailBans func() []string
 
 // NATBridge is one bridge whose subnet should reach the internet
 // through the host (kind=="nat" networks — see internal/libvirt).
@@ -160,6 +189,11 @@ type Manager struct {
 	// mgmtMu guards mgmtCIDRs/mgmtRestrict: both are written from the
 	// Settings hot-reload path while Apply may render concurrently.
 	mgmtMu sync.RWMutex
+	// jailBansFn supplies the live netguard bans rendered into
+	// jail_blacklist. Guarded by jailMu because it is installed at startup
+	// while a Safe-Apply rollback timer may already be rendering.
+	jailBansFn JailBans
+	jailMu     sync.RWMutex
 
 	// applyMu serializes safe-apply state transitions (stage/confirm/
 	// rollback) so a per-VM Apply() can never race a pending host
@@ -336,9 +370,17 @@ func (m *Manager) buildRulesetWith(host HostFirewall, all []VMFirewall) string {
 	b.WriteString("table ip webkvm\n")
 	b.WriteString("delete table ip webkvm\n")
 	b.WriteString("table ip webkvm {\n")
+	// The jail bans are rendered back into the set on every rebuild. Without
+	// this, recreating the table (any firewall change, a bridge create/delete,
+	// a settings hot-reload) left an EMPTY jail_blacklist: netguard's bans
+	// live only in the kernel set, so they vanished while the jail still
+	// listed them as active — the "banned" IP kept connecting.
 	b.WriteString("\tset jail_blacklist {\n")
 	b.WriteString("\t\ttype ipv4_addr\n")
 	b.WriteString("\t\tflags timeout\n")
+	if bans := m.jailBans(); len(bans) > 0 {
+		fmt.Fprintf(&b, "\t\telements = { %s }\n", strings.Join(bans, ", "))
+	}
 	b.WriteString("\t}\n")
 	mgmt, enforceMgmt := m.managementPolicy()
 	if enforceMgmt && len(mgmt) > 0 {

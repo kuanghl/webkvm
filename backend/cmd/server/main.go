@@ -989,6 +989,10 @@ func main() {
 	// The ban list came from the shared volume; the nft set is node-local,
 	// so this node must rebuild it after a failover.
 	if err == nil && jail != nil {
+		// Every firewall Apply recreates `ip webkvm`, so the renderer must
+		// re-emit the live bans or the jail_blacklist set would come back
+		// empty while the jail still lists those IPs as banned.
+		fwMgr.SetJailBans(jail.ActiveBans)
 		if n := jail.ReapplyBans(); n > 0 {
 			logger.Info("jail_bans_restored", "count", n)
 		}

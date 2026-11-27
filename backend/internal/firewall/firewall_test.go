@@ -146,3 +146,34 @@ func TestStoreEmptyDeletes(t *testing.T) {
 		t.Fatalf("expected empty rules after delete, got %+v", got)
 	}
 }
+
+// TestBuildRulesetRendersJailBans pins the fix for a silent security
+// regression: every Apply recreates the table (delete + create), so a rebuild
+// used to leave jail_blacklist EMPTY while netguard still listed the IPs as
+// banned — changing any firewall rule or bridge un-banned every attacker.
+func TestBuildRulesetRendersJailBans(t *testing.T) {
+	m := NewManager(NewStore(t.TempDir()), nil, 8080, slog.Default())
+	m.SetJailBans(func() []string {
+		return []string{"198.51.100.7 timeout 300s", "203.0.113.9 timeout 60s"}
+	})
+	rs := m.BuildRuleset()
+	for _, want := range []string{
+		"set jail_blacklist",
+		"198.51.100.7 timeout 300s",
+		"203.0.113.9 timeout 60s",
+		"ip saddr @jail_blacklist drop",
+	} {
+		if !strings.Contains(rs, want) {
+			t.Fatalf("ruleset missing %q:\n%s", want, rs)
+		}
+	}
+}
+
+// TestBuildRulesetNoJailBansRendersEmptySet: a nil provider (no netguard) must
+// still produce a valid empty timeout set.
+func TestBuildRulesetNoJailBansRendersEmptySet(t *testing.T) {
+	rs := NewManager(NewStore(t.TempDir()), nil, 8080, slog.Default()).BuildRuleset()
+	if !strings.Contains(rs, "set jail_blacklist") || strings.Contains(rs, "elements = {") {
+		t.Fatalf("expected an empty jail_blacklist set:\n%s", rs)
+	}
+}

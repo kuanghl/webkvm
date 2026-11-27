@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -307,6 +308,36 @@ func (j *Jail) saveBansLocked() error {
 	return os.Rename(tmp, j.bansPath)
 }
 
+// ActiveBans returns the bans still in force as nft set elements
+// ("1.2.3.4 timeout 300s"). The firewall renderer rebuilds the whole
+// `ip webkvm` table on every Apply, which recreates jail_blacklist empty;
+// feeding this snapshot back in is what keeps active bans enforced.
+func (j *Jail) ActiveBans() []string {
+	j.mu.RLock()
+	defer j.mu.RUnlock()
+	out := make([]string, 0, len(j.banned))
+	for ip, e := range j.banned {
+		secs := int(time.Until(e.ExpiresAt).Seconds())
+		if secs <= 0 {
+			continue
+		}
+		// Auto-merged/duplicate entries are harmless; nft treats the set as
+		// a set, and a repeated element is re-added with the same timeout.
+		out = append(out, fmt.Sprintf("%s timeout %ds", ip, secs))
+	}
+	sort.Strings(out)
+	return out
+}
+
+// saveBans persists the active bans. It takes the lock itself; use it from
+// paths that must not hold j.mu across the write (ban decisions computed under
+// the lock, I/O after it).
+func (j *Jail) saveBans() error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.saveBansLocked()
+}
+
 // ReapplyBans installs the restored bans into nftables. Call it once at
 // startup, after the process is allowed to touch the host firewall: the
 // nft set is node-local, so a new active node must rebuild it even though
@@ -427,18 +458,20 @@ func (j *Jail) recordFailure(jailID, ipStr string, fromHeader bool, reason strin
 	}
 
 	j.mu.Lock()
-	defer j.mu.Unlock()
 
 	if !j.cfg.Enabled {
+		j.mu.Unlock()
 		return false
 	}
 
 	if j.isAllowed(cleanIP) {
+		j.mu.Unlock()
 		return false
 	}
 
 	jailDef := j.findJail(jailID)
 	if jailDef == nil || !jailDef.Enabled {
+		j.mu.Unlock()
 		return false
 	}
 
@@ -459,6 +492,7 @@ func (j *Jail) recordFailure(jailID, ipStr string, fromHeader bool, reason strin
 
 	// Check if already banned
 	if entry, ok := j.banned[cleanIP]; ok && now.Before(entry.ExpiresAt) {
+		j.mu.Unlock()
 		return true
 	}
 
@@ -474,36 +508,44 @@ func (j *Jail) recordFailure(jailID, ipStr string, fromHeader bool, reason strin
 	valid = append(valid, now)
 	j.attempts[key] = valid
 
-	if len(valid) >= maxAttempts {
-		expires := now.Add(banDuration)
-		entry := JailEntry{
-			IP:        cleanIP,
-			Reason:    reason,
-			Jail:      jailID,
-			FailCount: len(valid),
-			BannedAt:  now,
-			ExpiresAt: expires,
-		}
-		j.banned[cleanIP] = entry
-		delete(j.attempts, key)
-		if err := j.saveBansLocked(); err != nil {
-			j.logger.Warn("jail_bans_persist_failed", "err", err)
-		}
-
-		if !fromHeader {
-			j.applyBan(cleanIP, banDuration)
-		}
-		j.logger.Warn("ip_banned_bruteforce", "ip", cleanIP, "jail", jailID, "attempts", len(valid), "duration", banDuration)
-
-		if j.alertFn != nil {
-			go j.alertFn("warning", fmt.Sprintf("IP %s Banned (%s)", cleanIP, jailDef.Name),
-				fmt.Sprintf("IP %s has been banned for %v after %d failed attempts. Reason: %s", cleanIP, banDuration, len(valid), reason))
-		}
-
-		return true
+	if len(valid) < maxAttempts {
+		j.mu.Unlock()
+		return false
 	}
 
-	return false
+	expires := now.Add(banDuration)
+	j.banned[cleanIP] = JailEntry{
+		IP:        cleanIP,
+		Reason:    reason,
+		Jail:      jailID,
+		FailCount: len(valid),
+		BannedAt:  now,
+		ExpiresAt: expires,
+	}
+	delete(j.attempts, key)
+	jailName := jailDef.Name
+	alertFn := j.alertFn
+	j.mu.Unlock()
+
+	// The state change is done; anything below is I/O and must run WITHOUT
+	// the lock. This path is reached from the unauthenticated login handler,
+	// and applyNftBan forks three nft processes: holding j.mu across them
+	// made an attacker's ban storm serialize every other authentication.
+	if err := j.saveBans(); err != nil {
+		j.logger.Warn("jail_bans_persist_failed", "err", err)
+	}
+
+	if !fromHeader {
+		j.applyBan(cleanIP, banDuration)
+	}
+	j.logger.Warn("ip_banned_bruteforce", "ip", cleanIP, "jail", jailID, "attempts", len(valid), "duration", banDuration)
+
+	if alertFn != nil {
+		go alertFn("warning", fmt.Sprintf("IP %s Banned (%s)", cleanIP, jailName),
+			fmt.Sprintf("IP %s has been banned for %v after %d failed attempts. Reason: %s", cleanIP, banDuration, len(valid), reason))
+	}
+
+	return true
 }
 
 // ManualBan manually bans an IP address with a custom reason and duration.
@@ -518,9 +560,9 @@ func (j *Jail) ManualBan(ipStr, reason, jailID string, duration time.Duration) e
 	}
 
 	j.mu.Lock()
-	defer j.mu.Unlock()
 
 	if j.isAllowed(cleanIP) {
+		j.mu.Unlock()
 		return fmt.Errorf("cannot ban IP %s: it is protected by whitelist", cleanIP)
 	}
 
@@ -544,15 +586,20 @@ func (j *Jail) ManualBan(ipStr, reason, jailID string, duration time.Duration) e
 		ExpiresAt: now.Add(duration),
 	}
 	j.banned[cleanIP] = entry
-	if err := j.saveBansLocked(); err != nil {
+	alertFn := j.alertFn
+	j.mu.Unlock()
+
+	// Persist and install outside the lock: both are I/O (a file write and
+	// three nft forks) and no longer serialize the jail's read path.
+	if err := j.saveBans(); err != nil {
 		j.logger.Warn("jail_bans_persist_failed", "err", err)
 	}
 
 	j.applyBan(cleanIP, duration)
 	j.logger.Warn("ip_banned_manually", "ip", cleanIP, "jail", jailID, "duration", duration, "reason", reason)
 
-	if j.alertFn != nil {
-		go j.alertFn("warning", fmt.Sprintf("IP %s Banned Manually", cleanIP),
+	if alertFn != nil {
+		go alertFn("warning", fmt.Sprintf("IP %s Banned Manually", cleanIP),
 			fmt.Sprintf("IP %s was manually banned for %v. Reason: %s", cleanIP, duration, reason))
 	}
 
