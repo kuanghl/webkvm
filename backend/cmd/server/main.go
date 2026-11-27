@@ -23,26 +23,21 @@ import (
 	"webkvm/internal/config"
 	"webkvm/internal/configstore"
 	"webkvm/internal/events"
-	"webkvm/internal/firewall"
 	"webkvm/internal/ha"
 	"webkvm/internal/hostsched"
 	"webkvm/internal/incusremote"
 	"webkvm/internal/libvirt"
 	"webkvm/internal/libvirtbackup"
 	"webkvm/internal/logging"
-	metrics2 "webkvm/internal/metrics"
 	"webkvm/internal/models"
 	"webkvm/internal/netguard"
-	"webkvm/internal/netstore"
 	"webkvm/internal/nodes"
-	"webkvm/internal/notify"
 	"webkvm/internal/oidc"
 	"webkvm/internal/smart"
 	"webkvm/internal/tokens"
 	"webkvm/internal/user"
 	"webkvm/internal/vmsched"
 	"webkvm/internal/webpush"
-	"webkvm/internal/zvol"
 )
 
 // Set by -ldflags at build time. Defaults are used for `go run`.
@@ -553,246 +548,30 @@ func main() {
 	logger.Info("retention_janitor_started", "interval", "6h")
 
 	// Metrics collector: 5s sampling, in-memory ring buffer per VM.
-	metrics := libvirt.NewMetricsCollector(lv, hub)
-	go metrics.Run(eventCtx)
-
-	// V13-C-03/04: metric history (bucketed time series -> JSONL files)
-	// and the alert state machine. The collector feeds both via its sink;
-	// the history store flushes completed buckets to disk every minute.
-	metricHist := metrics2.NewTimeSeriesStore(cfg.DataDir)
-	if mErr := metricHist.Load(); mErr != nil {
-		logger.Warn("metrics_history_load_failed", "err", mErr)
-	}
-	go metricHist.Run(eventCtx)
-
-	// Host metrics collector: 5s sampling, in-memory ring buffer.
-	hostMetrics := libvirt.NewHostMetricsCollector(hub)
-	go hostMetrics.Run(eventCtx)
-
-	// Notification/alert subsystem. The notifier stores its secrets
-	// in {dataDir}/notify-secrets.json (0600), kept separate from the
-	// config backup. Defaults: alerts disabled until the operator
-	// enables a channel.
-	notifier, nerr := notify.New(cfg.DataDir, notify.Config{
-		Enabled:          false,
-		CheckIntervalSec: 60,
-	}, logger)
-	if nerr != nil {
-		logger.Warn("notify_init_failed", "err", nerr)
-	} else {
-		// Alert engine: evaluates VM downtime, low disk and backup
-		// failures on an interval. Sources wired to live runtime
-		// state; a nil notifier or failed init just disables alerts.
-		sources := notify.Sources{
-			VMState: func() (map[string]bool, error) {
-				out := map[string]bool{}
-				if lv == nil {
-					return out, nil
-				}
-				vms, err := lv.ListDomains()
-				if err != nil {
-					return nil, err
-				}
-				for _, vm := range vms {
-					// Only VMs flagged to autostart count as
-					// "unexpectedly down" — reporting every stopped VM
-					// meant a machine deliberately shut off fired a
-					// warning on every evaluation tick, which is noise
-					// that trains operators to ignore the channel.
-					// A VM the admin asked to come up on boot but that
-					// isn't running is a genuine incident.
-					autostart, aerr := lv.GetDomainAutostart(vm.ID)
-					if aerr != nil || !autostart {
-						continue
-					}
-					out[vm.Name] = vm.State == models.VMStateRunning
-				}
-				return out, nil
-			},
-			DiskFreePercent: func() (int, error) {
-				var st syscall.Statfs_t
-				if err := syscall.Statfs(cfg.DataDir, &st); err != nil {
-					return 0, err
-				}
-				total := st.Blocks * uint64(st.Bsize)
-				if total == 0 {
-					return 100, nil
-				}
-				free := st.Bavail * uint64(st.Bsize)
-				return int(free * 100 / total), nil
-			},
-			LastBackupResult: func() map[string]string {
-				out := map[string]string{}
-				for _, j := range backupStore.ListJobs(5) {
-					if _, ok := out[j.TargetID]; ok {
-						continue
-					}
-					out[j.TargetID] = j.Status
-				}
-				return out
-			},
-			StorageHealth: func() []notify.StorageAlert {
-				var alerts []notify.StorageAlert
-				// 1. Check SMART status of physical block devices
-				if smart.IsAvailable() {
-					for _, dev := range smart.ListPhysicalDisks() {
-						info, err := smart.Probe(eventCtx, dev)
-						if err == nil && info.Available {
-							if info.Status == "FAILED" {
-								alerts = append(alerts, notify.StorageAlert{
-									Level:   "critical",
-									Subject: "SMART Failure on " + dev,
-									Message: fmt.Sprintf("Disk %s (%s) reported SMART status FAILED. Imminent hardware failure!", dev, info.Model),
-								})
-							} else if info.CriticalWarning > 0 {
-								alerts = append(alerts, notify.StorageAlert{
-									Level:   "critical",
-									Subject: "NVMe Critical Warning on " + dev,
-									Message: fmt.Sprintf("NVMe drive %s reported critical hardware warning flags (0x%x).", dev, info.CriticalWarning),
-								})
-							} else if info.TemperatureC >= 60 {
-								alerts = append(alerts, notify.StorageAlert{
-									Level:   "warning",
-									Subject: "High Temperature on " + dev,
-									Message: fmt.Sprintf("Disk %s (%s) temperature reached %d°C.", dev, info.Model, info.TemperatureC),
-								})
-							} else if info.ReallocatedSectors > 50 {
-								alerts = append(alerts, notify.StorageAlert{
-									Level:   "warning",
-									Subject: "Reallocated Sectors on " + dev,
-									Message: fmt.Sprintf("Disk %s has %d reallocated sectors.", dev, info.ReallocatedSectors),
-								})
-							} else if info.PendingSectors > 0 {
-								alerts = append(alerts, notify.StorageAlert{
-									Level:   "warning",
-									Subject: "Pending Sectors on " + dev,
-									Message: fmt.Sprintf("Disk %s has %d uncorrectable pending sectors waiting for reallocation.", dev, info.PendingSectors),
-								})
-							}
-						}
-					}
-				}
-
-				// 2. Check ZFS pool health (DEGRADED, FAULTED)
-				if zvol.IsPoolAvailable() {
-					if pools, err := zvol.ListPools(eventCtx); err == nil {
-						for _, p := range pools {
-							h := strings.ToUpper(strings.TrimSpace(p.Health))
-							if h == "DEGRADED" || h == "FAULTED" || h == "UNAVAIL" {
-								alerts = append(alerts, notify.StorageAlert{
-									Level:   "critical",
-									Subject: fmt.Sprintf("ZFS Pool %s is %s", p.Name, h),
-									Message: fmt.Sprintf("ZFS Pool %q is in %s state! One or more vdev devices have failed or degraded.", p.Name, h),
-								})
-							}
-						}
-					}
-				}
-
-				// 3. Check MDADM software RAID degradation via /proc/mdstat
-				if mdstatBytes, err := os.ReadFile("/proc/mdstat"); err == nil {
-					mdstatStr := string(mdstatBytes)
-					if strings.Contains(mdstatStr, "[U_") || strings.Contains(mdstatStr, "_U]") || strings.Contains(mdstatStr, "degraded") {
-						alerts = append(alerts, notify.StorageAlert{
-							Level:   "critical",
-							Subject: "Software RAID Array Degraded",
-							Message: "One or more mdadm software RAID arrays are running in a degraded state with missing member disks.",
-						})
-					}
-				}
-
-				return alerts
-			},
-		}
-		engine := notify.NewEngine(notifier, sources, time.Duration(60)*time.Second, time.Hour, logger)
-		go engine.Run(eventCtx)
-		logger.Info("notify_ready")
-	}
-
-	// V13-C-04: metric alert state machine (PENDING -> FIRING with
-	// cooldown). Fed by the collector sink, evaluates every sample.
-	alerter := metrics2.NewAlertEngine(cfg.DataDir, notifier, hub)
-	if aErr := alerter.Load(); aErr != nil {
-		logger.Warn("alerts_load_failed", "err", aErr)
-	}
-	metrics.SetSink(func(vmID string, at time.Time, m models.VMMetrics) {
-		metricHist.Record(vmID, at, m)
-		alerter.Evaluate(vmID, at, m)
+	// Telemetry, history, alerts and notification channels.
+	obs := wireObservability(observabilityDeps{
+		cfg:         cfg,
+		hub:         hub,
+		eventCtx:    eventCtx,
+		logger:      logger,
+		lv:          lv,
+		backupStore: backupStore,
 	})
+	metrics := obs.metrics
+	hostMetrics := obs.hostMetrics
+	metricHist := obs.metricHist
+	alerter := obs.alerter
+	notifier := obs.notifier
 
-	// Firewall subsystem: per-VM rules + port forwards via nftables.
-	// Rules are rebuilt and applied at startup so they survive service
-	// restarts. Failures are logged but never fatal — the backend still
-	// serves; the operator sees the error via the UI.
-	fwStore := firewall.NewStore(cfg.DataDir)
-	if ferr := fwStore.Load(); ferr != nil {
-		logger.Warn("firewall_load_failed", "err", ferr)
-	}
-	var ipResolver firewall.IPResolver
-	if lv != nil {
-		ipResolver = lv.GetDomainIP
-	}
-	fwMgr := firewall.NewManager(fwStore, ipResolver, cfg.Port, logger)
-	// The reverse proxy lives in server.trusted_cidrs; merge it into the
-	// management networks so 22/8080 stay reachable through NPM.
-	fwMgr.SetManagementCIDRs(settingsStore.GetList("server.trusted_cidrs"))
-	// SSH and the web UI stay open to every source unless the operator
-	// names the allowed networks in firewall.management_cidrs. It used to
-	// be derived from the host's own interfaces, which silently restricted
-	// both ports to the machine's L2 segment.
-	fwMgr.SetManagementRestriction(settingsStore.GetList("firewall.management_cidrs"))
-	// V13-C-01: host firewall store + Safe Apply. The confirmed host
-	// ruleset is loaded and applied at startup so it survives restarts
-	// and never drifts.
-	fwHostStore := firewall.NewHostStore(cfg.DataDir)
-	if ferr := fwHostStore.Load(); ferr != nil {
-		logger.Warn("firewall_host_load_failed", "err", ferr)
-	}
-	fwMgr.SetHostStore(fwHostStore)
-	// Safe-Apply window follows the firewall.confirm_window_secs
-	// setting live (clamped server-side even though the schema
-	// validates the range too).
-	fwMgr.SetConfirmWindowProvider(func() time.Duration {
-		secs := settingsStore.GetInt("firewall.confirm_window_secs")
-		if secs < 10 || secs > 300 {
-			secs = 30
-		}
-		return time.Duration(secs) * time.Second
+	// Firewall: per-VM rules, host ruleset with Safe-Apply, bridge kinds.
+	fw := wireFirewall(firewallDeps{
+		cfg:      cfg,
+		settings: settingsStore,
+		logger:   logger,
+		lv:       lv,
 	})
-
-	// Networking (nat/isolated/direct): persisted record of which kind
-	// each WebKVM-created bridge is, and the wiring so a "nat" bridge's
-	// masquerade rule is rendered by the firewall package from that
-	// store (kernel state alone can't tell "isolated" apart from "nat
-	// with the rule removed by hand").
-	netStore, nerr := netstore.Open(cfg.DataDir)
-	if nerr != nil {
-		logger.Warn("netstore_load_failed", "err", nerr)
-		netStore = nil
-	}
-	libvirt.SetNetStore(netStore)
-	libvirt.SetNATChecker(firewall.HasNATRuleForBridge)
-	libvirt.SetFirewallReapply(func() error {
-		_, err := fwMgr.Apply()
-		return err
-	})
-	if netStore != nil {
-		fwMgr.SetNATProvider(func() []firewall.NATBridge {
-			var out []firewall.NATBridge
-			for _, rec := range netStore.All() {
-				if rec.Kind == "nat" && rec.CIDR != "" {
-					out = append(out, firewall.NATBridge{Name: rec.Name, CIDR: rec.CIDR})
-				}
-			}
-			return out
-		})
-	}
-
-	if _, ferr := fwMgr.Apply(); ferr != nil {
-		logger.Warn("firewall_apply_failed", "err", ferr)
-	} else {
-		logger.Info("firewall_ready")
-	}
+	fwStore := fw.store
+	fwMgr := fw.manager
 
 	// V1.4-Fase 0: the ComputeBackend seam. KVM is the only backend; the
 	// adapter wraps the existing connector so api handlers never touch
