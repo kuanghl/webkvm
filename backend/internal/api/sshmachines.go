@@ -447,8 +447,11 @@ func (h *Handler) MachineTerminalTicket(w http.ResponseWriter, r *http.Request) 
 		jsonErr(w, http.StatusNotFound, err.Error())
 		return
 	}
-	if machine.Protocol == sshmachines.ProtocolMosh {
-		jsonErr(w, http.StatusNotImplemented, "mosh transport is not available in this build")
+	// The protocol table owns "which builds ship this transport": a
+	// ticket for a transport that cannot dial would be a promise the
+	// terminal cannot keep.
+	if msg := machineTransports[machine.Protocol].refuseTicket; msg != "" {
+		jsonErr(w, http.StatusNotImplemented, msg)
 		return
 	}
 	user, role, _ := audit.FromRequest(r)

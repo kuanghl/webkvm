@@ -33,6 +33,10 @@ type machineTransport struct {
 	// holds the request because audit lines carry user/role/IP, which
 	// auditFor reads from it.
 	probe func(h *Handler, r *http.Request, w http.ResponseWriter, res *testResult, machine *sshmachines.Machine, secret sshmachines.MachineSecret, start time.Time)
+	// refuseTicket is set when this build does not ship the transport:
+	// the ticket endpoint answers with it (501) instead of issuing a
+	// ticket that could never be redeemed. Empty for real entries.
+	refuseTicket string
 }
 
 // machineTransports is the protocol table. The mosh entry is a refusal:
@@ -53,7 +57,8 @@ var machineTransports = map[string]machineTransport{
 		probe: (*Handler).probeMachineSerial,
 	},
 	sshmachines.ProtocolMosh: {
-		dial:  (*Handler).dialMachineMosh,
-		probe: (*Handler).probeMachineMosh,
+		dial:         (*Handler).dialMachineMosh,
+		probe:        (*Handler).probeMachineMosh,
+		refuseTicket: "mosh transport is not available in this build",
 	},
 }

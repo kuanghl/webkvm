@@ -195,14 +195,14 @@ class FilesStore {
 
   get activeCount() {
     let n = 0;
-    for (const job of this.jobs.values()) if (job.status === 'running') n++;
+    for (const job of this.jobs.values()) if (job.status === JOB_STATUS.RUNNING) n++;
     return n;
   }
 
   async cancel(job) {
     try {
       await api.cancelMachineTransferJob(job.id);
-      this.upsert({ id: job.id, status: 'canceled' });
+      this.upsert({ id: job.id, status: JOB_STATUS.CANCELED });
       return true;
     } catch {
       return false;
@@ -215,7 +215,7 @@ class FilesStore {
   async pauseJob(job) {
     try {
       await api.pauseMachineTransferJob(job.id);
-      this.upsert({ id: job.id, status: 'paused' });
+      this.upsert({ id: job.id, status: JOB_STATUS.PAUSED });
       return true;
     } catch {
       return false;
@@ -225,7 +225,7 @@ class FilesStore {
   async resumeJob(job) {
     try {
       await api.resumeMachineTransferJob(job.id);
-      this.upsert({ id: job.id, status: 'running' });
+      this.upsert({ id: job.id, status: JOB_STATUS.RUNNING });
       return true;
     } catch {
       return false;

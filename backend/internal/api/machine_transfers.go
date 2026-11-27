@@ -56,6 +56,14 @@ func (h *Handler) machineJob(w http.ResponseWriter, r *http.Request, wantKind st
 		jsonErr(w, http.StatusNotFound, "transfer not found")
 		return nil, false
 	}
+	// A copy reaches this route through the OTHER end of its pair: the id
+	// in the path is a plain machine while the job itself touches the
+	// built-in card. gateHostCard covered the id, not the job's own
+	// endpoints — without this gate a console account could list, cancel
+	// or delete an admin's host-card job from the other side.
+	if hostJobGate(w, r, job) {
+		return nil, false
+	}
 	if wantKind != "" && job.Kind != wantKind {
 		jsonErr(w, http.StatusNotFound, "transfer not found")
 		return nil, false
@@ -169,6 +177,17 @@ func hostJobGate(w http.ResponseWriter, r *http.Request, job *sshmachines.Transf
 	return true
 }
 
+// jobTouchesBuiltin reports whether a serialized job row (the shape
+// List/ListAll produce) names the built-in card at either end of a copy.
+// The host card's jobs are admin-only on every list surface; for anyone
+// below admin they read as absent, the same shape as a machine with no
+// jobs at all.
+func jobTouchesBuiltin(j map[string]any) bool {
+	src, _ := j["machine_id"].(string)
+	dst, _ := j["dst_machine_id"].(string)
+	return sshmachines.IsBuiltin(src) || sshmachines.IsBuiltin(dst)
+}
+
 // MachineTransfersAll serves the sidebar's single request for every job
 // across every machine, instead of one poll per machine.
 //
@@ -192,9 +211,7 @@ func (h *Handler) MachineTransfersAll(w http.ResponseWriter, r *http.Request) {
 	if !requestIsAdmin(r) {
 		kept := make([]map[string]any, 0, len(jobs))
 		for _, j := range jobs {
-			src, _ := j["machine_id"].(string)
-			dst, _ := j["dst_machine_id"].(string)
-			if sshmachines.IsBuiltin(src) || sshmachines.IsBuiltin(dst) {
+			if jobTouchesBuiltin(j) {
 				continue
 			}
 			kept = append(kept, j)
@@ -230,7 +247,10 @@ func (h *Handler) MachineTransfersAll(w http.ResponseWriter, r *http.Request) {
 // and running or paused jobs are untouched (RemoveFinished skips them),
 // so a clear can never stop a live transfer.
 func (h *Handler) MachineTransfersClearFinished(w http.ResponseWriter, r *http.Request) {
-	removed, machines := h.transfers.RemoveFinished()
+	// Admins clear everything they see, which is everything; a non-admin
+	// only ever sees rows that do not touch the host card, and the clear
+	// must delete exactly that.
+	removed, machines := h.transfers.RemoveFinished(requestIsAdmin(r))
 	for _, id := range machines {
 		h.auditMachine(r, id, "ssh_machine.transfer.clear_finished", map[string]any{"removed": removed})
 	}

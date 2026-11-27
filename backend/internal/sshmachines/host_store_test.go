@@ -216,3 +216,32 @@ func TestUpdateHostSecretsFailureRestoresTheCard(t *testing.T) {
 		t.Fatalf("the card was not restored after the credentials write failed: %+v", got)
 	}
 }
+
+// TestUpdateHostClearFailureRestoresTheCard pins the AuthNone branch of
+// the UpdateHost compensation: manual login clears the stored
+// credential, and a clear that cannot be persisted must roll the card
+// back to the account it served before the request.
+func TestUpdateHostClearFailureRestoresTheCard(t *testing.T) {
+	dir := t.TempDir()
+	records := filepath.Join(dir, "ssh-machines.json")
+	secrets := filepath.Join(dir, "ssh-machine-secrets.json")
+	s := NewStore(records, secrets)
+
+	if _, err := s.UpdateHost(UpdateHostRequest{User: "root", AuthType: AuthPassword, Secret: &SecretInput{Password: "pw1"}}); err != nil {
+		t.Fatal(err)
+	}
+	// Break the credentials file (directory trick: works even as root).
+	if err := os.Remove(secrets); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(secrets, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := s.UpdateHost(UpdateHostRequest{User: "root", AuthType: AuthNone}); err == nil {
+		t.Fatal("UpdateHost succeeded against an unwritable credentials file")
+	}
+	if got := s.HostMachine(); got.User != "root" || got.AuthType != AuthPassword {
+		t.Fatalf("the card was not restored after the credential clear failed: %+v", got)
+	}
+}

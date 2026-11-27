@@ -280,7 +280,7 @@ func (g *zmodemGate) startUp(uploadID string) error {
 // costs a round trip per block on a line that has a real file protocol,
 // and the terminal is the user's shell, not a data channel.
 func (g *zmodemGate) protocolGuard() error {
-	if g.machine.Protocol == sshmachines.ProtocolSSH {
+	if !g.machine.SupportsZmodem() {
 		return errors.New("ssh machines transfer files over SFTP; ZMODEM is for telnet and serial links")
 	}
 	return nil
@@ -487,9 +487,7 @@ func zmodemPaths(in []string) ([]string, error) {
 // "now send what you kept". The reply names the stage and the files inside
 // it, never where on the host the bytes landed.
 func (h *Handler) stageZmodemUpload(w http.ResponseWriter, r *http.Request, machine *sshmachines.Machine) {
-	switch machine.Protocol {
-	case sshmachines.ProtocolTelnet, sshmachines.ProtocolSerial:
-	default:
+	if !machine.SupportsZmodem() {
 		jsonErr(w, http.StatusBadRequest, "staging is for telnet and serial machines; ssh machines upload over SFTP")
 		return
 	}

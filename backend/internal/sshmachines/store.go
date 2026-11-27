@@ -127,6 +127,15 @@ func SyntheticHost() *Machine {
 	}
 }
 
+// SupportsZmodem reports whether the protocol can carry a ZMODEM
+// session: a stop-and-wait line (telnet or serial) the backend can drive
+// in both directions. SSH machines transfer over SFTP instead, and mosh
+// is not part of this build — one predicate, because the terminal gate
+// and the upload staging endpoint used to each encode the list by hand.
+func (m *Machine) SupportsZmodem() bool {
+	return m.Protocol == ProtocolTelnet || m.Protocol == ProtocolSerial
+}
+
 // CarriesFiles is the protocol half of the file-plane rule: an ssh
 // machine, or this very machine under the built-in host card. Telnet and
 // serial machines have no filesystem to browse.
@@ -764,8 +773,24 @@ func (s *Store) replaceSecret(id string, sec MachineSecret) error {
 	if err != nil {
 		return err
 	}
-	if got, ok := back[id]; !ok || got != sec {
-		return fmt.Errorf("verify %s: credential for %s did not round-trip", s.secretsPath, id)
+	return secretVerifyError(s.secretsPath, id, &sec, back)
+}
+
+// secretVerifyError compares what the credentials file now holds with
+// what the caller just asked it to hold: want nil means "must be absent"
+// (a clear), non-nil "must be exactly this" (a replace). The record
+// file and the credentials file are two independent writes; this check
+// is what turns a torn write into a returned error instead of a record
+// claiming credentials the disk does not hold.
+func secretVerifyError(path, id string, want *MachineSecret, back map[string]MachineSecret) error {
+	if want == nil {
+		if _, ok := back[id]; ok {
+			return fmt.Errorf("verify %s: credential for %s still present after clear", path, id)
+		}
+		return nil
+	}
+	if got, ok := back[id]; !ok || got != *want {
+		return fmt.Errorf("verify %s: credential for %s did not round-trip", path, id)
 	}
 	return nil
 }
@@ -792,10 +817,7 @@ func (s *Store) dropSecret(id string) error {
 	if err != nil {
 		return err
 	}
-	if _, ok := back[id]; ok {
-		return fmt.Errorf("verify %s: credential for %s still present after clear", s.secretsPath, id)
-	}
-	return nil
+	return secretVerifyError(s.secretsPath, id, nil, back)
 }
 
 // rollbackMachine restores the record file to its pre-mutation state
@@ -828,17 +850,23 @@ func (s *Store) rollbackMachine(id string, prev *Machine) {
 // script — could delete a persisted card the API layer still serves.
 func (s *Store) Delete(id string) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if IsBuiltin(id) {
+		s.mu.Unlock()
 		return ErrBuiltinMachine
 	}
 	if _, ok := s.machines[id]; !ok {
+		s.mu.Unlock()
 		return ErrNotFound
 	}
 	delete(s.machines, id)
 	if err := s.saveLocked(); err != nil {
+		s.mu.Unlock()
 		return err
 	}
+	s.mu.Unlock()
+	// The credentials file is a separate write under its own lock:
+	// dropping it outside s.mu keeps a slow secrets rewrite from
+	// stalling every record read.
 	return s.dropSecret(id)
 }
 

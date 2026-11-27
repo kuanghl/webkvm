@@ -1072,7 +1072,11 @@ func (m *TransferManager) Remove(id string) error {
 // park on a tree that is being deleted), and a job some browser is
 // mid-download on is skipped because those bytes are already on their
 // way.
-func (m *TransferManager) RemoveFinished() (int, []string) {
+// builtinOK false is a non-admin's clear: to them the host card's jobs
+// read as absent (every list surface hides them), so the clear may not
+// unload them either — an admin's finished host-card download would lose
+// its spool to someone who cannot even see the row.
+func (m *TransferManager) RemoveFinished(builtinOK bool) (int, []string) {
 	m.mu.Lock()
 	removed := make([]*Transfer, 0, 16)
 	machines := map[string]bool{}
@@ -1081,6 +1085,9 @@ func (m *TransferManager) RemoveFinished() (int, []string) {
 			continue
 		}
 		if t.inFetch() {
+			continue
+		}
+		if !builtinOK && (IsBuiltin(t.MachineID) || IsBuiltin(t.DstMachineID)) {
 			continue
 		}
 		removed = append(removed, t)

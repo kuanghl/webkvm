@@ -125,7 +125,7 @@ func TestRemoveFinishedClearsOnlyTerminalJobs(t *testing.T) {
 	cp.DstMachine = "m3"
 	cp.DstDir = "/srv"
 
-	n, machines := m.RemoveFinished()
+	n, machines := m.RemoveFinished(true)
 	if n != 5 {
 		t.Fatalf("RemoveFinished removed %d, want the 5 terminal jobs", n)
 	}
@@ -156,8 +156,45 @@ func TestRemoveFinishedClearsOnlyTerminalJobs(t *testing.T) {
 	}
 
 	// The second pass sees only live jobs and must touch nothing.
-	if n, _ = m.RemoveFinished(); n != 0 {
+	if n, _ = m.RemoveFinished(true); n != 0 {
 		t.Fatalf("second RemoveFinished removed %d, want 0", n)
+	}
+}
+
+// A non-admin's clear (builtinOK=false) must leave the host card's jobs
+// in place: to them those rows read as absent on every list surface, so
+// the clear may not unload an admin's finished host-card download.
+func TestRemoveFinishedNonAdminSpareTheHostCard(t *testing.T) {
+	m := NewTransferManager(nil, nil, nil, t.TempDir())
+	if err := os.MkdirAll(m.outDir(), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	base := time.Now().UTC().Add(-time.Hour)
+	seedJob(m, "mine-1", "m1", base, TransferDone)
+	host := seedJob(m, "host-1", HostMachineID, base.Add(time.Minute), TransferDone)
+	host.DstMachineID = "m9" // a copy aimed at the host card
+
+	n, machines := m.RemoveFinished(false)
+	if n != 1 {
+		t.Fatalf("RemoveFinished(false) removed %d, want only the caller's own job", n)
+	}
+	for _, id := range machines {
+		if id == HostMachineID {
+			t.Fatalf("a non-admin's clear audited the host card: %v", machines)
+		}
+	}
+	if m.Get("host-1") == nil {
+		t.Fatal("the host card's finished job was removed by a non-admin's clear")
+	}
+	if _, err := os.Stat(host.LocalFile); err != nil {
+		t.Fatalf("the host card's spool file was touched (err=%v)", err)
+	}
+	// The admin's clear still takes everything, including the card's row.
+	if n, _ := m.RemoveFinished(true); n != 1 {
+		t.Fatalf("RemoveFinished(true) removed %d, want the host card's job", n)
+	}
+	if m.Get("host-1") != nil {
+		t.Fatal("the host card's job survived the admin's clear")
 	}
 }
 

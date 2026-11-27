@@ -758,7 +758,21 @@ func (h *Handler) MachineTransferList(w http.ResponseWriter, r *http.Request) {
 	if gateHostCard(w, r, id) {
 		return
 	}
-	jsonResp(w, http.StatusOK, h.transfers.List(id))
+	jobs := h.transfers.List(id)
+	// A job aimed at the host card reaches a plain machine's list through
+	// the other end of the copy; for a non-admin it reads as absent, the
+	// same rule as the global queue.
+	if !requestIsAdmin(r) {
+		kept := make([]map[string]any, 0, len(jobs))
+		for _, j := range jobs {
+			if jobTouchesBuiltin(j) {
+				continue
+			}
+			kept = append(kept, j)
+		}
+		jobs = kept
+	}
+	jsonResp(w, http.StatusOK, jobs)
 }
 
 func (h *Handler) MachineTransferCancel(w http.ResponseWriter, r *http.Request) {

@@ -1144,3 +1144,117 @@ func writeFile(t *testing.T, p, data string, mode os.FileMode) {
 		t.Fatalf("chmod %s: %v", p, err)
 	}
 }
+
+// ---- host card on the per-machine surfaces (security review) ----
+
+// TestHostCardJobsStayAdminOnlyOnPerMachineRoutes pins the C4 contract on
+// the surfaces the global-queue gate does not cover: a copy aimed at the
+// host card is visible, cancelable and removable through the OTHER end of
+// the pair (a plain machine's id), where gateHostCard cannot see it. A
+// non-admin must read every such row as absent; the admin keeps full
+// reach from the same id.
+func TestHostCardJobsStayAdminOnlyOnPerMachineRoutes(t *testing.T) {
+	f := newMachineTransferFixture(t)
+	job, err := f.tm.StartCopy(f.alpha, "/srv/app", sshmachines.HostMachineID, "/srv", "skip", true)
+	if err != nil {
+		t.Fatalf("start copy: %v", err)
+	}
+	if job.DstMachineID != sshmachines.HostMachineID {
+		t.Fatalf("fixture: dst = %q, want the host card", job.DstMachineID)
+	}
+
+	reqWith := func(role, method, path string, params map[string]string) *http.Request {
+		t.Helper()
+		req := mtRequest(method, path, params, nil)
+		req.Header.Set("X-User", "op")
+		req.Header.Set("X-Role", role)
+		return req
+	}
+	list := func(role string) []any {
+		t.Helper()
+		rr := httptest.NewRecorder()
+		f.h.MachineTransferList(rr, reqWith(role, http.MethodGet,
+			"/api/ssh-machines/"+f.alpha+"/transfers", map[string]string{"id": f.alpha}))
+		if rr.Code != http.StatusOK {
+			t.Fatalf("list as %s: got %d (%s)", role, rr.Code, rr.Body.String())
+		}
+		var rows []any
+		if err := json.Unmarshal(rr.Body.Bytes(), &rows); err != nil {
+			t.Fatalf("decode list: %v", err)
+		}
+		return rows
+	}
+
+	// The row names the host card at its destination; from the other end
+	// of the copy a non-admin must not receive it at all.
+	if rows := list("operator"); len(rows) != 0 {
+		t.Fatalf("a non-admin's list for %s carries the host card's row: %+v", f.alpha, rows)
+	}
+	if rows := list("admin"); len(rows) == 0 {
+		t.Fatalf("the admin's list for %s lost its own row", f.alpha)
+	}
+
+	// Cancel from the other end: the job id alone used to be the key.
+	rr := httptest.NewRecorder()
+	f.h.MachineTransferCancel(rr, reqWith("operator", http.MethodPost, "/x",
+		map[string]string{"id": f.alpha, "job": job.ID}))
+	if rr.Code != http.StatusNotFound {
+		t.Fatalf("non-admin cancel of the host card's job from the other end: got %d (%s), want 404",
+			rr.Code, rr.Body.String())
+	}
+	rr = httptest.NewRecorder()
+	f.h.MachineTransferCancel(rr, reqWith("admin", http.MethodPost, "/x",
+		map[string]string{"id": f.alpha, "job": job.ID}))
+	if rr.Code == http.StatusNotFound || rr.Code == http.StatusBadRequest {
+		t.Fatalf("admin cancel of the host card's job: got %d (%s), want a non-404 answer",
+			rr.Code, rr.Body.String())
+	}
+}
+
+// ---- protocol table at the test endpoint ----
+
+// TestMachineTestProtocolRefusals pins both edges of the protocol table
+// where the test endpoint answers: mosh is a selectable protocol whose
+// transport this build does not ship (a 501 with the record intact),
+// while a record that predates the store's protocol validation reaches
+// the "unknown protocol" fallback instead of a silent success.
+func TestMachineTestProtocolRefusals(t *testing.T) {
+	dir := t.TempDir()
+	records := filepath.Join(dir, "ssh-machines.json")
+	secrets := filepath.Join(dir, "ssh-machine-secrets.json")
+	// The shape a pre-validation record takes on disk: the store loads
+	// it as-is and only Create/Update re-check the protocol.
+	legacy := `[{"id":"legacy-1","name":"pigeon","protocol":"carrier-pigeon","host":"127.0.0.1","port":23,"user":"op","auth_type":"none"}]`
+	if err := os.WriteFile(records, []byte(legacy), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	store := sshmachines.NewStore(records, secrets)
+	h := &Handler{machines: store}
+	m, err := store.Create(sshmachines.CreateRequest{
+		Name: "moshy", Protocol: sshmachines.ProtocolMosh, Host: "127.0.0.1",
+		Port: 60000, User: "root", AuthType: sshmachines.AuthNone,
+	})
+	if err != nil {
+		t.Fatalf("create mosh machine: %v", err)
+	}
+
+	rr := httptest.NewRecorder()
+	h.MachineTest(rr, mtRequest(http.MethodPost, "/api/ssh-machines/"+m.ID+"/test",
+		map[string]string{"id": m.ID}, nil))
+	if rr.Code != http.StatusNotImplemented {
+		t.Fatalf("mosh test: got %d (%s), want 501", rr.Code, rr.Body.String())
+	}
+	if !strings.Contains(rr.Body.String(), "unavailable") {
+		t.Fatalf("mosh test: missing the refusal status in %s", rr.Body.String())
+	}
+
+	rr = httptest.NewRecorder()
+	h.MachineTest(rr, mtRequest(http.MethodPost, "/api/ssh-machines/legacy-1/test",
+		map[string]string{"id": "legacy-1"}, nil))
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("unknown protocol test: got %d (%s), want 400", rr.Code, rr.Body.String())
+	}
+	if !strings.Contains(rr.Body.String(), "unknown protocol") {
+		t.Fatalf("unknown protocol: missing the message in %s", rr.Body.String())
+	}
+}

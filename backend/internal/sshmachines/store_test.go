@@ -494,18 +494,54 @@ func TestCreateSecretsFailureStillRemovesTheRecord(t *testing.T) {
 	dir := t.TempDir()
 	records := filepath.Join(dir, "ssh-machines.json")
 	secrets := filepath.Join(dir, "ssh-machine-secrets.json")
+
+	// The store is built on a healthy directory first: a secrets file
+	// that is already unreadable at load time fails Create closed at the
+	// store's load gate, which would skip the rollback under test.
+	s := NewStore(records, secrets)
 	if err := os.Mkdir(secrets, 0o755); err != nil {
 		t.Fatal(err)
 	}
 
-	s := NewStore(records, secrets)
-	if _, err := s.Create(sshReq("router")); err == nil {
+	_, err := s.Create(sshReq("router"))
+	if err == nil {
 		t.Fatal("Create succeeded against an unwritable credentials file")
+	}
+	// The failure must be the credentials write, not an earlier gate:
+	// that is what routes through the rollback under test.
+	if !strings.Contains(err.Error(), "save secrets") {
+		t.Fatalf("Create failed before the credentials write: %v", err)
 	}
 	if got := s.List(); len(got) != 0 {
 		t.Fatalf("half-created record survived: %+v", got)
 	}
 	if data, err := os.ReadFile(records); err == nil && strings.Contains(string(data), "router") {
 		t.Fatalf("the record file still names the failed machine:\n%s", data)
+	}
+}
+
+// TestSecretVerifyErrorPinsBothMismatchDirections unit-tests the read-back
+// comparison: a torn write (disk state diverging from what was just
+// saved) must be caught in both directions — a replace that came back
+// wrong, and a clear that came back present.
+func TestSecretVerifyErrorPinsBothMismatchDirections(t *testing.T) {
+	sec := MachineSecret{Password: "hunter2"}
+
+	// Clear direction.
+	if err := secretVerifyError("/x", "m", nil, map[string]MachineSecret{"m": sec}); err == nil {
+		t.Fatal("a credential still present after a clear passed verification")
+	}
+	if err := secretVerifyError("/x", "m", nil, map[string]MachineSecret{}); err != nil {
+		t.Fatalf("a genuinely cleared credential failed verification: %v", err)
+	}
+	// Replace direction.
+	if err := secretVerifyError("/x", "m", &sec, map[string]MachineSecret{}); err == nil {
+		t.Fatal("an absent credential passed verification")
+	}
+	if err := secretVerifyError("/x", "m", &sec, map[string]MachineSecret{"m": {Password: "other"}}); err == nil {
+		t.Fatal("a different credential passed verification")
+	}
+	if err := secretVerifyError("/x", "m", &sec, map[string]MachineSecret{"m": sec}); err != nil {
+		t.Fatalf("an exact round-trip failed verification: %v", err)
 	}
 }
