@@ -34,6 +34,7 @@ import (
 	"webkvm/internal/tokens"
 	"webkvm/internal/user"
 	"webkvm/internal/vmsched"
+	"webkvm/internal/webpush"
 )
 
 type Handler struct {
@@ -97,6 +98,13 @@ type Handler struct {
 
 	// hostMonitor collects comprehensive host metrics for the monitoring panel.
 	hostMonitor *monitor.HostMonitor
+
+	// Optional integrations wired through RouterDeps. They used to be
+	// package-level singletons (SetOIDCProvider / SetWebPushManager), which made
+	// two Handlers in one process indistinguishable and every test order-
+	// dependent.
+	oidc    OIDCProvider
+	webPush *webpush.Manager
 
 	// SSH Machines (sshmachines): the store holds records + secrets,
 	// the registry pools per-machine SFTP sessions, and the manager

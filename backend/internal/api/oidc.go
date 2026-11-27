@@ -26,22 +26,16 @@ type OIDCProvider interface {
 	VerifyState(raw string) (state, nonce, verifier string, err error)
 }
 
-var oidcProvider OIDCProvider
-
 const oidcStateCookie = "webkvm_oidc_state"
 
 var oidcUsernameClean = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
 
-// SetOIDCProvider wires the optional SSO provider. nil disables the routes
-// and leaves local password login untouched.
-func SetOIDCProvider(p OIDCProvider) { oidcProvider = p }
-
 func (h *Handler) GetOIDCStatus(w http.ResponseWriter, r *http.Request) {
-	if oidcProvider == nil || !oidcProvider.Enabled() {
+	if h.oidc == nil || !h.oidc.Enabled() {
 		jsonResp(w, http.StatusOK, map[string]any{"enabled": false})
 		return
 	}
-	cfg := oidcProvider.Config()
+	cfg := h.oidc.Config()
 	jsonResp(w, http.StatusOK, map[string]any{
 		"enabled":             true,
 		"button_label":        cfg.ButtonLabel,
@@ -51,7 +45,7 @@ func (h *Handler) GetOIDCStatus(w http.ResponseWriter, r *http.Request) {
 
 // OIDCLogin starts the authorization-code + PKCE flow.
 func (h *Handler) OIDCLogin(w http.ResponseWriter, r *http.Request) {
-	if oidcProvider == nil || !oidcProvider.Enabled() {
+	if h.oidc == nil || !h.oidc.Enabled() {
 		http.NotFound(w, r)
 		return
 	}
@@ -60,7 +54,7 @@ func (h *Handler) OIDCLogin(w http.ResponseWriter, r *http.Request) {
 		oidcErrorRedirect(w, r, "state")
 		return
 	}
-	signed, err := oidcProvider.SignState(state, nonce, verifier)
+	signed, err := h.oidc.SignState(state, nonce, verifier)
 	if err != nil {
 		oidcErrorRedirect(w, r, "state")
 		return
@@ -74,13 +68,13 @@ func (h *Handler) OIDCLogin(w http.ResponseWriter, r *http.Request) {
 		Secure:   h.auth.SecureCookies(),
 		SameSite: http.SameSiteLaxMode,
 	})
-	http.Redirect(w, r, oidcProvider.AuthURL(state, verifier), http.StatusFound)
+	http.Redirect(w, r, h.oidc.AuthURL(state, verifier), http.StatusFound)
 }
 
 // OIDCCallback validates state/nonce, exchanges the code, maps the user and
 // issues the normal WebKVM session cookies.
 func (h *Handler) OIDCCallback(w http.ResponseWriter, r *http.Request) {
-	if oidcProvider == nil || !oidcProvider.Enabled() {
+	if h.oidc == nil || !h.oidc.Enabled() {
 		http.NotFound(w, r)
 		return
 	}
@@ -99,7 +93,7 @@ func (h *Handler) OIDCCallback(w http.ResponseWriter, r *http.Request) {
 		oidcErrorRedirect(w, r, "missing_state")
 		return
 	}
-	wantState, nonce, verifier, err := oidcProvider.VerifyState(cookie.Value)
+	wantState, nonce, verifier, err := h.oidc.VerifyState(cookie.Value)
 	if err != nil || wantState != state {
 		oidcErrorRedirect(w, r, "bad_state")
 		return
@@ -108,7 +102,7 @@ func (h *Handler) OIDCCallback(w http.ResponseWriter, r *http.Request) {
 		Name: oidcStateCookie, Value: "", Path: "/api/auth/oidc", MaxAge: -1, HttpOnly: true,
 		Secure: h.auth.SecureCookies(), SameSite: http.SameSiteLaxMode,
 	})
-	claims, err := oidcProvider.Exchange(r.Context(), code, verifier, nonce)
+	claims, err := h.oidc.Exchange(r.Context(), code, verifier, nonce)
 	if err != nil {
 		oidcErrorRedirect(w, r, "exchange")
 		return
@@ -117,7 +111,7 @@ func (h *Handler) OIDCCallback(w http.ResponseWriter, r *http.Request) {
 		oidcErrorRedirect(w, r, "nonce")
 		return
 	}
-	cfg := oidcProvider.Config()
+	cfg := h.oidc.Config()
 	username := oidcUsername(claims, cfg.UsernameClaim)
 	if username == "" {
 		oidcErrorRedirect(w, r, "username")
@@ -274,11 +268,11 @@ func randomPassword() (string, error) {
 	return base64.RawURLEncoding.EncodeToString(b), nil
 }
 
-func oidcLocalLoginDisabled(username string) bool {
-	if oidcProvider == nil || !oidcProvider.Enabled() {
+func oidcLocalLoginDisabled(p OIDCProvider, username string) bool {
+	if p == nil || !p.Enabled() {
 		return false
 	}
-	cfg := oidcProvider.Config()
+	cfg := p.Config()
 	if !cfg.DisableLocalLogin {
 		return false
 	}

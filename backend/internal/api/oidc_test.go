@@ -60,8 +60,7 @@ func oidcTestHandler(t *testing.T) *Handler {
 func TestOIDCStatusAndLogin(t *testing.T) {
 	h := oidcTestHandler(t)
 	f := &fakeOIDC{cfg: oidcclient.Config{Enabled: true, ButtonLabel: "SSO"}}
-	SetOIDCProvider(f)
-	defer SetOIDCProvider(nil)
+	h.oidc = f
 
 	rec := httptest.NewRecorder()
 	h.GetOIDCStatus(rec, httptest.NewRequest(http.MethodGet, "/api/auth/oidc/status", nil))
@@ -93,8 +92,7 @@ func TestOIDCCallbackProvisionsUserAndSetsSession(t *testing.T) {
 			UsernameClaim: "preferred_username", ButtonLabel: "SSO",
 		},
 	}
-	SetOIDCProvider(f)
-	defer SetOIDCProvider(nil)
+	h.oidc = f
 
 	login := httptest.NewRecorder()
 	h.OIDCLogin(login, httptest.NewRequest(http.MethodGet, "/api/auth/oidc/login", nil))
@@ -132,8 +130,7 @@ func TestOIDCCallbackProvisionsUserAndSetsSession(t *testing.T) {
 func TestOIDCCallbackRejectsBadNonceAndState(t *testing.T) {
 	h := oidcTestHandler(t)
 	f := &fakeOIDC{cfg: oidcclient.Config{Enabled: true, AutoProvision: true, DefaultRole: "viewer", UsernameClaim: "preferred_username"}}
-	SetOIDCProvider(f)
-	defer SetOIDCProvider(nil)
+	h.oidc = f
 
 	login := httptest.NewRecorder()
 	h.OIDCLogin(login, httptest.NewRequest(http.MethodGet, "/api/auth/oidc/login", nil))
@@ -158,12 +155,10 @@ func TestOIDCCallbackRejectsBadNonceAndState(t *testing.T) {
 
 func TestLocalLoginDisabledExceptAdmin(t *testing.T) {
 	f := &fakeOIDC{cfg: oidcclient.Config{Enabled: true, DisableLocalLogin: true}}
-	SetOIDCProvider(f)
-	defer SetOIDCProvider(nil)
-	if !oidcLocalLoginDisabled("alice") {
+	if !oidcLocalLoginDisabled(f, "alice") {
 		t.Fatal("non-admin local login should be disabled")
 	}
-	if oidcLocalLoginDisabled("admin") {
+	if oidcLocalLoginDisabled(f, "admin") {
 		t.Fatal("admin must keep the local break-glass login")
 	}
 }
@@ -179,8 +174,7 @@ func TestOIDCCallbackRejectsLocalAccountTakeover(t *testing.T) {
 		Enabled: true, AutoProvision: true, DefaultRole: "admin",
 		UsernameClaim: "preferred_username",
 	}}
-	SetOIDCProvider(f)
-	defer SetOIDCProvider(nil)
+	h.oidc = f
 
 	login := httptest.NewRecorder()
 	h.OIDCLogin(login, httptest.NewRequest(http.MethodGet, "/api/auth/oidc/login", nil))
@@ -206,8 +200,7 @@ func TestOIDCCallbackRejectsLocalAccountTakeover(t *testing.T) {
 // makes OIDC login impossible for everyone.
 func TestOIDCRoutesReachableWithoutSession(t *testing.T) {
 	h := oidcTestHandler(t)
-	SetOIDCProvider(&fakeOIDC{cfg: oidcclient.Config{Enabled: true}})
-	t.Cleanup(func() { SetOIDCProvider(nil) })
+	h.oidc = &fakeOIDC{cfg: oidcclient.Config{Enabled: true}}
 
 	r := chi.NewRouter()
 	r.Use(h.auth.Middleware)

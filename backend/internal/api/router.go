@@ -31,6 +31,7 @@ import (
 	"webkvm/internal/tokens"
 	"webkvm/internal/user"
 	"webkvm/internal/vmsched"
+	"webkvm/internal/webpush"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -54,22 +55,30 @@ type RouterDeps struct {
 	Events            *events.Hub
 	VMMetrics         *libvirt.MetricsCollector
 	HostMetrics       *libvirt.HostMetricsCollector
-	Audit             *audit.Logger
-	Settings          *configstore.Store
-	Tokens            *tokens.Store
-	Nodes             *nodes.Registry
-	BackupStore       *backupstore.Store
-	BackupRunner      *backupstore.Runner
-	Notifier          *notify.Notifier
-	FirewallStore     *firewall.Store
-	FirewallMgr       *firewall.Manager
-	VMSchedStore      *vmsched.Store
-	VMScheduler       *vmsched.Scheduler
-	HostSchedStore    *hostsched.Store
-	HostScheduler     *hostsched.Scheduler
-	MetricHistory     *metrics.TimeSeriesStore
-	Alerter           *metrics.AlertEngine
-	IncusMetrics      *incus.MetricsCollector
+	// OIDC is the optional SSO provider; WebPush is the optional browser push
+	// manager. Both used to be package globals.
+	OIDC    OIDCProvider
+	WebPush *webpush.Manager
+	// LibvirtPool is the shared pool of remote libvirt connections. It used to
+	// be read from the libvirt package default, which made "SetDefaultPool must
+	// run before NewRouter" an invisible ordering contract.
+	LibvirtPool    *libvirt.Pool
+	Audit          *audit.Logger
+	Settings       *configstore.Store
+	Tokens         *tokens.Store
+	Nodes          *nodes.Registry
+	BackupStore    *backupstore.Store
+	BackupRunner   *backupstore.Runner
+	Notifier       *notify.Notifier
+	FirewallStore  *firewall.Store
+	FirewallMgr    *firewall.Manager
+	VMSchedStore   *vmsched.Store
+	VMScheduler    *vmsched.Scheduler
+	HostSchedStore *hostsched.Store
+	HostScheduler  *hostsched.Scheduler
+	MetricHistory  *metrics.TimeSeriesStore
+	Alerter        *metrics.AlertEngine
+	IncusMetrics   *incus.MetricsCollector
 }
 
 // newHandler builds the API Handler and every derived collaborator from
@@ -107,7 +116,7 @@ func newHandler(deps RouterDeps) *Handler {
 		tokens:        deps.Tokens,
 		nodes:         deps.Nodes,
 		sshKeys:       nodes.SharedSSHKeyStore(cfg.DataDir),
-		libvirtPool:   libvirt.DefaultPool(),
+		libvirtPool:   deps.LibvirtPool,
 		backupStore:   deps.BackupStore,
 		backupRunner:  deps.BackupRunner,
 		notifier:      deps.Notifier,
@@ -127,7 +136,14 @@ func newHandler(deps RouterDeps) *Handler {
 		workloads:     newWorkloadStore(cfg.DataDir),
 		StartedAt:     time.Now(),
 		hostMonitor:   monitor.NewHostMonitor(),
+		oidc:          deps.OIDC,
+		webPush:       deps.WebPush,
 		machines:      sshmachines.NewStore(cfg.SSHMachinesFile(), cfg.SSHMachineSecretsFile()),
+	}
+	if h.libvirtPool == nil {
+		// Tests (and any caller that has not built a pool) keep the historical
+		// behaviour instead of nil-panicking on the first remote operation.
+		h.libvirtPool = libvirt.DefaultPool()
 	}
 	h.sftpSessions = sshmachines.NewSFTPSessionRegistry(h.machines)
 	h.transfers = sshmachines.NewTransferManager(h.machines, h.sftpSessions, deps.Events, cfg.DataDir)

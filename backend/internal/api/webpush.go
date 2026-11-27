@@ -6,22 +6,16 @@ import (
 	"webkvm/internal/webpush"
 )
 
-var webPushManager *webpush.Manager
-
-// SetWebPushManager wires the browser push manager (nil disables the
-// feature, which is what tests and minimal deployments get).
-func SetWebPushManager(m *webpush.Manager) { webPushManager = m }
-
 func (h *Handler) GetWebPushKey(w http.ResponseWriter, r *http.Request) {
-	if webPushManager == nil {
+	if h.webPush == nil {
 		jsonErrCode(w, http.StatusServiceUnavailable, "webpush_disabled", "browser push is not configured")
 		return
 	}
-	jsonResp(w, http.StatusOK, map[string]string{"public_key": webPushManager.PublicKey()})
+	jsonResp(w, http.StatusOK, map[string]string{"public_key": h.webPush.PublicKey()})
 }
 
 func (h *Handler) SubscribeWebPush(w http.ResponseWriter, r *http.Request) {
-	if webPushManager == nil {
+	if h.webPush == nil {
 		jsonErrCode(w, http.StatusServiceUnavailable, "webpush_disabled", "browser push is not configured")
 		return
 	}
@@ -42,7 +36,7 @@ func (h *Handler) SubscribeWebPush(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	err := webPushManager.Subscribe(owner, webpush.Subscription{
+	err := h.webPush.Subscribe(owner, webpush.Subscription{
 		Endpoint: req.Endpoint,
 		Keys:     webpush.Keys{P256dh: req.Keys.P256dh, Auth: req.Keys.Auth},
 		Locale:   req.Locale,
@@ -55,7 +49,7 @@ func (h *Handler) SubscribeWebPush(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) UnsubscribeWebPush(w http.ResponseWriter, r *http.Request) {
-	if webPushManager == nil {
+	if h.webPush == nil {
 		jsonErrCode(w, http.StatusServiceUnavailable, "webpush_disabled", "browser push is not configured")
 		return
 	}
@@ -71,7 +65,7 @@ func (h *Handler) UnsubscribeWebPush(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	if err := webPushManager.Unsubscribe(owner, req.Endpoint); err != nil {
+	if err := h.webPush.Unsubscribe(owner, req.Endpoint); err != nil {
 		jsonErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -79,7 +73,7 @@ func (h *Handler) UnsubscribeWebPush(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) TestWebPush(w http.ResponseWriter, r *http.Request) {
-	if webPushManager == nil {
+	if h.webPush == nil {
 		jsonErrCode(w, http.StatusServiceUnavailable, "webpush_disabled", "browser push is not configured")
 		return
 	}
@@ -92,6 +86,6 @@ func (h *Handler) TestWebPush(w http.ResponseWriter, r *http.Request) {
 		Locale string `json:"locale"`
 	}
 	_ = decodeBody(r, &req)
-	sent := webPushManager.NotifyTest(owner, req.Locale)
+	sent := h.webPush.NotifyTest(owner, req.Locale)
 	jsonResp(w, http.StatusOK, map[string]any{"status": "sent", "subscriptions": sent})
 }

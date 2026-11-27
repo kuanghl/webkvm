@@ -10,11 +10,10 @@ import (
 )
 
 func TestWebPushHandlersDisabled(t *testing.T) {
-	SetWebPushManager(nil)
-	defer SetWebPushManager(nil)
+	h := &Handler{}
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/api/push/vapid-key", nil)
-	(&Handler{}).GetWebPushKey(rec, req)
+	h.GetWebPushKey(rec, req)
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("code = %d, want 503", rec.Code)
 	}
@@ -25,12 +24,11 @@ func TestWebPushSubscribeAndKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	SetWebPushManager(m)
-	defer SetWebPushManager(nil)
+	h := &Handler{webPush: m}
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/api/push/vapid-key", nil)
-	(&Handler{}).GetWebPushKey(rec, req)
+	h.GetWebPushKey(rec, req)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), m.PublicKey()) {
 		t.Fatalf("vapid key: %d %s", rec.Code, rec.Body.String())
 	}
@@ -39,7 +37,7 @@ func TestWebPushSubscribeAndKey(t *testing.T) {
 	rec = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodPost, "/api/push/subscribe", strings.NewReader(body))
 	req.Header.Set("X-User", "admin")
-	(&Handler{}).SubscribeWebPush(rec, req)
+	h.SubscribeWebPush(rec, req)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("subscribe: %d %s", rec.Code, rec.Body.String())
 	}

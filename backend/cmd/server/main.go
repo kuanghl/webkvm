@@ -6,12 +6,10 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"path/filepath"
 	"syscall"
 	"time"
 
 	"webkvm/internal/api"
-	"webkvm/internal/audit"
 	"webkvm/internal/auth"
 	"webkvm/internal/backupstore"
 	"webkvm/internal/compute"
@@ -25,8 +23,6 @@ import (
 	"webkvm/internal/nodes"
 	"webkvm/internal/oidc"
 	"webkvm/internal/smart"
-	"webkvm/internal/tokens"
-	"webkvm/internal/user"
 	"webkvm/internal/webpush"
 )
 
@@ -294,95 +290,22 @@ func main() {
 		}
 	}
 
-	// Auth manager with the settings store wired in. The store is
-	// consulted on every GenerateToken (TTL) and every Middleware
-	// invocation (allow_api_tokens), so a Settings page change takes
-	// effect on the next request — no restart.
-	authMgr := auth.NewManagerWithPath(cfg.JWTSecret, settingsStore, cfg.RevokedFile())
-
-	// Cookie security: without TLS the Secure flag makes browsers drop the
-	// session cookie on plain HTTP and logins bounce straight back to the
-	// login page (GitHub issue #5) — see cookiesSecure.
-	effectiveSecureCookies := cookiesSecure(cfg.SecureCookies, tlsMode, os.Getenv("WEBKVM_COOKIE_SECURE") != "")
-	if !effectiveSecureCookies && cfg.SecureCookies {
-		logger.Info("plain_http_cookies",
-			"secure", false,
-			"msg", "TLS is off; cookies written without the Secure flag so LAN HTTP login works (set WEBKVM_COOKIE_SECURE=true to force it back)")
-	}
-	authMgr.SetSecureCookies(effectiveSecureCookies)
-
-	// V13-SEC-02: global per-IP rate limiter (token bucket + sweeper).
-	// settingsStore implements auth.RateLimitSettings, so enabled/rps/
-	// burst/trusted_cidrs reload live from the Settings page.
-	globalRateLimiter := auth.NewGlobalRateLimiter(settingsStore)
-	defer globalRateLimiter.Close()
-	loginLimiter := auth.NewLoginRateLimiterWithSettings(settingsStore)
-	// F-B: login counters live on the shared DRBD volume (DATADIR) so a
-	// control-plane failover does not hand an attacker a clean slate.
-	if err := loginLimiter.EnablePersistence(filepath.Join(cfg.DataDir, "ratelimit.json")); err != nil {
-		logger.Warn("ratelimit_persistence_load_failed", "err", err)
-	}
-
-	// Created before the tokens store because the API-token validator
-	// below reads the owner's live role and session epoch from it.
-	userStore, err := user.NewStore(cfg.DataDir)
-	if err != nil {
-		logger.Error("user_store_init_failed", "err", err)
-		os.Exit(1)
-	}
-
-	// API tokens: long-lived Bearer tokens for scripting. The store
-	// is consulted by the auth middleware as a fallback after JWT
-	// validation, so session cookies and API tokens share the same
-	// Authorization header.
-	tokensStore, err := tokens.New(cfg.DataDir)
-	if err != nil {
-		logger.Error("tokens_store_init_failed", "err", err)
-		os.Exit(1)
-	}
-	authMgr.SetTokenValidator(func(plain string) (string, string, int, error) {
-		t, err := tokensStore.Validate(plain)
-		if err != nil {
-			return "", "", 0, err
-		}
-		// The role is read live from the user store, not from the token:
-		// a token minted while its owner was an admin must not keep admin
-		// powers after a demotion. Falling back to the stored role keeps
-		// tokens working if the account lookup fails for an unrelated
-		// reason (SessionEnforcer rejects a truly missing account anyway).
-		role := t.Role
-		if u, uErr := userStore.Get(t.Username); uErr == nil {
-			role = u.Role
-		}
-		return t.Username, role, t.SessionEpoch, nil
+	// Credentials, tokens and the audit log. The cleanup closes the audit log
+	// and the rate limiter at process exit (not here).
+	id, closeIdentity := wireIdentity(identityDeps{
+		cfg:      cfg,
+		settings: settingsStore,
+		logger:   logger,
+		tlsMode:  tlsMode,
+		eventCtx: eventCtx,
 	})
-	// Sweep expired tokens every hour. Best-effort.
-	go func() {
-		t := time.NewTicker(1 * time.Hour)
-		defer t.Stop()
-		for range t.C {
-			func() {
-				defer func() {
-					if r := recover(); r != nil {
-						logger.Error("tokens_purge_panicked", "recover", r)
-					}
-				}()
-				if n, _ := tokensStore.PurgeExpired(); n > 0 {
-					logger.Info("tokens_purged", "count", n)
-				}
-			}()
-		}
-	}()
-
-	auditLogger, err := audit.New(cfg.AuditLogFile())
-	if err != nil {
-		logger.Error("audit_log_init_failed", "err", err)
-		os.Exit(1)
-	}
-	// Durability contract: flush + fsync + close the audit
-	// log on shutdown so the last acknowledged entries are never lost to
-	// a buffered write.
-	defer auditLogger.Close()
+	defer closeIdentity()
+	authMgr := id.auth
+	globalRateLimiter := id.globalLimiter
+	loginLimiter := id.loginLimiter
+	userStore := id.users
+	tokensStore := id.tokens
+	auditLogger := id.audit
 
 	// Job sweeper: purge finished ISO/appliance jobs older
 	// than 24h on a 5-minute ticker. queued/running jobs are never
@@ -567,6 +490,12 @@ func main() {
 		})
 	})
 
+	// Optional integrations, handed to the router through RouterDeps instead of
+	// package-level setters (which made two routers in one process
+	// indistinguishable and every test order-dependent).
+	var ssoProvider api.OIDCProvider
+	var pushManager *webpush.Manager
+
 	if oc, err := oidc.FromEnv(); err != nil {
 		logger.Warn("oidc_config_invalid", "err", err)
 	} else if oc.Enabled {
@@ -581,14 +510,14 @@ func main() {
 		if err != nil {
 			logger.Error("oidc_init_failed", "err", err)
 		} else {
-			api.SetOIDCProvider(client)
+			ssoProvider = client
 		}
 	}
 
 	if wp, err := webpush.New(cfg.DataDir); err != nil {
 		logger.Warn("webpush_init_failed", "err", err)
 	} else {
-		api.SetWebPushManager(wp)
+		pushManager = wp
 		api.SetJobNotifier(wp.NotifyJob)
 	}
 	api.SetJobsHistoryDir(cfg.DataDir)
@@ -608,6 +537,9 @@ func main() {
 	router, apiHandler := api.NewRouter(api.RouterDeps{
 		Cfg:               cfg,
 		Libvirt:           lv,
+		OIDC:              ssoProvider,
+		WebPush:           pushManager,
+		LibvirtPool:       libvirtPool,
 		Compute:           computeBackend,
 		Auth:              authMgr,
 		GlobalRateLimiter: globalRateLimiter,

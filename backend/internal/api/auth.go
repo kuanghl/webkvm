@@ -21,7 +21,7 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusBadRequest, "username and password required")
 		return
 	}
-	if oidcLocalLoginDisabled(req.Username) {
+	if oidcLocalLoginDisabled(h.oidc, req.Username) {
 		jsonErrCode(w, http.StatusForbidden, "local_login_disabled", "local password login is disabled; use SSO")
 		return
 	}
