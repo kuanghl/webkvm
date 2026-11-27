@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"webkvm/internal/audit"
+	"webkvm/internal/models"
 	"webkvm/internal/nodes"
 )
 
@@ -183,23 +184,30 @@ func (m *evacuationManager) append(nodeID, kind string, row nodeEvacuateResult) 
 	m.publish(jobID, snapshot, 0, 0)
 }
 
-// publish updates the live job entry (Result and, optionally, progress)
-// under jobsMu. The record copy avoids racing on the shared struct.
+// publish updates the live job entry (Result and, optionally, progress) and
+// emits it on the job stream. Without the publish step an evacuation row in the
+// task drawer sat at 0% until the job finished: the per-VM outcomes were written
+// straight into the map, bypassing the registry's throttle/notify path.
 func (m *evacuationManager) publish(jobID string, rec evacuationRecord, done, total int) {
 	if jobID == "" || m.jobs == nil {
 		return
 	}
+	var snap models.DownloadJob
+	found := false
 	m.jobs.mu.Lock()
-	defer m.jobs.mu.Unlock()
-	j, ok := m.jobs.jobs[jobID]
-	if !ok {
-		return
+	if j, ok := m.jobs.jobs[jobID]; ok {
+		j.UpdatedAt = time.Now().Unix()
+		j.Result = rec
+		if total > 0 {
+			j.Progress = float64(done) / float64(total) * 100
+			j.Message = fmt.Sprintf("%d/%d", done, total)
+		}
+		snap = *j
+		found = true
 	}
-	j.UpdatedAt = time.Now().Unix()
-	j.Result = rec
-	if total > 0 {
-		j.Progress = float64(done) / float64(total) * 100
-		j.Message = fmt.Sprintf("%d/%d", done, total)
+	m.jobs.mu.Unlock()
+	if found {
+		m.jobs.publish(snap)
 	}
 }
 

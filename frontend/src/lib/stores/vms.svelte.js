@@ -86,6 +86,11 @@ export const fleet = {
     inflight = api
       .listVMs()
       .then((list) => {
+        // The session can change while the request is in flight (logout in
+        // another tab, token refresh to a different account). That listing is
+        // ACL-filtered for the OLD user; writing it here would briefly show one
+        // account's fleet to the next.
+        if ((auth.user || '') !== me) return vms;
         vms = Array.isArray(list) ? list : Array.isArray(list?.vms) ? list.vms : [];
         loaded = true;
         lastAt = Date.now();

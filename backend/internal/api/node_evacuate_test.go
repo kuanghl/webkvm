@@ -326,3 +326,27 @@ func TestEvacuationCorruptFileFailClosed(t *testing.T) {
 		t.Fatal("start failed after corrupt file")
 	}
 }
+
+// Evacuation progress must reach the job stream: the per-VM outcomes are
+// written straight into the job map (not through updateJob), so without an
+// explicit publish the drawer row sat at 0% until the job finished.
+func TestEvacuationPublishEmitsJobFrame(t *testing.T) {
+	r := newJobRegistry("")
+	var frames []models.DownloadJob
+	r.setSink(func(j models.DownloadJob) { frames = append(frames, j) })
+	r.store(&models.DownloadJob{ID: "ev-publish", Status: "running"})
+	// The creation frame stamps the SSE throttle; this test is about the
+	// evacuation publish, not about the 500 ms window.
+	r.lastPub.Delete("ev-publish")
+	frames = nil
+
+	m := newEvacuationManager(t.TempDir(), r)
+	m.publish("ev-publish", evacuationRecord{NodeID: "n1", NodeName: "n1"}, 2, 4)
+
+	if len(frames) != 1 {
+		t.Fatalf("frames = %d, want 1", len(frames))
+	}
+	if frames[0].Progress != 50 {
+		t.Fatalf("progress = %v, want 50", frames[0].Progress)
+	}
+}

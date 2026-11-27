@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
+	"time"
 )
 
 // A linked clone is a qcow2 overlay whose backing file is another
@@ -125,7 +126,7 @@ func backingFileOf(path string) string {
 	// qemu-img can block on a network-backed pool, and this runs in a loop
 	// over a whole directory: runHostOutput bounds it (the old code wrapped
 	// exec.Command.Output in a goroutine to add the deadline by hand).
-	out, err := runHostOutput("qemu-img", "info", "--output=json", "--force-share", path)
+	out, err := runHostOutputWithin(5*time.Second, "qemu-img", "info", "--output=json", "--force-share", path)
 	if err != nil {
 		return ""
 	}

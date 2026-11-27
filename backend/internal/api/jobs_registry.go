@@ -265,11 +265,20 @@ func (r *jobRegistry) addLog(id, text string) {
 	if id == "" || text == "" {
 		return
 	}
+	var snap models.DownloadJob
+	found := false
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if j, ok := r.jobs[id]; ok {
 		appendJobLog(j, text)
 		j.UpdatedAt = time.Now().Unix()
+		snap = *j
+		found = true
+	}
+	r.mu.Unlock()
+	if found {
+		// A log line is progress: the drawer should move even when the caller
+		// has no percentage to report.
+		r.publish(snap)
 	}
 }
 

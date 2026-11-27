@@ -34,7 +34,14 @@ func runHost(name string, args ...string) ([]byte, error) {
 // result is parsed (interface addresses, unit names, mount detection): a
 // warning on stderr would otherwise corrupt the value.
 func runHostOutput(name string, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), hostCommandTimeout)
+	return runHostOutputWithin(hostCommandTimeout, name, args...)
+}
+
+// runHostOutputWithin is runHostOutput with an explicit deadline, for probes
+// that run in a loop and must stay short (the backing-file scan gives each
+// qemu-img 5 s, not the 15 s a one-off bridge command may take).
+func runHostOutputWithin(timeout time.Duration, name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	if or, ok := hostRunner.(sysutil.OutputCommandRunner); ok {
 		return or.RunOutput(ctx, name, args...)

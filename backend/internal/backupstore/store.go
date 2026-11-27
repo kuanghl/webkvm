@@ -334,6 +334,12 @@ type Store struct {
 	// target/schedule/job mutex.
 	verifiedMu sync.RWMutex
 	verified   map[string]verifiedInfo
+	// notifyMu/notifyLast throttle the job observer: the runner reports
+	// progress once per percent, and streaming every one of those frames (and
+	// re-rendering the task drawer for it) is pure churn. Terminal states are
+	// always delivered.
+	notifyMu   sync.Mutex
+	notifyLast map[string]time.Time
 }
 
 // File is the on-disk shape. The store is split into three files so
@@ -359,12 +365,13 @@ func New(dataDir string) (*Store, error) {
 		return nil, err
 	}
 	s := &Store{
-		dataDir:   dir,
-		targets:   map[string]*Target{},
-		schedules: map[string]*Schedule{},
-		jobs:      map[string]*Job{},
-		secrets:   map[string]TargetSecret{},
-		verified:  map[string]verifiedInfo{},
+		dataDir:    dir,
+		notifyLast: map[string]time.Time{},
+		targets:    map[string]*Target{},
+		schedules:  map[string]*Schedule{},
+		jobs:       map[string]*Job{},
+		secrets:    map[string]TargetSecret{},
+		verified:   map[string]verifiedInfo{},
 	}
 	if err := s.load(); err != nil {
 		return nil, err
@@ -1643,8 +1650,29 @@ func (s *Store) SetJobObserver(fn func(Job)) {
 	jobObserver.Store(&fn)
 }
 
+// jobNotifyInterval is the minimum gap between two progress frames for the same
+// job. A backup reports once per percent, per VM. Variable so tests can shrink
+// it instead of sleeping a second.
+var jobNotifyInterval = time.Second
+
 func (s *Store) notifyJob(j Job) {
-	if fn := jobObserver.Load(); fn != nil {
-		(*fn)(j)
+	fn := jobObserver.Load()
+	if fn == nil {
+		return
 	}
+	terminal := j.Status == "success" || j.Status == "error"
+	s.notifyMu.Lock()
+	if !terminal {
+		if last, ok := s.notifyLast[j.ID]; ok && time.Since(last) < jobNotifyInterval {
+			s.notifyMu.Unlock()
+			return
+		}
+	}
+	if terminal {
+		delete(s.notifyLast, j.ID)
+	} else {
+		s.notifyLast[j.ID] = time.Now()
+	}
+	s.notifyMu.Unlock()
+	(*fn)(j)
 }
