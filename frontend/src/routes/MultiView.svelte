@@ -14,6 +14,11 @@
   import { toast } from '$lib/components/ui/toast';
   import { browser } from '$lib/utils/browser.js';
   import { safeStorage } from '$lib/utils/storage.js';
+  import {
+    pickDefaultSelection,
+    pruneSelection,
+    parseStoredSelection,
+  } from '$lib/utils/multiViewSelection.js';
 
   let vms = $state([]);
   let loading = $state(true);
@@ -180,15 +185,37 @@
     }
   }
 
+  // Selection persistence. The wall used to re-derive its stations on every
+  // load — running VMs capped at 8, or just the first 4 when everything was
+  // shut off — so a 7-VM host opened on 4 tiles and any manual pick was lost
+  // on reload. The list now survives navigation and is never silently capped.
+  const SELECTED_KEY = 'webkvm.multiview.selected.v1';
+  let restoredSelection = $state(false);
+
+  $effect(() => {
+    if (!restoredSelection) return;
+    // Reading selectedVmIds is the dependency that makes this re-run.
+    if (browser) safeStorage.setItem(SELECTED_KEY, JSON.stringify(selectedVmIds));
+  });
+
+  function restoreSelection() {
+    if (!browser) return;
+    const ids = parseStoredSelection(safeStorage.getItem(SELECTED_KEY));
+    if (ids.length > 0) selectedVmIds = ids;
+  }
+
   async function loadVMs() {
     try {
       const data = await api.listVMs();
       const rawList = data || [];
       vms = rawList.filter((v) => !isContainer(v));
 
-      if (selectedVmIds.length === 0 && vms.length > 0) {
-        const running = vms.filter((v) => v.state === 'running').map((v) => v.id);
-        selectedVmIds = running.length > 0 ? running.slice(0, 8) : vms.slice(0, 4).map((v) => v.id);
+      // Drop restored ids that no longer exist (deleted VM, renamed id).
+      const kept = pruneSelection(selectedVmIds, vms);
+      if (kept.length !== selectedVmIds.length) selectedVmIds = kept;
+
+      if (selectedVmIds.length === 0) {
+        selectedVmIds = pickDefaultSelection(vms);
       }
     } catch (e) {
       error = e.message;
@@ -415,6 +442,8 @@
   });
 
   onMount(() => {
+    restoreSelection();
+    restoredSelection = true;
     loadVMs();
     // Tile state comes from the SSE stream; the interval below is only a slow
     // reconciliation for VMs created after the last list.
@@ -497,7 +526,14 @@
     const gap = gapMap[density] || '6px';
 
     const cols = columns > 0 ? columns : count === 1 ? 1 : 2;
-    return `display: grid; grid-template-columns: repeat(${cols}, minmax(0, 1fr)); gap: ${gap}; width: 100%; auto-rows: ${tileHeight}px;`;
+    // Rows share the available height instead of every tile being a fixed
+    // 480 px: with 7 stations that fixed height pushed rows 3-4 outside the
+    // (non-scrolling) grid, so the wall looked like it only had 4 tiles even
+    // though all 7 were rendered. The user's height preference is kept as the
+    // floor for a single/double station and capped for a bigger wall, and the
+    // grid scrolls once even that floor does not fit.
+    const floor = count <= 2 ? tileHeight : Math.min(tileHeight, 200);
+    return `display: grid; grid-template-columns: repeat(${cols}, minmax(0, 1fr)); gap: ${gap}; width: 100%; height: 100%; overflow-y: auto; grid-auto-rows: minmax(${floor}px, 1fr);`;
   });
 </script>
 
@@ -1135,7 +1171,7 @@
           vm.id
             ? 'border-accent ring-2 ring-accent/40 flex-1 h-full min-h-0'
             : 'hover:border-border-hover'}"
-          style={focusedVmId ? 'height: 100%; min-height: 0;' : `height: ${tileHeight}px;`}
+          style={focusedVmId ? 'height: 100%; min-height: 0;' : ''}
           ondblclick={() => (focusedVmId = focusedVmId === vm.id ? null : vm.id)}
           role="presentation"
         >
