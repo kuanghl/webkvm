@@ -162,8 +162,11 @@ func newHandler(deps RouterDeps) *Handler {
 		// behaviour instead of nil-panicking on the first remote operation.
 		h.libvirtPool = libvirt.DefaultPool()
 	}
-	h.sftpSessions = sshmachines.NewSFTPSessionRegistry(h.machines)
-	h.transfers = sshmachines.NewTransferManager(h.machines, h.sftpSessions, deps.Events, cfg.DataDir)
+	// The SSH-machines subsystem is built as one module: construction and
+	// shutdown order belong with the code that owns the workers.
+	h.machineModule = sshmachines.NewModule(h.machines, deps.Events, cfg.DataDir)
+	h.sftpSessions = h.machineModule.Sessions
+	h.transfers = h.machineModule.Transfers
 
 	// Wire the scheduled-upgrade callback now that the Handler exists.
 	if deps.HostScheduler != nil {

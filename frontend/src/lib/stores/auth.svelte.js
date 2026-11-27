@@ -1703,6 +1703,9 @@ export const api = {
     }),
   getMachineTerminalTicket: (id) =>
     request(`/ssh-machines/${encodeURIComponent(id)}/terminal-ticket`, { method: 'POST' }),
+  // Remote resource sample (CPU/load/memory/disk/uptime) over the same SSH
+  // transport. SSH machines only; answered 501 for telnet/serial.
+  getMachineMetrics: (id) => request(`/ssh-machines/${encodeURIComponent(id)}/metrics`),
 
   // Machine SFTP file browser (ssh machines only).
   machineSFTPList: (id, path) =>

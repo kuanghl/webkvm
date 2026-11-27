@@ -110,6 +110,12 @@ type Handler struct {
 	oidc    OIDCProvider
 	webPush *webpush.Manager
 
+	// machineModule is the SSH-machines subsystem as one object (store,
+	// pooled SFTP sessions, transfer jobs, resource monitor). The three
+	// fields below point at its parts so existing handlers keep working;
+	// construction and shutdown order live in sshmachines.Module.
+	machineModule *sshmachines.Module
+
 	// SSH Machines (sshmachines): the store holds records + secrets,
 	// the registry pools per-machine SFTP sessions, and the manager
 	// owns the transfer jobs.

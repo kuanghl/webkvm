@@ -21,6 +21,7 @@
   import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
   import Tabs from '$lib/components/Tabs.svelte';
   import HostKeyDialog from '$lib/components/machine/HostKeyDialog.svelte';
+  import MachineMonitor from '$lib/components/machine/MachineMonitor.svelte';
   import SftpBrowser from '$lib/components/machine/SftpBrowser.svelte';
   import TerminalPanel from '$lib/components/TerminalPanel.svelte';
   import {
@@ -30,6 +31,7 @@
     Trash2,
     Loader2,
     Save,
+    FolderTree,
   } from '@lucide/svelte';
   import { api, auth } from '$lib/stores/auth.svelte.js';
   import { SvelteSet } from 'svelte/reactivity';
@@ -63,6 +65,9 @@
   let loadError = $state('');
 
   let activeSection = $state('overview');
+  // The terminal tab can show the file browser beside it: browsing and typing
+  // on the same host used to mean swapping tabs and losing the shell's scroll.
+  let terminalFiles = $state(false);
 
   // Lazy-first-then-keep. TerminalPanel connects its WebSocket in
   // onMount and SftpBrowser starts browsing on mount, so a panel that is
@@ -81,6 +86,9 @@
     [
       { id: 'overview', label: t('machines.overview') },
       { id: 'terminal', label: t('machines.terminal') },
+      ...(machine?.protocol === 'ssh' && !machine?.builtin
+        ? [{ id: 'monitor', label: t('machines.monitor') }]
+        : []),
       ...(browsesFiles ? [{ id: 'sftp', label: t('machines.sftp') }] : []),
       ...(settingsVisible ? [{ id: 'settings', label: t('machines.settings') }] : []),
     ].filter(Boolean)
@@ -573,16 +581,64 @@
             </CardContent>
           </Card>
         {:else}
+          {#if browsesFiles}
+            <div class="flex items-center justify-end">
+              <Button
+                size="xs"
+                variant="outline"
+                onclick={() => (terminalFiles = !terminalFiles)}
+                aria-pressed={terminalFiles}
+              >
+                <FolderTree class="w-3.5 h-3.5 mr-1.5" />
+                {terminalFiles ? t('machines.hideFiles') : t('machines.showFiles')}
+              </Button>
+            </div>
+          {/if}
+          <div class={terminalFiles ? 'grid gap-4 lg:grid-cols-2' : ''}>
+            <Card>
+              <CardContent class="p-0">
+                <TerminalPanel
+                  mode={machine.builtin ? 'host' : 'machine'}
+                  machineId={machine.id}
+                  machineProtocol={machine.protocol}
+                  height="calc(100vh - 320px)"
+                />
+              </CardContent>
+            </Card>
+            {#if terminalFiles && browsesFiles}
+              <!-- Same host, same tab: browse while the shell stays in view. -->
+              <SftpBrowser machineId={machine.id} />
+            {/if}
+          </div>
+        {/if}
+      </div>
+    {/if}
+
+    <!-- Resources (SSH machines only: telnet/serial have no /proc to read) -->
+    {#if activated.has('monitor')}
+      <div class="space-y-4 {activeSection === 'monitor' ? '' : 'hidden'}">
+        {#if needsTrust}
           <Card>
-            <CardContent class="p-0">
-              <TerminalPanel
-                mode={machine.builtin ? 'host' : 'machine'}
-                machineId={machine.id}
-                machineProtocol={machine.protocol}
-                height="calc(100vh - 320px)"
-              />
+            <CardContent class="p-5">
+              <Alert variant="warning" title={t('machines.hostkeyNotPinnedTitle')} class="mb-3">
+                {t('machines.terminalUnpinned')}
+              </Alert>
+              {#if auth.canMutate()}
+                <Button size="sm" onclick={runTest} disabled={testBusy}>
+                  {#if testBusy}
+                    <Loader2 class="w-3.5 h-3.5 animate-spin mr-1.5" />
+                  {:else}
+                    <PlugZap class="w-3.5 h-3.5 mr-1.5" />
+                  {/if}
+                  {testBusy ? t('machines.testing') : t('machines.test')}
+                </Button>
+              {/if}
             </CardContent>
           </Card>
+        {:else}
+          {#if activated.has('monitor')}
+            <MachineMonitor machineId={machine.id} />
+          {/if}
         {/if}
       </div>
     {/if}

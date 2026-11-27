@@ -113,6 +113,14 @@ afterEach(async () => {
 });
 
 async function tabNames(machine) {
+  // Two tabNames() calls in one test mount two components into the same
+  // target; without unmounting, the second query would also see the first
+  // machine's tabs.
+  if (app) {
+    await unmount(app);
+    app = null;
+    target.replaceChildren();
+  }
   fx.machine = machine;
   app = mount(MachineDetail, { target, props: { machineId: machine.id } });
   await settle();
@@ -130,6 +138,13 @@ describe('MachineDetail Files tab', () => {
 
   it('offers it for an ssh machine', async () => {
     expect(await tabNames(SSH)).toContain('Files');
+  }, 30000);
+
+  it('offers Resources to an ssh machine and not to telnet', async () => {
+    const ssh = await tabNames(SSH);
+    expect(ssh).toContain('Resources');
+    const telnet = await tabNames(TELNET);
+    expect(telnet).not.toContain('Resources');
   }, 30000);
 
   it('keeps it away from a telnet machine, which has no filesystem', async () => {

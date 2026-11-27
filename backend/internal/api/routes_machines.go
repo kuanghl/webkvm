@@ -35,6 +35,7 @@ func registerMachineRoutes(r chi.Router, h *Handler, deps RouterDeps) {
 			r.Post("/{id}/sftp/rename", h.MachineSFTRename)
 			r.Post("/{id}/sftp/chmod", h.MachineSFTPChmod)
 			r.Get("/{id}/sftp/realpath", h.MachineSFTPRealpath)
+			r.Get("/{id}/metrics", h.MachineMetrics)
 			r.Post("/{id}/transfers", h.MachineTransferStart)
 			r.Get("/{id}/transfers", h.MachineTransferList)
 			r.Post("/{id}/transfers/{job}/cancel", h.MachineTransferCancel)

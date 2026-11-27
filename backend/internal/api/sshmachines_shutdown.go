@@ -11,6 +11,9 @@ import "time"
 // statuses, so a worker can still be writing when Close() returns, and
 // deleting underneath it would corrupt a tree nobody is serving anyway.
 func (h *Handler) Startup() (int, error) {
+	if h.machineModule != nil {
+		return h.machineModule.Startup()
+	}
 	if h.transfers == nil {
 		return 0, nil
 	}
@@ -29,6 +32,11 @@ func (h *Handler) Startup() (int, error) {
 // unwedges any worker stuck on a dead socket: its read errors out and
 // the worker returns.
 func (h *Handler) Close() {
+	if h.machineModule != nil {
+		h.machineModule.Close()
+		return
+	}
+	// Hand-built Handlers (tests) may only have the parts.
 	if h.transfers != nil {
 		h.transfers.CancelAll()
 	}
