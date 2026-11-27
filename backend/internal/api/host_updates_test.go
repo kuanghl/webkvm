@@ -76,15 +76,11 @@ func TestHostUpgradeConcurrentGuard(t *testing.T) {
 	}
 	h := &Handler{audit: aud}
 
-	updatesMu.Lock()
-	isUpgradingHost = true
-	updatesMu.Unlock()
+	isUpgradingHost.Store(true)
 
 	defer func() {
-		updatesMu.Lock()
-		isUpgradingHost = false
-		isRefreshingHost = false
-		updatesMu.Unlock()
+		isUpgradingHost.Store(false)
+		isRefreshingHost.Store(false)
 	}()
 
 	// When an upgrade is in progress, Refresh should return 409 Conflict
@@ -104,10 +100,8 @@ func TestHostUpgradeConcurrentGuard(t *testing.T) {
 	}
 
 	// Reset upgrading, set refreshing
-	updatesMu.Lock()
-	isUpgradingHost = false
-	isRefreshingHost = true
-	updatesMu.Unlock()
+	isUpgradingHost.Store(false)
+	isRefreshingHost.Store(true)
 
 	// When refresh is in progress, another refresh should return 409 Conflict
 	recRefresh2 := httptest.NewRecorder()
@@ -294,5 +288,39 @@ func TestStdoutStderrMerge(t *testing.T) {
 	}
 	if len(lines) != 2 {
 		t.Fatalf("expected 2 lines, got %d: %v", len(lines), lines)
+	}
+}
+
+// TestGetHostUpdatesServesCacheWithoutExec pins the fix for a request path that
+// held a global mutex across `apt list --upgradable`: a fresh cache must be
+// answered from memory, without shelling out and without serializing readers.
+func TestGetHostUpdatesServesCacheWithoutExec(t *testing.T) {
+	stored := &HostUpdatesSummary{
+		Total:    2,
+		Packages: []HostPackageUpdate{{Package: "pkg-a"}, {Package: "pkg-b"}},
+	}
+	storeHostUpdates(stored)
+	t.Cleanup(func() {
+		cachedUpdates.Store(nil)
+		lastCheckedUnix.Store(0)
+	})
+
+	h := &Handler{}
+	rec := httptest.NewRecorder()
+	h.GetHostUpdates(rec, httptest.NewRequest(http.MethodGet, "/api/host/updates", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	var got HostUpdatesSummary
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Total != 2 {
+		t.Fatalf("want the cached summary (2), got %+v", got)
+	}
+	// The handler stamps the live flag on a copy: the shared cache must stay
+	// pristine for the next reader.
+	if stored.UpgradeRunning {
+		t.Fatal("the cached summary was mutated in place")
 	}
 }

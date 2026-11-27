@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"webkvm/internal/hostsched"
@@ -39,11 +40,17 @@ type HostUpdatesSummary struct {
 }
 
 var (
-	updatesMu        sync.Mutex
-	cachedUpdates    *HostUpdatesSummary
-	lastCheckedTime  time.Time
-	isUpgradingHost  bool
-	isRefreshingHost bool
+	// Host-update state is read by every Settings/Status poll, so it is
+	// published through atomics: the old code held updatesMu across
+	// `apt list --upgradable` (seconds) and could not even serve the cached
+	// copy while the first caller's exec was running.
+	cachedUpdates    atomic.Pointer[HostUpdatesSummary]
+	lastCheckedUnix  atomic.Int64
+	isUpgradingHost  atomic.Bool
+	isRefreshingHost atomic.Bool
+	// updatesFetchMu is the single-flight gate: concurrent cache misses wait
+	// for one fetch instead of each spawning its own package-manager exec.
+	updatesFetchMu   sync.Mutex
 	upgradableLineRE = regexp.MustCompile(`^([a-zA-Z0-9.+~-]+)/([^\s/]+)\s+(\S+)\s+(\S+)\s+\[(?:upgradable from|actualizable desde):\s+([^\]]+)\]`)
 	unpackingPkgRE   = regexp.MustCompile(`(?:Unpacking|Preparando para desempaquetar|Desempaquetando)\s+([a-zA-Z0-9.+~-]+)`)
 	settingUpPkgRE   = regexp.MustCompile(`(?:Setting up|Configurando)\s+([a-zA-Z0-9.+~-]+)`)
@@ -237,7 +244,7 @@ func fetchUpgradablePackages(ctx context.Context) (*HostUpdatesSummary, error) {
 		Total:          len(packages),
 		SecurityCount:  secCount,
 		LastChecked:    time.Now().Format(time.RFC3339),
-		UpgradeRunning: isUpgradingHost,
+		UpgradeRunning: isUpgradingHost.Load(),
 		RebootRequired: rebootReq,
 		RebootPackages: rebootPkgs,
 	}
@@ -246,25 +253,62 @@ func fetchUpgradablePackages(ctx context.Context) (*HostUpdatesSummary, error) {
 
 // GetHostUpdates returns available package updates on the host.
 func (h *Handler) GetHostUpdates(w http.ResponseWriter, r *http.Request) {
-	updatesMu.Lock()
-	defer updatesMu.Unlock()
-
-	// Return cached if younger than 60 seconds
-	if cachedUpdates != nil && time.Since(lastCheckedTime) < 60*time.Second {
-		cachedUpdates.UpgradeRunning = isUpgradingHost
-		cachedUpdates.RebootRequired, cachedUpdates.RebootPackages = checkRebootRequired()
-		jsonResp(w, http.StatusOK, cachedUpdates)
-		return
-	}
-
-	summary, err := fetchUpgradablePackages(r.Context())
+	summary, err := loadHostUpdates(r.Context())
 	if err != nil {
 		jsonErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	cachedUpdates = summary
-	lastCheckedTime = time.Now()
-	jsonResp(w, http.StatusOK, summary)
+	// Copy before stamping the live flag: the cached value is shared with
+	// every other reader and must never be mutated in place.
+	out := *summary
+	out.UpgradeRunning = isUpgradingHost.Load()
+	jsonResp(w, http.StatusOK, &out)
+}
+
+// hostUpdatesTTL is how long a fetched summary is served without re-running
+// the package manager.
+const hostUpdatesTTL = 60 * time.Second
+
+// loadHostUpdates serves the cached summary while it is fresh and otherwise
+// performs (or joins) a single fetch. The package-manager exec runs detached
+// from the caller's context so a client disconnect cannot abort a fetch other
+// callers are waiting on.
+func loadHostUpdates(ctx context.Context) (*HostUpdatesSummary, error) {
+	if s := freshHostUpdates(); s != nil {
+		return s, nil
+	}
+	return refreshHostUpdates(ctx)
+}
+
+func freshHostUpdates() *HostUpdatesSummary {
+	s := cachedUpdates.Load()
+	if s == nil || time.Since(time.Unix(0, lastCheckedUnix.Load())) >= hostUpdatesTTL {
+		return nil
+	}
+	return s
+}
+
+func storeHostUpdates(s *HostUpdatesSummary) {
+	cachedUpdates.Store(s)
+	lastCheckedUnix.Store(time.Now().UnixNano())
+}
+
+// refreshHostUpdates runs the package-manager listing once, no matter how many
+// callers ask for it at the same time.
+func refreshHostUpdates(ctx context.Context) (*HostUpdatesSummary, error) {
+	updatesFetchMu.Lock()
+	defer updatesFetchMu.Unlock()
+	if s := freshHostUpdates(); s != nil {
+		return s, nil
+	}
+	fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 90*time.Second)
+	defer cancel()
+	s, err := fetchUpgradablePackages(fctx)
+	if err != nil {
+		return nil, err
+	}
+	storeHostUpdates(s)
+	return s, nil
 }
 
 // RefreshHostUpdates triggers repository refresh and returns fresh updates.
@@ -275,25 +319,15 @@ func (h *Handler) RefreshHostUpdates(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	updatesMu.Lock()
-	if isUpgradingHost {
-		updatesMu.Unlock()
+	if isUpgradingHost.Load() {
 		jsonErr(w, http.StatusConflict, "cannot refresh repositories while host upgrade is running")
 		return
 	}
-	if isRefreshingHost {
-		updatesMu.Unlock()
+	if !isRefreshingHost.CompareAndSwap(false, true) {
 		jsonErr(w, http.StatusConflict, "repository refresh is already in progress")
 		return
 	}
-	isRefreshingHost = true
-	updatesMu.Unlock()
-
-	defer func() {
-		updatesMu.Lock()
-		isRefreshingHost = false
-		updatesMu.Unlock()
-	}()
+	defer isRefreshingHost.Store(false)
 
 	ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
 	defer cancel()
@@ -313,16 +347,11 @@ func (h *Handler) RefreshHostUpdates(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	summary, err := fetchUpgradablePackages(r.Context())
+	summary, err := refreshHostUpdates(r.Context())
 	if err != nil {
 		jsonErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-
-	updatesMu.Lock()
-	cachedUpdates = summary
-	lastCheckedTime = time.Now()
-	updatesMu.Unlock()
 
 	h.audit.Log(auditFor(r, "host.updates_refreshed", "host", map[string]any{
 		"package_manager": string(pm),
@@ -445,10 +474,8 @@ func (h *Handler) notifyUpgrade(pm PkgManager, err error) {
 func (h *Handler) upgradeJob(pm PkgManager, pkgs []string) func(progress func(pct float64, stage string)) (any, error) {
 	return func(progress func(pct float64, stage string)) (res any, err error) {
 		defer func() {
-			updatesMu.Lock()
-			isUpgradingHost = false
-			cachedUpdates = nil
-			updatesMu.Unlock()
+			isUpgradingHost.Store(false)
+			cachedUpdates.Store(nil)
 		}()
 		// Best-effort completion notification (success or failure).
 		defer func() {
@@ -476,11 +503,9 @@ func (h *Handler) upgradeJob(pm PkgManager, pkgs []string) func(progress func(pc
 		unpackedPkgs := make(map[string]bool)
 		configuredPkgs := make(map[string]bool)
 		totalEstimate := 25
-		updatesMu.Lock()
-		if cachedUpdates != nil && cachedUpdates.Total > 0 {
-			totalEstimate = cachedUpdates.Total
+		if cached := cachedUpdates.Load(); cached != nil && cached.Total > 0 {
+			totalEstimate = cached.Total
 		}
-		updatesMu.Unlock()
 		totalSteps := totalEstimate * 2
 		stepCount := 0
 		tailLines := make([]string, 0, 15)
@@ -569,19 +594,18 @@ func (h *Handler) UpgradeHostUpdates(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	updatesMu.Lock()
-	if isUpgradingHost {
-		updatesMu.Unlock()
+	if isUpgradingHost.Load() {
 		jsonErr(w, http.StatusConflict, "a host system upgrade is already in progress")
 		return
 	}
-	if isRefreshingHost {
-		updatesMu.Unlock()
+	if isRefreshingHost.Load() {
 		jsonErr(w, http.StatusConflict, "cannot start upgrade while repository refresh is in progress")
 		return
 	}
-	isUpgradingHost = true
-	updatesMu.Unlock()
+	if !isUpgradingHost.CompareAndSwap(false, true) {
+		jsonErr(w, http.StatusConflict, "a host system upgrade is already in progress")
+		return
+	}
 
 	owner := jobOwner(r)
 	jobTitle := fmt.Sprintf("Host System Upgrade (%s)", strings.ToUpper(string(pm)))
@@ -624,14 +648,11 @@ func (h *Handler) runScheduledUpgrade() {
 	if pm == PkgManagerNone {
 		return
 	}
-	updatesMu.Lock()
-	if isUpgradingHost || isRefreshingHost {
-		updatesMu.Unlock()
+	if !isUpgradingHost.CompareAndSwap(false, true) || isRefreshingHost.Load() {
+		isUpgradingHost.Store(false)
 		slog.Info("hostsched_upgrade_skipped", "reason", "already running")
 		return
 	}
-	isUpgradingHost = true
-	updatesMu.Unlock()
 
 	title := fmt.Sprintf("Scheduled Host Upgrade (%s)", strings.ToUpper(string(pm)))
 	submitJobWithPool("system", title, "", h.upgradeJob(pm, nil))

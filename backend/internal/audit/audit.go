@@ -196,13 +196,19 @@ type ListOptions struct {
 // maxBackups rotated files), so a full parse is cheap even on a
 // long-running install.
 func (l *Logger) List(opts ListOptions, limit, offset int) (entries []Entry, total int, err error) {
+	// Flush the buffered writer under the lock (it is the only writer), then
+	// read the files WITHOUT it. The old code parsed up to 8x10 MB of JSONL
+	// while holding l.mu, which blocked every audit write of every concurrent
+	// request for the whole parse. A rotation landing mid-read can drop or
+	// duplicate a line in this listing; the log itself is never lost.
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	if l.w != nil {
-		if err := l.w.Flush(); err != nil {
-			return nil, 0, err
+		if ferr := l.w.Flush(); ferr != nil {
+			l.mu.Unlock()
+			return nil, 0, ferr
 		}
 	}
+	l.mu.Unlock()
 
 	var paths []string
 	for i := maxBackups; i >= 1; i-- {
