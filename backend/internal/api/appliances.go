@@ -319,7 +319,16 @@ func (h *Handler) DeployAppliance(w http.ResponseWriter, r *http.Request) {
 	if targetType == "" {
 		targetType = app.DefaultType
 		if targetType == "" {
-			targetType = "container"
+			// No declared default: helper apps run best as LXC, but a
+			// plain disk image (cloud/NAS/router catalog entries) is a
+			// full OS that only makes sense as a KVM VM — defaulting it
+			// to "container" would deploy a generic Ubuntu container
+			// under the appliance's name.
+			if app.IsHelperScript || app.BaseImage != "" {
+				targetType = "container"
+			} else {
+				targetType = "vm"
+			}
 		}
 	}
 	supportsContainers := false
@@ -327,6 +336,22 @@ func (h *Handler) DeployAppliance(w http.ResponseWriter, r *http.Request) {
 		supportsContainers = comb.Secondary() != nil
 	}
 	deployingContainer := targetType == "container" && supportsContainers
+
+	// A container deploy was silently downgraded to a VM when Incus is
+	// not installed; the operator asked for one thing and received
+	// another. Fail loudly instead.
+	if targetType == "container" && !deployingContainer {
+		jsonErr(w, http.StatusServiceUnavailable, "containers require Incus, which is not available on this host; deploy as a KVM VM or install Incus")
+		return
+	}
+	// Disk-image appliances (cloud/NAS/router entries) have no container
+	// base image: without this guard the deploy below would fall back to
+	// images:ubuntu/26.04 and create an unrelated Ubuntu container under
+	// the appliance's name (e.g. a "truenas-scale" LXC).
+	if deployingContainer && app.BaseImage == "" && !app.IsHelperScript {
+		jsonErr(w, http.StatusBadRequest, fmt.Sprintf("%q is a full disk image and can only be deployed as a KVM VM", app.ID))
+		return
+	}
 
 	// V13-DATA-02: the deploy may target any eligible storage pool (the
 	// frontend offers a selector); see deployPoolName for the defaults.
@@ -600,6 +625,14 @@ func (h *Handler) DeployAppliance(w http.ResponseWriter, r *http.Request) {
 			jsonErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		// No silent drops: the job path would discard req.CloudInit for an
+		// appliance without cloud-init, and an operator who typed
+		// credentials for e.g. OPNsense must not boot a box with its
+		// vendor default login believing they set a password.
+		if !app.CloudInitSupported {
+			jsonErr(w, http.StatusBadRequest, fmt.Sprintf("%q does not support cloud-init; the credentials would be ignored — check the appliance notes for its default login", app.ID))
+			return
+		}
 	}
 
 	jobID := fmt.Sprintf("app_%d", time.Now().UnixNano())
@@ -866,6 +899,15 @@ func (h *Handler) deployApplianceJob(jobID string, app appliances.Appliance, vmN
 		updateJob(jobID, 0, "error", err.Error())
 		return
 	}
+	// The catalog SizeBytes is the COMPRESSED download size: validate the
+	// archive here, while it is still on disk (it is removed after
+	// decompression). A 3x-of-compressed check against the decompressed
+	// image is why OPNsense/IPFire/FreeBSD/OpenWrt deploys never finished
+	// — bz2/xz/gz routinely compress 3-6x.
+	if rawFi, rerr := os.Stat(rawPath); rerr == nil && effective.SizeBytes > 0 && rawFi.Size() > effective.SizeBytes*2 {
+		updateJob(jobID, 99, "error", fmt.Sprintf("downloaded archive size (%d) far exceeds expected compressed (%d)", rawFi.Size(), effective.SizeBytes))
+		return
+	}
 
 	// 2) Decompress. Supported: gz, xz, bz2.
 	switch effective.Compression {
@@ -906,10 +948,6 @@ func (h *Handler) deployApplianceJob(jobID string, app appliances.Appliance, vmN
 	}
 	if effective.Format == "qcow2" && !isQCow2(finalPath) {
 		updateJob(jobID, 99, "error", "downloaded file is not a valid qcow2 image")
-		return
-	}
-	if effective.SizeBytes > 0 && fi.Size() > effective.SizeBytes*3 {
-		updateJob(jobID, 99, "error", fmt.Sprintf("downloaded size (%d) far exceeds expected (%d)", fi.Size(), effective.SizeBytes))
 		return
 	}
 

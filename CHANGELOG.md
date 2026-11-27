@@ -38,6 +38,53 @@ Work on `feature/ssh-machines`, not yet released.
 - **The running count and the event stream survive a disconnect**: after a single network or server hiccup, the SSE event stream used to settle into a silent loop that tore the connection down and re-established it about once a second — and every event broadcast in the gaps was lost for good. A lost "VM stopped" update is exactly what could leave the sidebar badge and the Virtual Machines "N running" count stale until a full page reload, and the constant connection churn left the interface sluggish. A replaced or closed connection can no longer schedule a new reconnect (and a live connection cancels any pending one), and every view that builds state from the stream — the running badge, the VM list, the VM detail page — re-reads its data whenever the stream (re)opens, so a missed update heals itself on the next reconnect.
 - **Saving a machine (or the Local card) can no longer claim credentials the disk does not hold**: the record and the credentials are two separate files, and when the credentials write failed the machine record was left claiming new credentials that were never stored — every connection afterwards died with a confusing authentication error even though the account was fine, and the UI still reported a password as stored. An update (or a Local-card account change) that cannot persist its credentials now rolls the record back to the state it served before the request, and every credentials write is read back and verified before it is trusted.
 - **The Local card's transfers stay admin-only on every surface**: the host card's jobs were hidden from the global queue and the event stream, but a copy aimed *at* the Local card was still visible — and cancelable, removable and clearable — through the other machine's transfer list, because the id in the path was a plain machine. Every per-machine transfer route now applies the same rule as the global queue: for anyone below admin a job that touches the Local card reads as absent, and a non-admin's **Clear finished** no longer unloads an admin's finished host download (or its spool file).
+## [0.1.14] — 2026-11-22
+
+Stability release: the v0.1.13 features hardened for production — async
+evacuations with persisted state, a durable task history with per-task logs,
+cross-node schedule collision fixes, and a validated installer for the apt,
+dnf and pacman families.
+
+### Added
+
+- **Async node evacuation**: evacuation runs as a background job (202 + job ID)
+  with live per-VM progress in the Task Center, a Web Push notification on
+  completion, cancel (no new migrations are started; the in-flight one is
+  never killed) and resume (re-running evacuates the remaining VMs). The
+  evacuation record persists to `<dataDir>/evacuations.json`, survives a
+  server restart and closes as `interrupted` instead of deadlocking the
+  single-flight guard.
+- **Task history and logs**: terminal jobs are persisted to
+  `<dataDir>/jobs-history.json` (capped, deduped by job ID, 7-day TTL) and
+  survive a server restart. Every job accumulates a bounded progress log
+  served as text by `GET /api/jobs/{id}/log`; `GET /api/jobs/history` and
+  `GET /api/jobs/stats` (running / done 24h / failed 24h / evacuations,
+  owner-filtered by RBAC) power a "Recently finished" section with
+  per-task log download in the Task Drawer (en/es/ca).
+- **HA validation gate**: `docs/RELEASING.md` §8 now requires a green
+  live-validation slice (GUIDED-VALIDATION against the 3-node lab, results
+  recorded with the environment cited) for any release touching HA code
+  paths; runbook evidence labels were reconciled with the v0.1.12 lab
+  results in both languages.
+
+### Fixed
+
+- **Cross-node schedule collision**: VM power/snapshot schedules are
+  node-scoped (`nodeID/vm` composite keys with legacy-key migration) and the
+  cron scheduler dispatches each action to the schedule's owning node —
+  previously two nodes hosting a same-named VM shared one schedule, and one
+  node's cron could power the other node's machine. Cover uploads through a
+  remote dispatch are node-scoped for the same reason.
+- **Installer `--https=no`**: a re-install over a preserved config kept the
+  previous `server.tls_cert`/`tls_key`, so the backend served HTTPS while the
+  health check probed HTTP and rolled back a good deployment. An explicit
+  plain-HTTP install now clears persisted TLS keys, the health check derives
+  its protocol from the persisted config, and a `--port` ignored by a
+  preserved config is warned about instead of failing silently.
+- **Stale version fallback**: an unflagged build no longer reports `0.1.12`;
+  the source default is `dev` and release builds stamp the real version.
+- **Empty job logs**: `submitJob`/`submitJobWithPool` success paths now write
+  a terminal `completed` line so the log endpoint is not empty on success.
 
 ## [0.1.13] — 2026-11-16
 
