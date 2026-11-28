@@ -9,11 +9,11 @@
    */
   import FilesWorkspace from '$lib/components/machine/files/FilesWorkspace.svelte';
 
-  let { machineId, height = 'calc(100vh - 320px)' } = $props();
+  let { machineId, height = 'calc(100vh - 320px)', compact = false } = $props();
 </script>
 
 {#if machineId}
   <div class="flex min-h-0 w-full flex-col" style="height:{height}">
-    <FilesWorkspace {machineId} />
+    <FilesWorkspace {machineId} {compact} />
   </div>
 {/if}

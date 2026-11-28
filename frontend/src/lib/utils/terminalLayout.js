@@ -4,9 +4,9 @@
 
 export const TERMINAL_LAYOUT_KEY = 'webkvm.machines.terminalLayout.v1';
 
-export const FILES_MIN = 18;
+export const FILES_MIN = 20;
 export const FILES_MAX = 60;
-export const RES_MIN = 15;
+export const RES_MIN = 28;
 export const RES_MAX = 65;
 export const DEFAULT_PCT = 32;
 

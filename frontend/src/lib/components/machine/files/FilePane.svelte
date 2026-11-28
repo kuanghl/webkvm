@@ -315,6 +315,7 @@
     <FileList
       {pane}
       {focused}
+      {compact}
       onopen={(entry) => pane.open(entry)}
       onpreview={preview}
       ondelete={askDelete}

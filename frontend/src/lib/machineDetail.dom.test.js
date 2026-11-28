@@ -147,30 +147,27 @@ async function tabNames(machine) {
   return [...target.querySelectorAll('[role="tab"]')].map((t) => t.textContent.trim());
 }
 
-describe('MachineDetail Files tab', () => {
-  it('offers it for the built-in host card', async () => {
-    const names = await tabNames(HOST);
-    expect(names).toContain('Files');
-    // The card is this machine: nothing to trust, but an admin can
-    // store the account the getty terminal auto-logs in with.
+describe('MachineDetail tabs', () => {
+  it('keeps Files and Resources inside Terminal, not as duplicate tabs', async () => {
+    const names = await tabNames(SSH);
+    expect(names).toContain('Terminal');
+    expect(names).not.toContain('Files');
+    expect(names).not.toContain('Resources');
     expect(names).toContain('Settings');
   }, 30000);
 
-  it('offers it for an ssh machine', async () => {
-    expect(await tabNames(SSH)).toContain('Files');
-  }, 30000);
-
-  it('offers Resources to an ssh machine and not to telnet', async () => {
-    const ssh = await tabNames(SSH);
-    expect(ssh).toContain('Resources');
-    const telnet = await tabNames(TELNET);
-    expect(telnet).not.toContain('Resources');
-  }, 30000);
-
-  it('keeps it away from a telnet machine, which has no filesystem', async () => {
-    const names = await tabNames(TELNET);
-    expect(names).not.toContain('Files');
+  it('still offers Terminal and Settings on the built-in host card', async () => {
+    const names = await tabNames(HOST);
     expect(names).toContain('Terminal');
+    expect(names).not.toContain('Files');
+    expect(names).toContain('Settings');
+  }, 30000);
+
+  it('offers only the generic tabs to a telnet machine', async () => {
+    const names = await tabNames(TELNET);
+    expect(names).toContain('Terminal');
+    expect(names).not.toContain('Files');
+    expect(names).not.toContain('Resources');
   }, 30000);
 });
 
@@ -186,24 +183,17 @@ describe('MachineDetail files/terminal workspace', () => {
     app = mount(MachineDetail, { target, props: { machineId: SSH.id } });
     await settle();
 
-    await clickTab('Files');
+    await clickTab('Terminal');
     const afterTab = fx.sftpListCalls.filter((c) => c.id === SSH.id).length;
     expect(afterTab).toBeGreaterThan(0);
+    expect(fx.metricsCalls).toBe(1);
 
-    // Switching tabs remounts the workspace; the shared panes must not be
-    // re-listed, or the split view would be a second poller of the same path.
-    await clickTab('Terminal');
-    await clickTab('Files');
-    expect(fx.sftpListCalls.filter((c) => c.id === SSH.id).length).toBe(afterTab);
-
-    // The terminal tab opens with Files resident on the left and Resources
-    // below the shell. Both reuse the same workspace/monitor, so entering
-    // the tab must not list the directory again.
+    // Switching away and back remounts the resident panes; the shared
+    // workspace must not list the directory a second time.
+    await clickTab('Overview');
     await clickTab('Terminal');
     expect(fx.sftpListCalls.filter((c) => c.id === SSH.id).length).toBe(afterTab);
-    // Two Terminal entries in this test (the tab-switch check above), each
-    // mounting the resident monitor once. What matters below is that a
-    // collapsed monitor stops polling.
+    // One monitor mount per Terminal entry.
     expect(fx.metricsCalls).toBe(2);
 
     const button = (label) =>

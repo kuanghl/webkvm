@@ -46,117 +46,135 @@
   const one = () => count === 1 && !!single;
 </script>
 
-<div class="flex flex-wrap items-center gap-1.5">
-  <MachinePicker
-    {machines}
-    value={pane.machineId}
-    disabled={pinned}
-    busy={pane.loading}
-    label={machineName}
-    onpick={(id) => actions.pick(id)}
-  />
-  {#if !compact}
-    <Button
-      type="button"
-      variant="ghost"
-      size="icon-xs"
-      title={t('files.refresh')}
-      aria-label={t('files.refresh')}
-      disabled={!pane.machineId || busy}
-      onclick={() => actions.refresh()}
-    >
-      <RefreshCw class="w-3.5 h-3.5" />
-    </Button>
-    <Button
-      type="button"
-      variant="ghost"
-      size="icon-xs"
-      title={t('files.newFolder')}
-      aria-label={t('files.newFolder')}
-      disabled={!pane.path || busy}
-      onclick={() => actions.mkdir()}
-    >
-      <Plus class="w-3.5 h-3.5" />
-    </Button>
-    <Button
-      type="button"
-      variant="ghost"
-      size="icon-xs"
-      title={t('files.upload')}
-      aria-label={t('files.upload')}
-      disabled={!pane.path || busy}
-      onclick={actions.chooseFiles}
-    >
-      <Upload class="w-3.5 h-3.5" />
-    </Button>
-    <Button
-      type="button"
-      variant="ghost"
-      size="icon-xs"
-      title={t('files.uploadFolder')}
-      aria-label={t('files.uploadFolder')}
-      disabled={!pane.path || busy}
-      onclick={actions.chooseFolder}
-    >
-      <FolderUp class="w-3.5 h-3.5" />
-    </Button>
-    <Button
-      type="button"
-      variant="ghost"
-      size="icon-xs"
-      title={t('files.download')}
-      aria-label={t('files.download')}
-      disabled={!many() || busy}
-      onclick={actions.download}
-    >
-      <ArrowDownToLine class="w-3.5 h-3.5" />
-    </Button>
-    <Button
-      type="button"
-      variant="ghost"
-      size="icon-xs"
-      title={t('files.rename')}
-      aria-label={t('files.rename')}
-      disabled={!one() || busy}
-      onclick={() => actions.rename(single)}
-    >
-      <Pencil class="w-3.5 h-3.5" />
-    </Button>
-    <Button
-      type="button"
-      variant="ghost"
-      size="icon-xs"
-      title={t('files.chmod')}
-      aria-label={t('files.chmod')}
-      disabled={!one() || busy}
-      onclick={() => actions.chmod(single)}
-    >
-      <Lock class="w-3.5 h-3.5" />
-    </Button>
-    <Button
-      type="button"
-      variant="ghost"
-      size="icon-xs"
-      title={t('files.preview')}
-      aria-label={t('files.preview')}
-      disabled={!one() || single?.is_dir || busy}
-      onclick={() => actions.preview(single)}
-    >
-      <Eye class="w-3.5 h-3.5" />
-    </Button>
-    <Button
-      type="button"
-      variant="ghost"
-      size="icon-xs"
-      title={t('files.delete')}
-      aria-label={t('files.delete')}
-      disabled={!many() || busy}
-      onclick={actions.askDelete}
-    >
-      <Trash2 class="w-3.5 h-3.5 text-destructive" />
-    </Button>
-    {#if openTransfer}
-      <div class="mx-0.5 h-4 w-px bg-border" aria-hidden="true"></div>
+<div class="flex flex-wrap items-center {compact ? 'gap-1 px-1' : 'gap-1.5'}">
+  <!-- The pinned pane is fixed by the page it lives in, so the picker is
+       only noise in the narrow layout. The transfer pane still needs it. -->
+  {#if !(compact && pinned)}
+    <MachinePicker
+      {machines}
+      value={pane.machineId}
+      disabled={pinned}
+      busy={pane.loading}
+      label={machineName}
+      onpick={(id) => actions.pick(id)}
+    />
+  {/if}
+  <Button
+    type="button"
+    variant="ghost"
+    size="icon-xs"
+    title={t('files.refresh')}
+    aria-label={t('files.refresh')}
+    disabled={!pane.machineId || busy}
+    onclick={() => actions.refresh()}
+  >
+    <RefreshCw class="w-3.5 h-3.5" />
+  </Button>
+  <Button
+    type="button"
+    variant="ghost"
+    size="icon-xs"
+    title={t('files.newFolder')}
+    aria-label={t('files.newFolder')}
+    disabled={!pane.path || busy}
+    onclick={() => actions.mkdir()}
+  >
+    <Plus class="w-3.5 h-3.5" />
+  </Button>
+  <Button
+    type="button"
+    variant="ghost"
+    size="icon-xs"
+    title={t('files.upload')}
+    aria-label={t('files.upload')}
+    disabled={!pane.path || busy}
+    onclick={actions.chooseFiles}
+  >
+    <Upload class="w-3.5 h-3.5" />
+  </Button>
+  <Button
+    type="button"
+    variant="ghost"
+    size="icon-xs"
+    title={t('files.uploadFolder')}
+    aria-label={t('files.uploadFolder')}
+    disabled={!pane.path || busy}
+    onclick={actions.chooseFolder}
+  >
+    <FolderUp class="w-3.5 h-3.5" />
+  </Button>
+  <Button
+    type="button"
+    variant="ghost"
+    size="icon-xs"
+    title={t('files.download')}
+    aria-label={t('files.download')}
+    disabled={!many() || busy}
+    onclick={actions.download}
+  >
+    <ArrowDownToLine class="w-3.5 h-3.5" />
+  </Button>
+  <Button
+    type="button"
+    variant="ghost"
+    size="icon-xs"
+    title={t('files.rename')}
+    aria-label={t('files.rename')}
+    disabled={!one() || busy}
+    onclick={() => actions.rename(single)}
+  >
+    <Pencil class="w-3.5 h-3.5" />
+  </Button>
+  <Button
+    type="button"
+    variant="ghost"
+    size="icon-xs"
+    title={t('files.chmod')}
+    aria-label={t('files.chmod')}
+    disabled={!one() || busy}
+    onclick={() => actions.chmod(single)}
+  >
+    <Lock class="w-3.5 h-3.5" />
+  </Button>
+  <Button
+    type="button"
+    variant="ghost"
+    size="icon-xs"
+    title={t('files.preview')}
+    aria-label={t('files.preview')}
+    disabled={!one() || single?.is_dir || busy}
+    onclick={() => actions.preview(single)}
+  >
+    <Eye class="w-3.5 h-3.5" />
+  </Button>
+  <Button
+    type="button"
+    variant="ghost"
+    size="icon-xs"
+    title={t('files.delete')}
+    aria-label={t('files.delete')}
+    disabled={!many() || busy}
+    onclick={actions.askDelete}
+  >
+    <Trash2 class="w-3.5 h-3.5 text-destructive" />
+  </Button>
+  {#if openTransfer}
+    <div class="mx-0.5 h-4 w-px bg-border" aria-hidden="true"></div>
+    {#if compact}
+      <!-- No room for the label in the narrow panel: the icon carries
+           both the tooltip and the accessible name. -->
+      <Button
+        type="button"
+        variant="outline"
+        size="icon-xs"
+        disabled={!hasOther || busy}
+        title={hasOther ? t('files.transferOpen') : t('files.transferNoTarget')}
+        aria-label={hasOther ? t('files.transferOpen') : t('files.transferNoTarget')}
+        onclick={openTransfer}
+      >
+        <ArrowRightLeft class="w-3.5 h-3.5" />
+      </Button>
+    {:else}
       <Button
         type="button"
         variant="outline"
@@ -169,8 +187,22 @@
         <ArrowRightLeft class="w-3.5 h-3.5" />
         {t('files.transferOpen')}
       </Button>
-    {:else if canCopy && other}
-      <div class="mx-0.5 h-4 w-px bg-border" aria-hidden="true"></div>
+    {/if}
+  {:else if canCopy && other}
+    <div class="mx-0.5 h-4 w-px bg-border" aria-hidden="true"></div>
+    {#if compact}
+      <Button
+        type="button"
+        variant="outline"
+        size="icon-xs"
+        disabled={!pane.machineId || !other.machineId || !many() || busy}
+        title={t('files.copyToMachine', { name: otherName })}
+        aria-label={t('files.copyToMachine', { name: otherName })}
+        onclick={actions.copy}
+      >
+        <ArrowRightLeft class="w-3.5 h-3.5" />
+      </Button>
+    {:else}
       <Button
         type="button"
         variant="outline"
@@ -182,18 +214,18 @@
         <ArrowRightLeft class="w-3.5 h-3.5" />
         {t('files.copyToMachine', { name: otherName })}
       </Button>
-      {#if closeTransfer}
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon-xs"
-          title={t('files.transferClose')}
-          aria-label={t('files.transferClose')}
-          onclick={closeTransfer}
-        >
-          <X class="w-3.5 h-3.5" />
-        </Button>
-      {/if}
+    {/if}
+    {#if closeTransfer}
+      <Button
+        type="button"
+        variant="ghost"
+        size="icon-xs"
+        title={t('files.transferClose')}
+        aria-label={t('files.transferClose')}
+        onclick={closeTransfer}
+      >
+        <X class="w-3.5 h-3.5" />
+      </Button>
     {/if}
   {/if}
   <div class="ml-auto flex items-center gap-0.5">

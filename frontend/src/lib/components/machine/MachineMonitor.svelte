@@ -1,13 +1,19 @@
 <script>
   /**
-   * MachineMonitor — remote resource usage for an SSH machine.
+   * MachineMonitor — remote resource strip for the terminal's Resources pane.
    *
    * There is no agent: the backend samples /proc and df over the pooled SSH
    * transport (one ~300 ms round trip, cached server-side). This component
-   * polls the cached endpoint only while the tab is visible, at an interval
-   * the operator picks, and keeps the last 60 samples as sparklines.
+   * polls the cached endpoint only while the pane is visible and active, at an
+   * interval the operator picks, and keeps the last 60 samples as sparklines.
+   *
+   * The pane is short (a slice of the terminal's height), so the layout is a
+   * header row, one strip of four tiles and, when the host reports more than
+   * "/", a scrollable mounts list. Nothing is allowed to push the pane taller
+   * than the space it was given.
    */
   import { onMount, onDestroy } from 'svelte';
+  import { Activity, Info } from '@lucide/svelte';
   import { api } from '$lib/stores/auth.svelte.js';
   import { t } from '$lib/i18n.svelte.js';
   import Chart from '$lib/components/Chart.svelte';
@@ -86,7 +92,7 @@
     if (!document.hidden) load();
   }
 
-  // The tab may stay mounted while another section is on screen (the host
+  // The pane may stay mounted while another section is on screen (the host
   // keeps its panes alive); sampling it would pay an SSH round trip for a
   // card nobody is looking at. Load when it becomes active, including the
   // first time.
@@ -105,7 +111,7 @@
     document.removeEventListener('visibilitychange', onVisibilityChange);
   });
 
-  // The Disk card already shows "/", so the list earns its space only when
+  // The Disk tile already shows "/", so the list earns its space only when
   // there is another mount to report.
   const mounts = $derived(Array.isArray(metrics?.disks) ? metrics.disks : []);
   const showMounts = $derived(
@@ -115,117 +121,54 @@
   const cpuPoints = $derived(seriesPoints(history, 'cpu_percent'));
   const memPoints = $derived(seriesPoints(history, 'mem_used_percent'));
   const diskPoints = $derived(seriesPoints(history, 'disk_used_percent'));
+
+  const sampledTime = $derived(
+    metrics?.sampled_at ? new Date(metrics.sampled_at).toLocaleTimeString() : ''
+  );
+
+  const memTotalKb = $derived(Math.max(0, Number(metrics?.mem_total_kb ?? 0)));
+  const memAvailableKb = $derived(Math.max(0, Number(metrics?.mem_available_kb ?? 0)));
+  const memUsedKb = $derived(Math.max(0, memTotalKb - memAvailableKb));
+
+  const loadLabel = $derived(
+    [metrics?.load1, metrics?.load5, metrics?.load15]
+      .map((v) => Number(v ?? 0).toFixed(2))
+      .join(' · ')
+  );
+  const cpuFooter = $derived(
+    `${Number(metrics?.load1 ?? 0).toFixed(2)}${metrics?.cpus ? ` · ${metrics.cpus} vCPU` : ''}`
+  );
 </script>
 
-<div class="space-y-4">
+<div class="flex h-full min-h-0 flex-col gap-2">
   {#if error}
     <div
-      class="rounded-xl border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+      class="rounded-lg border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-[11px] text-destructive"
       role="alert"
     >
       {error}
     </div>
   {/if}
 
-  {#if loading && !metrics}
-    <div class="flex items-center justify-center py-16 gap-3">
-      <Spinner size="sm" />
-      <span class="text-xs text-muted-foreground">{t('common.loading')}</span>
+  <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+    <div class="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+      <Activity class="h-3.5 w-3.5" />
+      {t('machines.monitor')}
     </div>
-  {:else if metrics}
-    <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-      <!-- CPU + load -->
-      <div class="rounded-xl border border-border bg-card p-4">
-        <div class="flex items-baseline justify-between">
-          <span class="text-xs font-medium text-muted-foreground">{t('machines.monCpu')}</span>
-          <span class="text-2xl font-semibold tabular-nums">{pctLabel(metrics.cpu_percent)}%</span>
-        </div>
-        <Chart points={cpuPoints} width={240} height={48} yMax={100} />
-        <div class="text-[11px] text-muted-foreground tabular-nums">
-          {t('machines.monLoad')}: {Number(metrics.load1 ?? 0).toFixed(2)} ·
-          {Number(metrics.load5 ?? 0).toFixed(2)} ·
-          {Number(metrics.load15 ?? 0).toFixed(2)}
-          {#if metrics.cpus}· {metrics.cpus} vCPU{/if}
-        </div>
-      </div>
-
-      <!-- Memory -->
-      <div class="rounded-xl border border-border bg-card p-4">
-        <div class="flex items-baseline justify-between">
-          <span class="text-xs font-medium text-muted-foreground">{t('machines.monMemory')}</span>
-          <span class="text-2xl font-semibold tabular-nums">{pctLabel(metrics.mem_used_percent)}%</span>
-        </div>
-        <Chart points={memPoints} width={240} height={48} yMax={100} />
-        <div class="text-[11px] text-muted-foreground tabular-nums">
-          {formatBytes((metrics.mem_total_kb ?? 0) * 1024)} ·
-          {t('machines.monAvailable')} {formatBytes((metrics.mem_available_kb ?? 0) * 1024)}
-        </div>
-      </div>
-
-      <!-- Disk -->
-      <div class="rounded-xl border border-border bg-card p-4">
-        <div class="flex items-baseline justify-between">
-          <span class="text-xs font-medium text-muted-foreground">{t('machines.monDisk')}</span>
-          <span class="text-2xl font-semibold tabular-nums">{pctLabel(metrics.disk_used_percent)}%</span>
-        </div>
-        <Chart points={diskPoints} width={240} height={48} yMax={100} />
-        <div class="text-[11px] text-muted-foreground tabular-nums">
-          {formatBytes(metrics.disk_used_bytes ?? 0)} / {formatBytes(metrics.disk_total_bytes ?? 0)}
-        </div>
-      </div>
-
-      <!-- Uptime -->
-      <div class="rounded-xl border border-border bg-card p-4">
-        <div class="flex items-baseline justify-between">
-          <span class="text-xs font-medium text-muted-foreground">{t('machines.monUptime')}</span>
-          <span class="text-2xl font-semibold tabular-nums">
-            {formatUptime(metrics.uptime_seconds)}
-          </span>
-        </div>
-        <div class="mt-2 text-[11px] text-muted-foreground tabular-nums">
+    <div class="flex items-center gap-2 text-[11px] text-muted-foreground">
+      {#if sampledTime}
+        <span class="tabular-nums">
           {t('machines.monSampled')}
-          {metrics.sampled_at ? new Date(metrics.sampled_at).toLocaleTimeString() : '—'}
-        </div>
-      </div>
-    </div>
-
-    {#if showMounts}
-      <div class="rounded-xl border border-border bg-card">
-        <div class="px-4 pt-3 pb-2 text-xs font-medium text-muted-foreground">
-          {t('machines.monMounts')}
-        </div>
-        <ul class="max-h-56 divide-y divide-border overflow-y-auto">
-          {#each mounts as disk (disk.mount)}
-            {@const pct = pctLabel(disk.used_percent)}
-            <li class="flex items-center gap-3 px-4 py-2 text-xs">
-              <div class="min-w-0 flex-1">
-                <div class="truncate font-mono text-foreground/90">{disk.mount}</div>
-                <div class="truncate text-[11px] text-muted-foreground">{disk.filesystem}</div>
-              </div>
-              <div class="hidden w-24 shrink-0 sm:block">
-                <div class="h-1.5 overflow-hidden rounded-full bg-muted">
-                  <div
-                    class="h-full {pct >= 90 ? 'bg-destructive' : 'bg-accent'}"
-                    style="width:{pct}%"
-                  ></div>
-                </div>
-              </div>
-              <div class="w-32 shrink-0 text-right tabular-nums text-muted-foreground">
-                {formatBytes(disk.used_bytes ?? 0)} / {formatBytes(disk.total_bytes ?? 0)}
-              </div>
-              <div class="w-10 shrink-0 text-right font-semibold tabular-nums">{pct}%</div>
-            </li>
-          {/each}
-        </ul>
-      </div>
-    {/if}
-
-    <div class="flex flex-wrap items-center justify-between gap-2">
-      <p class="text-[11px] text-muted-foreground">{t('machines.monHint')}</p>
-      <label class="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+          {sampledTime}
+        </span>
+      {/if}
+      <span class="inline-flex cursor-help" title={t('machines.monHint')}>
+        <Info class="h-3.5 w-3.5" />
+      </span>
+      <label class="flex items-center gap-1.5">
         {t('machines.monRefresh')}
         <select
-          class="input h-7 py-0 text-[11px]"
+          class="input h-7 w-20 shrink-0 py-0 text-[11px]"
           value={pollMs}
           onchange={(e) => setPoll(Number(e.currentTarget.value))}
         >
@@ -235,5 +178,121 @@
         </select>
       </label>
     </div>
+  </div>
+
+  {#if loading && !metrics}
+    <div class="flex flex-1 items-center justify-center gap-2 py-6">
+      <Spinner size="sm" />
+      <span class="text-[11px] text-muted-foreground">{t('common.loading')}</span>
+    </div>
+  {:else if metrics}
+    <div class="grid grid-cols-2 gap-2 sm:grid-cols-4">
+      <div class="rounded-lg border border-border bg-card px-2.5 py-2">
+        <div class="flex items-baseline justify-between gap-1">
+          <span class="truncate text-[11px] font-medium text-muted-foreground">
+            {t('machines.monCpu')}
+          </span>
+          <span class="shrink-0 text-sm font-semibold tabular-nums">
+            {pctLabel(metrics.cpu_percent)}%
+          </span>
+        </div>
+        <div class="mt-1">
+          <Chart points={cpuPoints} height={18} yMax={100} />
+        </div>
+        <div class="mt-1 truncate text-[10px] text-muted-foreground tabular-nums">
+          {cpuFooter}
+        </div>
+      </div>
+
+      <div class="rounded-lg border border-border bg-card px-2.5 py-2">
+        <div class="flex items-baseline justify-between gap-1">
+          <span class="truncate text-[11px] font-medium text-muted-foreground">
+            {t('machines.monMemory')}
+          </span>
+          <span class="shrink-0 text-sm font-semibold tabular-nums">
+            {pctLabel(metrics.mem_used_percent)}%
+          </span>
+        </div>
+        <div class="mt-1">
+          <Chart points={memPoints} height={18} yMax={100} />
+        </div>
+        <div class="mt-1 truncate text-[10px] text-muted-foreground tabular-nums">
+          {formatBytes(memUsedKb * 1024)} / {formatBytes(memAvailableKb * 1024)}
+        </div>
+      </div>
+
+      <div class="rounded-lg border border-border bg-card px-2.5 py-2">
+        <div class="flex items-baseline justify-between gap-1">
+          <span class="truncate text-[11px] font-medium text-muted-foreground">
+            {t('machines.monDisk')}
+          </span>
+          <span class="shrink-0 text-sm font-semibold tabular-nums">
+            {pctLabel(metrics.disk_used_percent)}%
+          </span>
+        </div>
+        <div class="mt-1">
+          <Chart points={diskPoints} height={18} yMax={100} />
+        </div>
+        <div class="mt-1 truncate text-[10px] text-muted-foreground tabular-nums">
+          {formatBytes(metrics.disk_used_bytes ?? 0)} / {formatBytes(metrics.disk_total_bytes ?? 0)}
+        </div>
+      </div>
+
+      <div class="rounded-lg border border-border bg-card px-2.5 py-2">
+        <div class="flex items-baseline justify-between gap-1">
+          <span class="truncate text-[11px] font-medium text-muted-foreground">
+            {t('machines.monUptime')}
+          </span>
+          <span class="shrink-0 text-sm font-semibold tabular-nums">
+            {formatUptime(metrics.uptime_seconds)}
+          </span>
+        </div>
+        <div class="mt-4 truncate text-[10px] text-muted-foreground tabular-nums">
+          {t('machines.monLoad')}
+          {loadLabel}
+        </div>
+      </div>
+    </div>
+
+    {#if showMounts}
+      <div class="flex min-h-0 flex-1 flex-col gap-1">
+        <div class="text-[11px] font-medium text-muted-foreground">
+          {t('machines.monMounts')}
+        </div>
+        <ul class="min-h-0 flex-1 space-y-1 overflow-y-auto pr-0.5">
+          {#each mounts as disk (disk.mount)}
+            {@const pct = pctLabel(disk.used_percent)}
+            <li class="rounded-md px-1 py-1 text-[11px]">
+              <div class="flex items-baseline gap-1.5">
+                <span class="min-w-0 flex-1 truncate font-mono text-foreground/90">
+                  {disk.mount}
+                </span>
+                <span class="max-w-[45%] shrink-0 truncate text-[10px] text-muted-foreground">
+                  {disk.filesystem}
+                </span>
+                <span
+                  class="w-9 shrink-0 text-right font-semibold tabular-nums {pct >= 90
+                    ? 'text-destructive'
+                    : ''}"
+                >
+                  {pct}%
+                </span>
+              </div>
+              <div class="mt-1 flex items-center gap-2">
+                <div class="h-1 min-w-0 flex-1 overflow-hidden rounded-full bg-muted">
+                  <div
+                    class="h-full {pct >= 90 ? 'bg-destructive' : 'bg-accent'}"
+                    style="width:{pct}%"
+                  ></div>
+                </div>
+                <span class="shrink-0 text-[10px] text-muted-foreground tabular-nums">
+                  {formatBytes(disk.used_bytes ?? 0)} / {formatBytes(disk.total_bytes ?? 0)}
+                </span>
+              </div>
+            </li>
+          {/each}
+        </ul>
+      </div>
+    {/if}
   {/if}
 </div>

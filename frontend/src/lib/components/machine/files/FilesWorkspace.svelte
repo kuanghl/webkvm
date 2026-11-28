@@ -20,7 +20,7 @@
   import FilePane from './FilePane.svelte';
   import TransferQueue from './TransferQueue.svelte';
 
-  let { machineId = '' } = $props();
+  let { machineId = '', compact = false } = $props();
 
   // One workspace per machine: the Files tab and the split view beside the
   // terminal render the SAME panes, so a directory is listed once and a
@@ -52,8 +52,12 @@
    * of the copy. Downloads never land on a machine, so they skip the
    * match entirely.
    */
+  // A reactive set would make this effect depend on its own write.
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity
   const seen = new Set();
   $effect(() => {
+    // Local to one run; it must not become a reactive dependency.
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity
     const hit = new Set();
     for (const job of files.allJobs) {
       if (!isTerminalStatus(job.status) || seen.has(job.id)) continue;
@@ -161,7 +165,10 @@
 
 <div bind:this={root} class="flex min-h-0 w-full flex-1 flex-col gap-2">
   <div class="flex min-h-0 w-full flex-1 gap-2" role="group" aria-label={t('files.title')}>
-    <section class="flex min-h-0 min-w-0 flex-col" style="flex:{ws.transfer ? files.split : 100} 1 0%">
+    <section
+      class="flex min-h-0 min-w-0 flex-col"
+      style="flex:{ws.transfer ? files.split : 100} 1 0%"
+    >
       <FilePane
         pane={left}
         other={ws.transfer ? right : null}
@@ -169,6 +176,7 @@
         {machines}
         focused={ws.focus === 'left'}
         pinned
+        {compact}
         openTransfer={ws.transfer ? null : openTransfer}
         closeTransfer={ws.transfer ? closeTransfer : null}
         hasOther={others.length > 0}
@@ -206,6 +214,7 @@
           side="right"
           {machines}
           focused={ws.focus === 'right'}
+          {compact}
           {closeTransfer}
           onfocus={() => (ws.focus = 'right')}
           ondropinternal={onDropInternal}
@@ -216,7 +225,9 @@
 
   {#if jobs.length}
     <div
-      class="max-h-[45%] shrink-0 overflow-auto rounded-lg border border-border bg-card/40 p-3"
+      class="{compact
+        ? 'max-h-28 p-2'
+        : 'max-h-[45%] p-3'} shrink-0 overflow-auto rounded-lg border border-border bg-card/40"
       aria-label={t('files.queue')}
     >
       <TransferQueue {jobs} loading={files.queueLoading} showMachine={true} />

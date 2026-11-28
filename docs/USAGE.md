@@ -376,8 +376,8 @@ bottom of the resource panel. The **Terminal** tab keeps the file browser on the
 left and the resource monitor below the shell; each pane has a **Show/Hide**
 button and the dividers between panes can be dragged (or moved with the arrow
 keys). The
-Files and Resources tabs show the same panes full-width when you want more
-room. Sizes and the collapsed state are remembered by the browser; below
+There are no separate Files or Resources tabs: both live only in this
+workspace. Sizes and the collapsed state are remembered by the browser; below
 1024 px the panes stack and the dividers are hidden.
 
 The built-in **Local** machine can also store an account and a password, from
@@ -388,7 +388,7 @@ guess — and a **Test** button verifies the stored pair against this machine's
 own login. There is no host key to pin on the local card: a getty login has no
 key half, so the pin flow does not apply to it.
 
-### Files (the **Files** tab of a machine)
+### Files (the left pane of a machine's Terminal)
 
 The tab opens on the machine's own folder. **Transfer** brings up the second
 pane, aimed at another machine; then select in one pane and use **Copy to
@@ -450,5 +450,5 @@ row with the same progress and cancel as any other transfer.
   name that already exists is renamed by `rz -E` (`notes.txt.0`) rather than
   overwritten or asked about: nobody is watching the terminal to answer.
 - A staged batch that no terminal claims is thrown away after 15 minutes, and
-  an SSH machine refuses the whole detour in favour of its **Files** tab.
+  an SSH machine refuses the whole detour in favour of its **Files** pane.
 - One ZMODEM session per terminal; the terminal has to stay open while it runs.

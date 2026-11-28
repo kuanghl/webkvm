@@ -393,7 +393,7 @@ La primera conexión a un host SSH muestra la huella de su clave y no hace nada 
 hasta que la confirmes. Un cambio posterior de clave es un error, no un aviso:
 verifica la huella por otro canal antes de volver a fijarla.
 
-Las máquinas SSH tienen además una pestaña **Recursos**: CPU, carga, memoria, el
+Las máquinas SSH muestran además el panel **Recursos**: CPU, carga, memoria, el
 sistema de ficheros raíz y tiempo encendido, muestreados por la misma conexión
 SSH que usa el explorador de archivos (sin agente ni puerto extra). La lista de
 montajes muestra los sistemas de ficheros reales de más a menos llenos, oculta
@@ -404,10 +404,9 @@ defecto)— y el intervalo de refresco del panel (2/5/10/30 s) se elige al pie d
 panel de recursos. La pestaña **Terminal** mantiene el explorador de archivos a la
 izquierda y el monitor de recursos debajo del shell; cada panel tiene su botón
 **Ver/Ocultar** y los divisores se arrastran (o se mueven con las flechas). Las
-pestañas Archivos y Recursos muestran esos mismos paneles a pantalla completa
-cuando necesitas más espacio. Los tamaños y el estado colapsado se recuerdan en
-el navegador; por debajo de 1024 px los paneles se apilan y los divisores se
-ocultan.
+Ya no hay pestañas separadas de Archivos o Recursos: ambos viven solo en este
+workspace. Los tamaños y el estado colapsado se recuerdan en el navegador; por
+debajo de 1024 px los paneles se apilan y los divisores se ocultan.
 
 La máquina **Local** integrada también puede guardar una cuenta y una
 contraseña, desde su pestaña **Settings** (solo admin): con ambas guardadas, la
@@ -418,7 +417,7 @@ el login propio de esta máquina. No hay clave de host que fijar en la tarjeta
 local: un login de getty no tiene mitad de clave, así que el flujo de fijado no
 le aplica.
 
-### Archivos (la pestaña **Archivos** de una máquina)
+### Archivos (el panel izquierdo del Terminal de una máquina)
 
 La pestaña abre en la carpeta de la máquina. **Transferir** levanta el segundo
 panel, apuntado a otra máquina; entonces selecciona en uno y usa **Copiar a
@@ -484,6 +483,6 @@ que cualquier otra transferencia.
   que ya existe lo renombra el propio `rz -E` (`notes.txt.0`) en lugar de
   sobrescribirlo o preguntar: nadie mira el terminal para contestar.
 - Un lote guardado que ningún terminal reclama se descarta a los 15 minutos, y
-  una máquina SSH rechaza todo este camino a favor de su pestaña **Archivos**.
+  una máquina SSH rechaza todo este camino a favor de su panel **Archivos**.
 - Una sola sesión ZMODEM por terminal; el terminal debe permanecer abierto
   mientras dura.

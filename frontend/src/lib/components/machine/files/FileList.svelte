@@ -15,6 +15,10 @@
   let {
     pane,
     focused = false,
+    // The narrow layout keeps only what a name, a size and a checkbox
+    // need: permissions and mtime have no room to be read in a 320px
+    // column, so they are hidden rather than squeezed to unreadable.
+    compact = false,
     onopen = () => {},
     onpreview = () => {},
     ondelete = () => {},
@@ -161,7 +165,11 @@
       <thead
         class="sticky top-0 z-10 bg-card/95 backdrop-blur text-[11px] uppercase tracking-wide text-muted-foreground"
       >
-        <tr class="[&>th]:px-3 [&>th]:py-1.5 [&>th]:text-left [&>th]:font-medium">
+        <tr
+          class="[&>th]:py-1.5 [&>th]:text-left [&>th]:font-medium {compact
+            ? '[&>th]:px-2'
+            : '[&>th]:px-3'}"
+        >
           <th class="w-8">
             <input
               bind:this={selectAllBox}
@@ -173,9 +181,11 @@
             />
           </th>
           <th>{t('files.name')}</th>
-          <th class="w-24 text-right">{t('files.size')}</th>
-          <th class="w-24">{t('files.permissions')}</th>
-          <th class="w-40">{t('files.modified')}</th>
+          <th class="text-right {compact ? 'w-20' : 'w-24'}">{t('files.size')}</th>
+          {#if !compact}
+            <th class="w-24">{t('files.permissions')}</th>
+            <th class="w-40">{t('files.modified')}</th>
+          {/if}
         </tr>
       </thead>
       <tbody>
@@ -185,7 +195,9 @@
             draggable="true"
             aria-selected={pane.selected.has(entry.path)}
             class="cursor-default outline-none border-b border-border/50 hover:bg-muted/40 focus:bg-muted/60
-              [&>td]:px-3 [&>td]:py-1.5 {pane.selected.has(entry.path) ? 'bg-accent/10' : ''}
+              [&>td]:py-1.5 {compact ? '[&>td]:px-2' : '[&>td]:px-3'} {pane.selected.has(entry.path)
+              ? 'bg-accent/10'
+              : ''}
               {i === pane.active && focused ? 'ring-1 ring-inset ring-accent/50' : ''}"
             onmousedown={(e) => rowClick(e, entry, i)}
             ondblclick={() => onopen(entry)}
@@ -215,7 +227,7 @@
                 <span class="truncate font-mono text-xs" title={entry.path}>{entry.name}</span>
               </div>
             </td>
-            <td class="w-24 text-right tnum text-xs text-muted-foreground">
+            <td class="text-right tnum text-xs text-muted-foreground {compact ? 'w-20' : 'w-24'}">
               {#if entry.is_dir}
                 {@const sz = pane.dirSizes.get(entry.path)}
                 {#if !sz}
@@ -234,8 +246,10 @@
                 {formatBytes(entry.size || 0)}
               {/if}
             </td>
-            <td class="w-24 font-mono text-[11px] text-muted-foreground">{entry.mode || ''}</td>
-            <td class="w-40 text-[11px] tnum text-muted-foreground">{fmtTime(entry.mod_time)}</td>
+            {#if !compact}
+              <td class="w-24 font-mono text-[11px] text-muted-foreground">{entry.mode || ''}</td>
+              <td class="w-40 text-[11px] tnum text-muted-foreground">{fmtTime(entry.mod_time)}</td>
+            {/if}
           </tr>
         {/each}
       </tbody>

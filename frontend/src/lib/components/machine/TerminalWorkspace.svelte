@@ -201,7 +201,7 @@
     {#if showFilesPane}
       <div class="files-pane" style="--files-basis: {filesPct}%">
         {#if active}
-          <SftpBrowser {machineId} height="100%" />
+          <SftpBrowser {machineId} height="100%" compact />
         {/if}
       </div>
       <!-- A focusable window splitter is the ARIA pattern for a resizable
@@ -246,7 +246,7 @@
         ></div>
         <div class="resources-pane" style="--resources-basis: {resourcesPct}%">
           {#if active}
-            <div class="h-full overflow-y-auto">
+            <div class="h-full min-h-0">
               <MachineMonitor {machineId} {active} />
             </div>
           {/if}

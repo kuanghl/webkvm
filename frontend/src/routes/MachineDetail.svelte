@@ -2,8 +2,8 @@
   /**
    * MachineDetail — one remote host.
    *
-   * Tabs: overview / terminal / files (ssh only) / resources (ssh only) /
-   * settings. A panel mounts the first time its tab is opened and then
+   * Tabs: overview / terminal / settings. Files and Resources live inside
+   * the Terminal workspace, not as separate tabs. A panel mounts the first time its tab is opened and then
    * stays mounted (CSS-hidden), so visiting the page never dials a terminal
    * nobody asked for, while an opened one survives a tab switch. The
    * terminal's own Files and Resources panes are the exception: they
@@ -24,8 +24,6 @@
   import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
   import Tabs from '$lib/components/Tabs.svelte';
   import HostKeyDialog from '$lib/components/machine/HostKeyDialog.svelte';
-  import MachineMonitor from '$lib/components/machine/MachineMonitor.svelte';
-  import SftpBrowser from '$lib/components/machine/SftpBrowser.svelte';
   import TerminalWorkspace from '$lib/components/machine/TerminalWorkspace.svelte';
   import { Server, ArrowLeft, PlugZap, Trash2, Loader2, Save } from '@lucide/svelte';
   import { api, auth } from '$lib/stores/auth.svelte.js';
@@ -60,14 +58,15 @@
   let loading = $state(true);
   let loadError = $state('');
 
-  let activeSection = $state(getRoute().query?.tab === 'terminal' ? 'terminal' : 'overview');
+  const initialSection = getRoute().query?.tab === 'terminal' ? 'terminal' : 'overview';
+  let activeSection = $state(initialSection);
 
   // Lazy-first-then-keep. TerminalPanel connects its WebSocket in
   // onMount and SftpBrowser starts browsing on mount, so a panel that is
   // always mounted opens a remote session for a tab nobody clicked. Seed
   // with the landing tab: `overview` normally, `terminal` after a list
   // quick action (`?tab=terminal`).
-  const activated = new SvelteSet([activeSection]);
+  const activated = new SvelteSet([initialSection]);
   $effect(() => {
     activated.add(activeSection);
   });
@@ -84,8 +83,6 @@
     [
       { id: 'overview', label: t('machines.overview') },
       { id: 'terminal', label: t('machines.terminal') },
-      ...(canMonitor ? [{ id: 'monitor', label: t('machines.monitor') }] : []),
-      ...(browsesFiles ? [{ id: 'sftp', label: t('machines.sftp') }] : []),
       ...(settingsVisible ? [{ id: 'settings', label: t('machines.settings') }] : []),
     ].filter(Boolean)
   );
@@ -609,62 +606,6 @@
             {canMonitor}
             active={activeSection === 'terminal'}
           />
-        {/if}
-      </div>
-    {/if}
-
-    <!-- Resources (SSH machines only: telnet/serial have no /proc to read) -->
-    {#if activated.has('monitor')}
-      <div class="space-y-4 {activeSection === 'monitor' ? '' : 'hidden'}">
-        {#if needsTrust}
-          <Card>
-            <CardContent class="p-5">
-              <Alert variant="warning" title={t('machines.hostkeyNotPinnedTitle')} class="mb-3">
-                {t('machines.terminalUnpinned')}
-              </Alert>
-              {#if auth.canMutate()}
-                <Button size="sm" onclick={runTest} disabled={testBusy}>
-                  {#if testBusy}
-                    <Loader2 class="w-3.5 h-3.5 animate-spin mr-1.5" />
-                  {:else}
-                    <PlugZap class="w-3.5 h-3.5 mr-1.5" />
-                  {/if}
-                  {testBusy ? t('machines.testing') : t('machines.test')}
-                </Button>
-              {/if}
-            </CardContent>
-          </Card>
-        {:else}
-          <MachineMonitor machineId={machine.id} active={activeSection === 'monitor'} />
-        {/if}
-      </div>
-    {/if}
-
-    <!-- Files (ssh machines and the built-in host card). Mounted only while
-         the tab is on screen: the split view below shares the same workspace,
-         and two live mounts would poll the same listing twice. -->
-    {#if browsesFiles && activeSection === 'sftp'}
-      <div class="space-y-4">
-        {#if needsTrust}
-          <Card>
-            <CardContent class="p-5">
-              <Alert variant="warning" title={t('machines.hostkeyNotPinnedTitle')} class="mb-3">
-                {t('machines.terminalUnpinned')}
-              </Alert>
-              {#if auth.canMutate()}
-                <Button size="sm" onclick={runTest} disabled={testBusy}>
-                  {#if testBusy}
-                    <Loader2 class="w-3.5 h-3.5 animate-spin mr-1.5" />
-                  {:else}
-                    <PlugZap class="w-3.5 h-3.5 mr-1.5" />
-                  {/if}
-                  {testBusy ? t('machines.testing') : t('machines.test')}
-                </Button>
-              {/if}
-            </CardContent>
-          </Card>
-        {:else}
-          <SftpBrowser machineId={machine.id} />
         {/if}
       </div>
     {/if}
