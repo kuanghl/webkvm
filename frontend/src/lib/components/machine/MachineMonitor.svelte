@@ -13,7 +13,7 @@
    * than the space it was given.
    */
   import { onMount, onDestroy } from 'svelte';
-  import { Activity, Info } from '@lucide/svelte';
+  import { Activity, Info, PanelBottomClose } from '@lucide/svelte';
   import { api } from '$lib/stores/auth.svelte.js';
   import { t } from '$lib/i18n.svelte.js';
   import Chart from '$lib/components/Chart.svelte';
@@ -28,7 +28,9 @@
     parsePollMs,
   } from '$lib/utils/machineMetrics.js';
 
-  let { machineId = '', active = true } = $props();
+  // onclose: when the host workspace passes it, the strip renders the collapse
+  // button that closes this pane; standalone use leaves it undefined.
+  let { machineId = '', active = true, onclose = null } = $props();
 
   const POLL_KEY = 'webkvm.machines.poll.v1';
   const HISTORY_CAP = 60;
@@ -177,6 +179,17 @@
           {/each}
         </select>
       </label>
+      {#if onclose}
+        <button
+          type="button"
+          class="inline-flex h-6 w-6 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+          title={t('machines.hideResources')}
+          aria-label={t('machines.hideResources')}
+          onclick={onclose}
+        >
+          <PanelBottomClose class="h-3.5 w-3.5" />
+        </button>
+      {/if}
     </div>
   </div>
 

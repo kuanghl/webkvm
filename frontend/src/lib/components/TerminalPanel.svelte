@@ -58,6 +58,7 @@
     height = '480px',
     minHeight = '380px',
     fullPage = false,
+    embedded = false,
     node = '',
     hv = '',
   } = $props();
@@ -86,6 +87,18 @@
   const fontSize = $derived(terminalSettings.fontSize);
   const showTuiBar = $derived(terminalSettings.showTuiBar);
   const showFnKeys = $derived(terminalSettings.showFnKeys);
+
+  // An embedded panel is a pane of a larger workspace (the machine terminal
+  // tab): the workspace owns the frame, so this one drops its border, rounding
+  // and shadow and only stacks its control bar over the canvas.
+  const rootClass = $derived(
+    fullscreen
+      ? 'fixed inset-0 z-50 bg-background flex flex-col p-2'
+      : embedded
+        ? 'flex min-h-0 min-w-0 flex-col'
+        : 'rounded-xl border border-border overflow-hidden bg-card shadow-sm flex flex-col'
+  );
+
   let termCols = $state(120);
   let termRows = $state(30);
 
@@ -587,11 +600,7 @@
   });
 </script>
 
-<div
-  class={fullscreen
-    ? 'fixed inset-0 z-50 bg-background flex flex-col p-2'
-    : 'rounded-xl border border-border overflow-hidden bg-card shadow-sm flex flex-col'}
->
+<div class={rootClass}>
   <!-- Top Control Bar -->
   <div
     class="flex flex-wrap items-center justify-between px-3 py-1.5 bg-muted/70 border-b border-border text-xs gap-2 shrink-0 select-none"

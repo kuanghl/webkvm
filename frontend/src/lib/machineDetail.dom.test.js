@@ -196,48 +196,55 @@ describe('MachineDetail files/terminal workspace', () => {
     // One monitor mount per Terminal entry.
     expect(fx.metricsCalls).toBe(2);
 
-    const button = (label) =>
-      [...target.querySelectorAll('button')].find((b) => b.textContent.includes(label));
+    const chip = (label) =>
+      [...target.querySelectorAll('button[aria-pressed]')].find((b) =>
+        b.textContent.includes(label)
+      );
     const separators = () => target.querySelectorAll('[role="separator"]').length;
-    expect(button('Hide files')).toBeTruthy();
-    expect(button('Hide resources')).toBeTruthy();
+    expect(chip('Files')).toBeTruthy();
+    expect(chip('Resources')).toBeTruthy();
+    expect(chip('Files').getAttribute('aria-pressed')).toBe('true');
     expect(separators()).toBe(2);
 
     // Resources really unmounts when collapsed (one splitter left) and the
     // hidden monitor stops polling.
-    button('Hide resources').click();
+    chip('Resources').click();
     await settle();
-    expect(button('Show resources')).toBeTruthy();
+    expect(chip('Resources').getAttribute('aria-pressed')).toBe('false');
     expect(separators()).toBe(1);
     expect(fx.metricsCalls).toBe(2);
-    button('Show resources').click();
+    chip('Resources').click();
     await settle();
     expect(separators()).toBe(2);
 
     // Collapsing Files persists the state and keeps the same workspace: the
     // listing is not thrown away and not fetched a second time.
-    button('Hide files').click();
+    chip('Files').click();
     await settle();
-    expect(button('Show files')).toBeTruthy();
+    expect(chip('Files').getAttribute('aria-pressed')).toBe('false');
     expect(separators()).toBe(1);
     expect(JSON.parse(localStorage.getItem('webkvm.machines.terminalLayout.v1')).filesOpen).toBe(
       false
     );
 
-    // A fresh mount restores the collapsed pane from storage.
+    // A fresh mount restores the collapsed pane from storage; the reset
+    // button brings both panes back.
     await unmount(app);
     app = null;
     target.replaceChildren();
     app = mount(MachineDetail, { target, props: { machineId: SSH.id } });
     await settle();
     await clickTab('Terminal');
-    expect(
-      [...target.querySelectorAll('button')].some((b) => b.textContent.includes('Show files'))
-    ).toBe(true);
+    expect(chip('Files')?.getAttribute('aria-pressed')).toBe('false');
     expect(separators()).toBe(1);
-    [...target.querySelectorAll('button')]
-      .find((b) => b.textContent.includes('Show files'))
-      .click();
+    chip('Files').click();
+    await settle();
+    expect(separators()).toBe(2);
+    const reset = [...target.querySelectorAll('button')].find(
+      (b) => b.getAttribute('aria-label') === 'Reset layout'
+    );
+    expect(reset).toBeTruthy();
+    reset.click();
     await settle();
     expect(separators()).toBe(2);
     expect(fx.sftpListCalls.filter((c) => c.id === SSH.id).length).toBe(afterTab);
@@ -303,9 +310,9 @@ describe('MachineDetail files/terminal workspace', () => {
       .find((b) => b.textContent.includes('Terminal'))
       .click();
     await settle();
-    const labels = [...target.querySelectorAll('button')].map((b) => b.textContent);
-    expect(labels.some((x) => x.includes('Hide files'))).toBe(true);
-    expect(labels.some((x) => x.includes('Hide resources'))).toBe(false);
+    const chips = [...target.querySelectorAll('button[aria-pressed]')].map((b) => b.textContent);
+    expect(chips.some((x) => x.includes('Files'))).toBe(true);
+    expect(chips.some((x) => x.includes('Resources'))).toBe(false);
 
     await unmount(app);
     app = null;
@@ -317,9 +324,11 @@ describe('MachineDetail files/terminal workspace', () => {
       .find((b) => b.textContent.includes('Terminal'))
       .click();
     await settle();
-    const telnetLabels = [...target.querySelectorAll('button')].map((b) => b.textContent);
-    expect(telnetLabels.some((x) => x.includes('Hide files'))).toBe(false);
-    expect(telnetLabels.some((x) => x.includes('Hide resources'))).toBe(false);
+    const telnetChips = [...target.querySelectorAll('button[aria-pressed]')].map(
+      (b) => b.textContent
+    );
+    expect(telnetChips.some((x) => x.includes('Files'))).toBe(false);
+    expect(telnetChips.some((x) => x.includes('Resources'))).toBe(false);
     expect(target.querySelectorAll('[role="separator"]').length).toBe(0);
   }, 30000);
 });

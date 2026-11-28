@@ -1,18 +1,21 @@
 <script>
   /**
-   * TerminalWorkspace — the terminal tab laid out like an editor: the file
-   * browser on the left, the shell top-right and the resource panel below it.
+   * TerminalWorkspace — the terminal tab as one editor-style workspace: the
+   * file browser on the left, the shell top-right and the resource strip
+   * below it, all inside a single chrome instead of three stacked cards.
    *
    * The shell is the persistent pane: it owns the WebSocket and the
    * scrollback, so it never unmounts while this tab is alive. Files and
-   * Resources are opt-in surfaces that come and go around it, and the sizes
-   * the operator drags are remembered per browser.
+   * Resources are opt-in panes that come and go around it from the workspace
+   * bar (or from their own header), and the sizes the operator drags are
+   * remembered per browser.
    */
   import { onDestroy } from 'svelte';
   import { t } from '$lib/i18n.svelte.js';
   import { safeStorage } from '$lib/utils/storage.js';
   import {
     TERMINAL_LAYOUT_KEY,
+    DEFAULT_PCT,
     FILES_MIN,
     FILES_MAX,
     RES_MIN,
@@ -21,8 +24,7 @@
     parseTerminalLayout,
     serializeTerminalLayout,
   } from '$lib/utils/terminalLayout.js';
-  import { Button } from '$lib/components/ui/button';
-  import { Activity, FolderTree } from '@lucide/svelte';
+  import { Activity, FolderTree, PanelLeftClose, RotateCcw } from '@lucide/svelte';
   import SftpBrowser from '$lib/components/machine/SftpBrowser.svelte';
   import MachineMonitor from '$lib/components/machine/MachineMonitor.svelte';
   import TerminalPanel from '$lib/components/TerminalPanel.svelte';
@@ -64,6 +66,16 @@
 
   function toggleResources() {
     resourcesOpen = !resourcesOpen;
+    save();
+  }
+
+  // Back to the shipped layout: both panes open on an even split. Percentages
+  // only, so a window too narrow for the floor is clamped on render anyway.
+  function resetLayout() {
+    filesOpen = true;
+    resourcesOpen = true;
+    filesPct = DEFAULT_PCT;
+    resourcesPct = DEFAULT_PCT;
     save();
   }
 
@@ -179,37 +191,91 @@
   onDestroy(stopDrag);
 </script>
 
-<div class="flex w-full flex-col gap-2">
+<div class="workspace-shell flex flex-col overflow-hidden rounded-xl border border-border bg-card">
+  <!-- Workspace bar: the pane switches and the layout reset live together, so
+       the panes below read as views of one component rather than cards. A
+       machine with neither pane (telnet, serial) keeps the shell to itself:
+       an empty chrome line would only take height from the terminal. -->
   {#if canBrowseFiles || canMonitor}
-    <div class="flex flex-wrap items-center justify-end gap-2">
-      {#if canBrowseFiles}
-        <Button size="xs" variant="outline" onclick={toggleFiles} aria-expanded={filesOpen}>
-          <FolderTree class="w-3.5 h-3.5 mr-1.5" />
-          {filesOpen ? t('machines.hideFiles') : t('machines.showFiles')}
-        </Button>
-      {/if}
-      {#if canMonitor}
-        <Button size="xs" variant="outline" onclick={toggleResources} aria-expanded={resourcesOpen}>
-          <Activity class="w-3.5 h-3.5 mr-1.5" />
-          {resourcesOpen ? t('machines.hideResources') : t('machines.showResources')}
-        </Button>
-      {/if}
+    <div
+      class="workspace-bar flex h-9 shrink-0 items-center justify-between gap-2 border-b border-border px-2"
+    >
+      <div class="flex items-center gap-1">
+        {#if canBrowseFiles}
+          <button
+            type="button"
+            class="inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[11px] font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none {filesOpen
+              ? 'bg-accent/15 text-foreground'
+              : 'text-muted-foreground hover:bg-muted/70 hover:text-foreground'}"
+            aria-pressed={filesOpen}
+            title={filesOpen ? t('machines.hideFiles') : t('machines.showFiles')}
+            onclick={toggleFiles}
+          >
+            <FolderTree class="h-3.5 w-3.5" />
+            {t('machines.sftp')}
+          </button>
+        {/if}
+        {#if canMonitor}
+          <button
+            type="button"
+            class="inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[11px] font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none {resourcesOpen
+              ? 'bg-accent/15 text-foreground'
+              : 'text-muted-foreground hover:bg-muted/70 hover:text-foreground'}"
+            aria-pressed={resourcesOpen}
+            title={resourcesOpen ? t('machines.hideResources') : t('machines.showResources')}
+            onclick={toggleResources}
+          >
+            <Activity class="h-3.5 w-3.5" />
+            {t('machines.monitor')}
+          </button>
+        {/if}
+      </div>
+
+      <button
+        type="button"
+        class="inline-flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted/70 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+        title={t('machines.resetLayout')}
+        aria-label={t('machines.resetLayout')}
+        onclick={resetLayout}
+      >
+        <RotateCcw class="h-3.5 w-3.5" />
+      </button>
     </div>
   {/if}
 
-  <div class="terminal-layout">
+  <div class="workspace-body flex min-h-0 min-w-0 flex-1 flex-col lg:flex-row">
     {#if showFilesPane}
-      <div class="files-pane" style="--files-basis: {filesPct}%">
-        {#if active}
-          <SftpBrowser {machineId} height="100%" compact />
-        {/if}
-      </div>
+      <aside class="files-pane flex flex-col" style="--files-basis: {filesPct}%">
+        <div
+          class="flex h-8 shrink-0 items-center justify-between gap-2 border-b border-border px-2"
+        >
+          <span class="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
+            <FolderTree class="h-3.5 w-3.5" />
+            {t('machines.sftp')}
+          </span>
+          <button
+            type="button"
+            class="inline-flex h-6 w-6 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted/70 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+            title={t('machines.hideFiles')}
+            aria-label={t('machines.hideFiles')}
+            onclick={toggleFiles}
+          >
+            <PanelLeftClose class="h-3.5 w-3.5" />
+          </button>
+        </div>
+        <div class="min-h-0 flex-1">
+          {#if active}
+            <SftpBrowser {machineId} height="100%" compact />
+          {/if}
+        </div>
+      </aside>
+
       <!-- A focusable window splitter is the ARIA pattern for a resizable
            pane; the compiler only knows the non-interactive role. -->
       <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
       <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
       <div
-        class="v-handle shrink-0 cursor-col-resize self-stretch rounded-full bg-border/60 transition-colors hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+        class="v-handle group/sep relative w-1.5 shrink-0 cursor-col-resize self-stretch focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
         role="separator"
         aria-orientation="vertical"
         aria-label={t('machines.resizeFiles')}
@@ -220,19 +286,30 @@
         tabindex="0"
         onpointerdown={onFilesHandleDown}
         onkeydown={onFilesHandleKey}
-      ></div>
+      >
+        <span
+          class="pointer-events-none absolute inset-y-0 left-1/2 w-px -translate-x-1/2 bg-border/60 transition-colors group-hover/sep:bg-accent group-focus-visible/sep:bg-accent"
+        ></span>
+      </div>
     {/if}
 
     <div class="right-col">
       <div class="terminal-pane">
-        <TerminalPanel {mode} {machineId} {machineProtocol} height="100%" minHeight="260px" />
+        <TerminalPanel
+          {mode}
+          {machineId}
+          {machineProtocol}
+          height="100%"
+          minHeight="260px"
+          embedded
+        />
       </div>
 
       {#if showResourcesPane}
         <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
         <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
         <div
-          class="h-handle shrink-0 cursor-row-resize self-stretch rounded-full bg-border/60 transition-colors hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+          class="h-handle group/sep relative h-1.5 shrink-0 cursor-row-resize self-stretch focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
           role="separator"
           aria-orientation="horizontal"
           aria-label={t('machines.resizeResources')}
@@ -243,24 +320,27 @@
           tabindex="0"
           onpointerdown={onResourcesHandleDown}
           onkeydown={onResourcesHandleKey}
-        ></div>
-        <div class="resources-pane" style="--resources-basis: {resourcesPct}%">
+        >
+          <span
+            class="pointer-events-none absolute inset-x-0 top-1/2 h-px -translate-y-1/2 bg-border/60 transition-colors group-hover/sep:bg-accent group-focus-visible/sep:bg-accent"
+          ></span>
+        </div>
+        <section class="resources-pane flex flex-col" style="--resources-basis: {resourcesPct}%">
           {#if active}
-            <div class="h-full min-h-0">
-              <MachineMonitor {machineId} {active} />
+            <div class="flex min-h-0 flex-1 flex-col">
+              <MachineMonitor {machineId} {active} onclose={toggleResources} />
             </div>
           {/if}
-        </div>
+        </section>
       {/if}
     </div>
   </div>
 </div>
 
 <style>
-  .terminal-layout {
-    display: flex;
-    width: 100%;
-    min-width: 0;
+  /* The shell is the only element with a height: the panes fill what is left
+     after the bar, so the terminal canvas keeps a definite size to measure. */
+  .workspace-shell {
     height: calc(100vh - 340px);
     min-height: 420px;
   }
@@ -269,7 +349,6 @@
      The min() repeats the drag floors in CSS, so a percentage restored from
      a taller window cannot squeeze the pane below them either. */
   .files-pane {
-    display: grid;
     flex: 0 0 min(var(--files-basis, 32%), calc(100% - 326px));
     min-width: 0;
     min-height: 0;
@@ -291,34 +370,32 @@
   }
 
   .resources-pane {
-    display: grid;
     flex: 0 0 min(var(--resources-basis, 32%), calc(100% - 266px));
     min-height: 0;
   }
 
-  .v-handle {
-    width: 6px;
-    touch-action: none;
-  }
-
+  /* A 1px rule inside a 6px grab area: the line is what the eye sees, the
+     strip is what the pointer hits. */
+  .v-handle,
   .h-handle {
-    height: 6px;
     touch-action: none;
   }
 
   /* Below lg the panes stack at fixed heights and the split goes away:
      there is no width to trade between files and the shell. */
   @media (max-width: 1023px) {
-    .terminal-layout {
-      flex-direction: column;
+    .workspace-shell {
       height: auto;
       min-height: 0;
+    }
+
+    .workspace-body {
       gap: 0.5rem;
     }
 
     .files-pane {
-      flex: 0 0 16rem;
-      height: 16rem;
+      flex: 0 0 18rem;
+      height: 18rem;
     }
 
     .terminal-pane {
