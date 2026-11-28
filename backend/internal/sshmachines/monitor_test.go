@@ -8,6 +8,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"golang.org/x/crypto/ssh"
 )
 
 const sampleOutput = `@@load
@@ -291,5 +293,183 @@ func TestParseMetricsDiskFallbackWithoutRoot(t *testing.T) {
 	}
 	if m.DiskUsedPct != 25 || len(m.Disks) != 1 || m.Disks[0].Mount != "/srv" {
 		t.Fatalf("unexpected: %+v", m)
+	}
+}
+
+// The panel lists the mount that needs attention first and drops the mostly
+// empty ones; "/" stays even when it is nearly empty because it is the
+// headline number.
+func TestParseDisksSortsByUsageAndHidesEmpty(t *testing.T) {
+	disks := parseDisks([]string{
+		"Filesystem 1024-blocks Used Available Capacity Mounted on",
+		"/dev/sda1 1000 400 600 40% /",
+		"/dev/sdb1 1000 900 100 90% /data",
+		"/dev/sdc1 1000 4 996 0% /boot",
+		"tmpfs 1000 10 990 1% /run",
+	})
+	if len(disks) != 2 {
+		t.Fatalf("disks = %+v, want /data and / only", disks)
+	}
+	if disks[0].Mount != "/data" || disks[0].UsedPct != 90 {
+		t.Errorf("first disk = %+v, want the fullest mount", disks[0])
+	}
+	if disks[1].Mount != "/" {
+		t.Errorf("second disk = %+v, want /", disks[1])
+	}
+}
+
+// A host with more full mounts than the cap must still report "/": the disk
+// card reads it, and dropping it would make the panel contradict itself.
+func TestParseDisksKeepsRootUnderCap(t *testing.T) {
+	lines := []string{"Filesystem 1024-blocks Used Available Capacity Mounted on"}
+	lines = append(lines, "/dev/root 1000 2 998 0% /")
+	for i := 0; i < maxDisks+5; i++ {
+		lines = append(lines, "/dev/data"+strconv.Itoa(i)+" 1000 900 100 90% /data"+strconv.Itoa(i))
+	}
+	disks := parseDisks(lines)
+	if len(disks) != maxDisks {
+		t.Fatalf("disks = %d, want %d", len(disks), maxDisks)
+	}
+	found := false
+	for _, d := range disks {
+		if d.Mount == "/" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("root dropped by the cap: %+v", disks)
+	}
+}
+
+// The live TTL source is read per sample, so a Settings change applies without
+// a restart.
+func TestMonitorTTLSource(t *testing.T) {
+	mon := NewMonitor()
+	var calls int
+	mon.SetRunner(func(ctx context.Context, m *Machine, sec MachineSecret, script string) (string, error) {
+		calls++
+		return sampleOutput, nil
+	})
+	ttl := time.Hour
+	mon.SetTTLSource(func() time.Duration { return ttl })
+	m := mkMachine("m1", ProtocolSSH)
+	if _, err := mon.Sample(context.Background(), m, MachineSecret{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mon.Sample(context.Background(), m, MachineSecret{}); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatalf("calls = %d, want 1 inside the TTL", calls)
+	}
+	ttl = time.Nanosecond
+	if _, err := mon.Sample(context.Background(), m, MachineSecret{}); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2 {
+		t.Fatalf("calls = %d, want 2 after the TTL source shortened to zero", calls)
+	}
+
+	// A source that answers zero/negative (a hand-edited settings file or a
+	// wiring bug) must fall back to the static window, not disable the cache.
+	mon.SetTTL(time.Hour)
+	for _, bad := range []time.Duration{0, -time.Second} {
+		ttl = bad
+		if _, err := mon.Sample(context.Background(), m, MachineSecret{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := calls
+	if _, err := mon.Sample(context.Background(), m, MachineSecret{}); err != nil {
+		t.Fatal(err)
+	}
+	if calls != before {
+		t.Fatalf("calls = %d after %d, want cached", calls, before)
+	}
+}
+
+// Used > total (btrfs, thin volumes) used to leave UsedPct at 0, which the
+// under-1% filter then hid: a full filesystem disappeared from the panel.
+func TestParseDisksClampsOverfullFilesystem(t *testing.T) {
+	disks := parseDisks([]string{
+		"Filesystem 1024-blocks Used Available Capacity Mounted on",
+		"/dev/sdb1 1000 1200 0 120% /data",
+	})
+	if len(disks) != 1 || disks[0].Mount != "/data" {
+		t.Fatalf("disks = %+v, want /data", disks)
+	}
+	if disks[0].UsedPct != 100 {
+		t.Fatalf("UsedPct = %v, want 100", disks[0].UsedPct)
+	}
+}
+
+// stubSessions drives the monitor/pool classification without an sshd.
+type stubSessions struct {
+	acquireErr error
+	dropped    []string
+}
+
+func (s *stubSessions) AcquireSSH(string, time.Duration) (*ssh.Client, func(), error) {
+	return nil, nil, s.acquireErr
+}
+
+func (s *stubSessions) DropIdle(id string) { s.dropped = append(s.dropped, id) }
+
+// A dial/full-connection failure is the real answer: it must not fall through
+// to a second dial that doubles the wait before the UI sees the error.
+func TestMonitorReturnsPoolErrorWithoutFallback(t *testing.T) {
+	mon := NewMonitor()
+	sentinel := errors.New("no route to host")
+	stub := &stubSessions{acquireErr: sentinel}
+	mon.SetSessions(stub)
+	m := &Machine{ID: "m1", Protocol: ProtocolSSH, Host: "127.0.0.1", Port: 1, User: "u"}
+	if _, err := mon.Sample(context.Background(), m, MachineSecret{}); !errors.Is(err, sentinel) {
+		t.Fatalf("err = %v, want the pool error", err)
+	}
+	if len(stub.dropped) != 0 {
+		t.Fatalf("dropped = %v, want no eviction", stub.dropped)
+	}
+}
+
+// A host without an SFTP subsystem falls back to a plain dial and remembers
+// the refusal, so later polls do not pay two handshakes each time.
+func TestMonitorMarksMissingSFTPAndFallsBack(t *testing.T) {
+	mon := NewMonitor()
+	stub := &stubSessions{acquireErr: &SFTPSubsystemError{Err: errors.New("subsystem disabled"), Machine: "m1"}}
+	mon.SetSessions(stub)
+	m := &Machine{ID: "m1", Protocol: ProtocolSSH, Host: "127.0.0.1", Port: 1, User: "u"}
+	if _, err := mon.Sample(context.Background(), m, MachineSecret{}); err == nil {
+		t.Fatal("expected the fallback dial to fail")
+	}
+	if !mon.sftpMissing("m1") {
+		t.Fatal("the missing-SFTP mark was not recorded")
+	}
+	// The next sample skips the pool entirely: the stub would still answer
+	// with the same error, and the mark makes it irrelevant.
+	if _, err := mon.Sample(context.Background(), m, MachineSecret{}); err == nil {
+		t.Fatal("expected the fallback dial to fail again")
+	}
+}
+
+// A reaped entry between Get and the lease is not "no SSH transport": it is a
+// race to retry with a fresh dial.
+func TestMonitorRetriesReapedPoolEntry(t *testing.T) {
+	mon := NewMonitor()
+	mon.SetSessions(&stubSessions{acquireErr: errSessionClosed})
+	m := &Machine{ID: "m1", Protocol: ProtocolSSH, Host: "127.0.0.1", Port: 1, User: "u"}
+	if _, err := mon.Sample(context.Background(), m, MachineSecret{}); errors.Is(err, errSessionClosed) {
+		t.Fatal("the reaped-entry error leaked instead of falling back to a dial")
+	}
+}
+
+// A rootless chroot whose only filesystem is nearly empty still reports it:
+// filtering every row would leave the panel blank.
+func TestParseDisksKeepsOnlyMountWhenAllAreSmall(t *testing.T) {
+	disks := parseDisks([]string{
+		"Filesystem 1024-blocks Used Available Capacity Mounted on",
+		"/dev/vdb1 1000 2 998 0% /srv",
+	})
+	if len(disks) != 1 || disks[0].Mount != "/srv" {
+		t.Fatalf("disks = %+v, want /srv", disks)
 	}
 }

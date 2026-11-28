@@ -360,6 +360,16 @@ The first connection to an SSH host shows its key fingerprint and does nothing
 else until you confirm it. A later change of key is an error, not a prompt —
 check the fingerprint out-of-band before pinning again.
 
+SSH machines also have a **Resources** tab: CPU, load, memory, the root
+filesystem and uptime, sampled over the same SSH connection the file browser
+uses (no agent, no extra port). The mounts list shows the real filesystems
+fullest first, hides the ones under 1 % used (except `/`) and stops at 24; the
+headline disk card always reports `/`. Samples are cached server-side — the
+window is **Settings → Machines → Resource sample cache** (2–300 s, 5 s by
+default) — and the panel's own refresh interval (2/5/10/30 s) is chosen at the
+bottom of the tab. In the terminal tab, **Show files** opens the file browser
+beside the shell; both views share one listing and one selection.
+
 The built-in **Local** machine can also store an account and a password, from
 its **Settings** tab (admin only): with both stored, the host terminal signs
 itself in — it types the password once at the login prompt and, if the host

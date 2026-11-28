@@ -51,7 +51,9 @@ cpu  10 0 10 80 0 0 0 0 0 0
 MemTotal:       2000 kB
 MemAvailable:    500 kB
 @@disk
+Filesystem 1024-blocks Used Available Capacity Mounted on
 /dev/vda1 10000 2500 7500 25% /
+/dev/vdb1 1000 900 100 90% /data
 @@up
 3600.00 7200.00
 @@ncpu
@@ -80,6 +82,26 @@ func TestMachineMetricsReturnsSample(t *testing.T) {
 	}
 	if got.CPUPercent != 50 || got.MemUsedPct != 75 || got.DiskUsedPct != 25 || got.CPUs != 2 {
 		t.Fatalf("unexpected metrics: %+v", got)
+	}
+	// The disks array is the public contract the Resources tab renders
+	// (mount/used_percent/used_bytes/total_bytes). Assert the wire keys, not
+	// the same Go struct the handler encoded.
+	if len(got.Disks) != 2 || got.Disks[0].Mount != "/data" {
+		t.Fatalf("disks = %+v, want /data first then /", got.Disks)
+	}
+	var wire struct {
+		Disks []map[string]any `json:"disks"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &wire); err != nil {
+		t.Fatal(err)
+	}
+	if len(wire.Disks) != 2 {
+		t.Fatalf("wire disks = %+v", wire.Disks)
+	}
+	for _, key := range []string{"filesystem", "mount", "total_bytes", "used_bytes", "used_percent"} {
+		if _, ok := wire.Disks[0][key]; !ok {
+			t.Errorf("disk JSON is missing %q: %+v", key, wire.Disks[0])
+		}
 	}
 	if *calls != 1 {
 		t.Fatalf("runner calls = %d, want 1", *calls)

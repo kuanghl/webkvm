@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/crypto/ssh"
 )
 
 // Resource monitoring for SSH machines.
@@ -20,8 +22,9 @@ import (
 // metric.
 //
 // The sample is cached for a few seconds and single-flighted per machine: the
-// UI may poll it from several tabs, and each sample costs a full SSH handshake
-// plus ~300 ms of wall clock (the CPU delta needs two /proc/stat reads).
+// UI may poll it from several tabs, and each sample costs one channel on the
+// pooled SSH transport plus ~300 ms of wall clock (the CPU delta needs two
+// /proc/stat reads). Only a host with no pool (or a dead one) pays a dial.
 
 // ErrMetricsUnsupported is returned for machines that have no metric source
 // (telnet, serial, the built-in host card, which has its own host monitor).
@@ -50,7 +53,8 @@ type Metrics struct {
 	MemAvailKB uint64    `json:"mem_available_kb"`
 	MemUsedPct float64   `json:"mem_used_percent"`
 	// Disk is the filesystem holding "/" (the dashboard's headline number);
-	// Disks carries every real mount so a data volume filling up does not go
+	// Disks carries the real mounts worth showing (fullest first, under 1 %
+	// hidden except "/", capped) so a data volume filling up does not go
 	// unnoticed.
 	DiskTotalBytes uint64      `json:"disk_total_bytes"`
 	DiskUsedBytes  uint64      `json:"disk_used_bytes"`
@@ -78,14 +82,36 @@ echo '@@cpu2'; head -1 /proc/stat
 // is a field so unit tests exercise parsing/caching without a live host.
 type execRunner func(ctx context.Context, m *Machine, sec MachineSecret, script string) (string, error)
 
+// sshSessionSource is the part of the SFTP registry the monitor needs: the
+// pooled SSH transport and a way to drop it only when it is dead and idle.
+type sshSessionSource interface {
+	AcquireSSH(machineID string, timeout time.Duration) (*ssh.Client, func(), error)
+	DropIdle(machineID string)
+}
+
+// sampleTimeout bounds one sample from the leader's perspective. The request
+// that triggered it may be abandoned (the tab navigated away) and a wedged
+// `df` on a hung NFS mount must not pin a pooled channel forever.
+const sampleTimeout = 15 * time.Second
+
+// noSFTPTTL remembers a host that speaks SSH but has no SFTP subsystem: the
+// pooled session cannot be established, so sampling falls back to a plain
+// dial. Retrying the pool on every poll would pay two handshakes each time.
+const noSFTPTTL = 10 * time.Minute
+
 // Monitor samples and caches remote resource usage.
 type Monitor struct {
-	ttl time.Duration
-	run execRunner
+	// ttl is the fallback cache window; ttlSource, when set, is read on every
+	// sample so the Settings page can change it without a restart.
+	ttl       time.Duration
+	ttlSource func() time.Duration
+	run       execRunner
+	sessions  sshSessionSource
 
 	mu       sync.Mutex
 	cache    map[string]cachedSample
 	inflight map[string]*sampleCall
+	noSFTP   map[string]time.Time
 }
 
 type cachedSample struct {
@@ -103,9 +129,9 @@ type sampleCall struct {
 func NewMonitor() *Monitor {
 	return &Monitor{
 		ttl:      5 * time.Second,
-		run:      defaultExecRunner,
 		cache:    map[string]cachedSample{},
 		inflight: map[string]*sampleCall{},
+		noSFTP:   map[string]time.Time{},
 	}
 }
 
@@ -116,18 +142,75 @@ func (m *Monitor) SetRunner(fn execRunner) {
 	}
 }
 
-// SetTTL changes the cache window (tests).
+// SetTTL changes the fallback cache window (tests, and the initial value when
+// no live source is wired).
 func (m *Monitor) SetTTL(d time.Duration) {
 	if d > 0 {
 		m.ttl = d
 	}
 }
 
-// Invalidate drops the cached sample of one machine (the UI uses it after a
-// successful "test" run, so the next poll reflects the re-connected host).
+// SetTTLSource wires the live cache window, read on every sample. The Settings
+// page writes the backing key, so an operator can trade freshness for SSH load
+// without restarting the service.
+func (m *Monitor) SetTTLSource(fn func() time.Duration) {
+	if fn != nil {
+		m.ttlSource = fn
+	}
+}
+
+// SetSessions lets samples reuse the pooled SSH transport instead of dialing a
+// fresh connection every poll. Nil keeps the historical dial-per-sample path.
+func (m *Monitor) SetSessions(src sshSessionSource) {
+	m.sessions = src
+}
+
+// cacheTTL reads the live window, falling back to the static one when the
+// source is missing or answers nonsense.
+func (m *Monitor) cacheTTL() time.Duration {
+	if m.ttlSource != nil {
+		if d := m.ttlSource(); d > 0 {
+			return d
+		}
+	}
+	return m.ttl
+}
+
+// Invalidate drops every cached fact about one machine: the sample and the
+// "no SFTP subsystem" mark. The API calls it after an edit, a re-pin or a
+// successful test, so the next poll reflects the reconnected host.
 func (m *Monitor) Invalidate(id string) {
 	m.mu.Lock()
 	delete(m.cache, id)
+	delete(m.noSFTP, id)
+	m.mu.Unlock()
+}
+
+// Peek returns a fresh cached sample without touching credentials or the
+// network. The metrics handler uses it so a cache hit does not re-read and
+// unmarshal the whole secrets file (GetSecret) before Sample can answer.
+func (m *Monitor) Peek(id string) (Metrics, bool) {
+	ttl := m.cacheTTL()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c, ok := m.cache[id]
+	if !ok || time.Since(c.at) >= ttl {
+		return Metrics{}, false
+	}
+	return c.metrics, true
+}
+
+// sftpMissing reports whether the machine recently refused an SFTP subsystem.
+func (m *Monitor) sftpMissing(id string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	at, ok := m.noSFTP[id]
+	return ok && time.Since(at) < noSFTPTTL
+}
+
+func (m *Monitor) markSFTPMissing(id string) {
+	m.mu.Lock()
+	m.noSFTP[id] = time.Now()
 	m.mu.Unlock()
 }
 
@@ -142,8 +225,9 @@ func (m *Monitor) Sample(ctx context.Context, machine *Machine, sec MachineSecre
 	}
 	id := machine.ID
 
+	ttl := m.cacheTTL()
 	m.mu.Lock()
-	if c, ok := m.cache[id]; ok && time.Since(c.at) < m.ttl {
+	if c, ok := m.cache[id]; ok && time.Since(c.at) < ttl {
 		m.mu.Unlock()
 		return c.metrics, nil
 	}
@@ -160,31 +244,107 @@ func (m *Monitor) Sample(ctx context.Context, machine *Machine, sec MachineSecre
 	m.inflight[id] = call
 	m.mu.Unlock()
 
-	metrics, err := m.collect(ctx, machine, sec)
+	// The leader's request must not own shared work: if that tab navigates
+	// away, every caller that joined the in-flight sample would receive a
+	// cancellation for a machine that is perfectly healthy. Run it on a
+	// detached context with its own deadline, and always clear the in-flight
+	// slot (a panic must not leave every future poll blocking on it).
+	sampleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sampleTimeout)
+	defer cancel()
 
-	m.mu.Lock()
-	call.metrics, call.err = metrics, err
-	delete(m.inflight, id)
-	if err == nil {
-		m.cache[id] = cachedSample{metrics: metrics, at: time.Now()}
-	}
-	m.mu.Unlock()
-	close(call.done)
+	var metrics Metrics
+	var err error
+	completed := false
+	defer func() {
+		m.mu.Lock()
+		if !completed {
+			err = errors.New("sample interrupted")
+		}
+		call.metrics, call.err = metrics, err
+		delete(m.inflight, id)
+		if call.err == nil {
+			m.cache[id] = cachedSample{metrics: metrics, at: time.Now()}
+		}
+		m.mu.Unlock()
+		close(call.done)
+	}()
+
+	metrics, err = m.collect(sampleCtx, machine, sec)
+	completed = true
 	return metrics, err
 }
 
 func (m *Monitor) collect(ctx context.Context, machine *Machine, sec MachineSecret) (Metrics, error) {
-	out, err := m.run(ctx, machine, sec, sampleScript)
+	out, err := m.exec(ctx, machine, sec, sampleScript)
 	if err != nil {
 		return Metrics{}, err
 	}
 	return parseMetrics(out)
 }
 
-// defaultExecRunner dials the machine (strict pinned host key) and runs the
-// script in one session. Cancelling the context closes the connection, which
-// is the only way to unblock a read on a wedged peer.
-func defaultExecRunner(ctx context.Context, machine *Machine, sec MachineSecret, script string) (string, error) {
+// exec runs the sample script. Tests replace the whole step through SetRunner;
+// production prefers the pooled transport, which is what the Files tab keeps
+// alive, and only dials when there is no pool or the pooled connection died.
+func (m *Monitor) exec(ctx context.Context, machine *Machine, sec MachineSecret, script string) (string, error) {
+	if m.run != nil {
+		return m.run(ctx, machine, sec, script)
+	}
+	if m.sessions != nil && !m.sftpMissing(machine.ID) {
+		if client, release, err := m.sessions.AcquireSSH(machine.ID, 10*time.Second); err == nil {
+			// release is idempotent: the defer covers a panic, the explicit
+			// call frees the lease before DropIdle decides whether the pooled
+			// transport may be closed.
+			defer release()
+			out, runErr := runOnClient(ctx, client, script)
+			release()
+			if runErr == nil {
+				return out, nil
+			}
+			var exitErr *ssh.ExitError
+			if errors.As(runErr, &exitErr) {
+				// The transport answered; the script itself failed. Retrying
+				// on a new connection would just fail again.
+				return "", fmt.Errorf("sample: %w", runErr)
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				// Our own deadline closed the channel. The pooled transport
+				// is healthy and may be carrying someone else's transfer.
+				return "", ctxErr
+			}
+			// A refused channel (server-side MaxSessions, typically because a
+			// transfer is using them) does not mean the transport is dead:
+			// dropping it would cut that transfer. Try a fresh connection
+			// below without evicting the shared one.
+			var openErr *sessionOpenError
+			if !errors.As(runErr, &openErr) {
+				// The pooled transport died since it was dialed (host reboot,
+				// network flap, idle reaper), or the command failed for a
+				// reason we cannot tell apart. Drop it only if nobody leases
+				// it: a cosmetic sample must never cut a running transfer.
+				m.sessions.DropIdle(machine.ID)
+			}
+		} else {
+			// A host can speak SSH without an SFTP subsystem. AcquireSSH needs
+			// SFTP to pool; metrics do not, so fall through to a plain dial —
+			// and remember the refusal so every later poll does not pay two
+			// handshakes. Any other error (unreachable, key changed, auth
+			// refused) is the real answer: re-dialing would only double the
+			// wait before the UI sees it.
+			var sftpErr *SFTPSubsystemError
+			if errors.As(err, &sftpErr) {
+				m.markSFTPMissing(machine.ID)
+			} else if !errors.Is(err, errSessionClosed) && !errors.Is(err, ErrNoSSHSession) {
+				return "", err
+			}
+		}
+	}
+	return dialAndRun(ctx, machine, sec, script)
+}
+
+// dialAndRun dials the machine (strict pinned host key) and runs the script in
+// one session. Cancelling the context closes the connection, which is the only
+// way to unblock a read on a wedged peer.
+func dialAndRun(ctx context.Context, machine *Machine, sec MachineSecret, script string) (string, error) {
 	client, err := Dial(machine, sec, 10*time.Second)
 	if err != nil {
 		return "", err
@@ -201,17 +361,43 @@ func defaultExecRunner(ctx context.Context, machine *Machine, sec MachineSecret,
 		}
 	}()
 
+	return runOnClient(ctx, client, script)
+}
+
+// sessionOpenError marks a channel that was never opened (MaxSessions, a
+// shutting-down server). The transport itself may still be healthy, so the
+// monitor must not evict it on this error.
+type sessionOpenError struct{ err error }
+
+func (e *sessionOpenError) Error() string { return "ssh session: " + e.err.Error() }
+func (e *sessionOpenError) Unwrap() error { return e.err }
+
+// runOnClient runs the script in a new channel on an existing transport.
+// Cancelling the context closes only this session: a pooled connection is
+// shared with the Files tab and must survive an abandoned sample.
+func runOnClient(ctx context.Context, client *ssh.Client, script string) (string, error) {
 	sess, err := client.NewSession()
 	if err != nil {
-		return "", fmt.Errorf("ssh session: %w", err)
+		return "", &sessionOpenError{err: err}
 	}
 	defer sess.Close()
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
+
+	stopped := make(chan struct{})
+	defer close(stopped)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = sess.Close()
+		case <-stopped:
+		}
+	}()
+
 	out, err := sess.CombinedOutput(script)
 	if err != nil {
-		return "", fmt.Errorf("sample: %w", err)
+		return "", err
 	}
 	return string(out), nil
 }
@@ -283,7 +469,7 @@ func parseMetrics(raw string) (Metrics, error) {
 
 	if disks := parseDisks(sections["disk"]); len(disks) > 0 {
 		metrics.Disks = disks
-		// Headline: the root filesystem when present, else the first real
+		// Headline: the root filesystem when present, else the fullest real
 		// mount (a chroot/container may not mount anything at "/").
 		root := disks[0]
 		for _, d := range disks {
@@ -342,12 +528,21 @@ var pseudoFS = map[string]bool{
 	"autofs": true, "binfmt_misc": true, "none": true, "udev": true, "shm": true,
 }
 
+// minDiskPct hides mounts that are effectively empty from the panel: a host
+// with a dozen bind mounts spends the whole list on 0 % noise and the volume
+// that is actually filling up scrolls away. "/" is never hidden — it is the
+// headline number.
+const minDiskPct = 1.0
+
 // parseDisks turns `df -P -k` output into one row per real mount, sorted by
-// mount point and capped. The header line is skipped by name, so a locale that
-// translates it only costs the first row (which then fails the numeric parse).
+// used percentage (fullest first) and capped. Mounts under minDiskPct are
+// dropped unless they are "/", and "/" is force-kept even when the cap would
+// otherwise evict it (which is why the last row can look out of order). The
+// header line is skipped by name, so a locale that translates it only costs
+// the first row (which then fails the numeric parse).
 func parseDisks(lines []string) []DiskUsage {
 	seen := map[string]bool{}
-	out := make([]DiskUsage, 0, len(lines))
+	all := make([]DiskUsage, 0, len(lines))
 	for _, line := range lines {
 		f := strings.Fields(line)
 		// Filesystem 1024-blocks Used Available Capacity Mounted-on
@@ -378,14 +573,58 @@ func parseDisks(lines []string) []DiskUsage {
 			TotalBytes: totalKB * 1024,
 			UsedBytes:  usedKB * 1024,
 		}
-		if usedKB <= totalKB {
-			d.UsedPct = round1(float64(usedKB) / float64(totalKB) * 100)
+		// df can report Used > 1024-blocks on btrfs and overprovisioned thin
+		// volumes. Leaving 0 would filter a full filesystem out of the list,
+		// so clamp to 100 instead.
+		d.UsedPct = round1(float64(usedKB) / float64(totalKB) * 100)
+		if d.UsedPct > 100 {
+			d.UsedPct = 100
 		}
-		out = append(out, d)
+		all = append(all, d)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Mount < out[j].Mount })
+
+	out := make([]DiskUsage, 0, len(all))
+	for _, d := range all {
+		if d.UsedPct >= minDiskPct || d.Mount == "/" {
+			out = append(out, d)
+		}
+	}
+	if len(out) == 0 {
+		// A rootless chroot whose only mount is nearly empty: reporting
+		// nothing is worse than reporting the one real filesystem.
+		out = all
+	}
+
+	// Fullest first: the mount that needs attention belongs at the top of a
+	// 24-row list, not after every /snap entry. Ties stay stable by path.
+	fullestFirst := func(i, j int) bool {
+		if out[i].UsedPct != out[j].UsedPct {
+			return out[i].UsedPct > out[j].UsedPct
+		}
+		return out[i].Mount < out[j].Mount
+	}
+	sort.Slice(out, fullestFirst)
 	if len(out) > maxDisks {
+		// The cap must not evict "/": the headline numbers and the disk card
+		// read the root mount, and hiding it behind 24 fuller volumes would
+		// make the panel contradict itself.
+		root := -1
+		for i, d := range out {
+			if d.Mount == "/" {
+				root = i
+				break
+			}
+		}
+		var rootDisk DiskUsage
+		keepRoot := root >= maxDisks
+		if keepRoot {
+			rootDisk = out[root]
+		}
 		out = out[:maxDisks]
+		if keepRoot {
+			out[maxDisks-1] = rootDisk
+			sort.Slice(out, fullestFirst)
+		}
 	}
 	return out
 }

@@ -47,3 +47,21 @@ export function pctLabel(value) {
   if (!Number.isFinite(v)) return 0;
   return Math.min(100, Math.max(0, Math.round(v)));
 }
+
+/** Refresh choices offered by the Resources tab, in milliseconds. */
+export const POLL_OPTIONS = [2000, 5000, 10000, 30000];
+
+export const DEFAULT_POLL_MS = 5000;
+
+/**
+ * parsePollMs turns a stored preference into one of POLL_OPTIONS. A missing
+ * key (Number(null) is 0), garbage ('abc') or a value this build no longer
+ * offers all fall back to 5 s instead of polling at zero or wildly often.
+ *
+ * @param {unknown} raw
+ * @returns {number}
+ */
+export function parsePollMs(raw) {
+  const ms = Number(raw);
+  return POLL_OPTIONS.includes(ms) ? ms : DEFAULT_POLL_MS;
+}

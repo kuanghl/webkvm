@@ -219,6 +219,7 @@ func (h *Handler) UpdateMachine(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	before, hadBefore := h.machines.Get(id)
 	machine, err := h.machines.Update(id, storeReq)
 	if err != nil {
 		if errors.Is(err, sshmachines.ErrNotFound) {
@@ -227,6 +228,21 @@ func (h *Handler) UpdateMachine(w http.ResponseWriter, r *http.Request) {
 		}
 		jsonErr(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	// The pooled session and the cached sample were taken with the OLD host,
+	// credentials or pin. Reusing them would keep a revoked password (or a
+	// re-pointed host) alive for as long as someone polls.
+	connChanged := !hadBefore || storeReq.Secret != nil ||
+		before.Host != machine.Host || before.Port != machine.Port ||
+		before.User != machine.User || before.AuthType != machine.AuthType ||
+		before.Protocol != machine.Protocol || before.HostKey != machine.HostKey
+	if connChanged {
+		if h.sftpSessions != nil {
+			h.sftpSessions.Close(id)
+		}
+		if h.machineModule != nil && h.machineModule.Monitor != nil {
+			h.machineModule.Monitor.Invalidate(id)
+		}
 	}
 	if h.audit != nil {
 		h.audit.Log(auditFor(r, "ssh_machine.update", "machine:"+id, map[string]interface{}{
@@ -256,6 +272,9 @@ func (h *Handler) DeleteMachine(w http.ResponseWriter, r *http.Request) {
 	// machine; both surfaces re-check the record once they are
 	// registered, so with this order one side always sees the other.
 	h.sftpSessions.Close(id)
+	if h.machineModule != nil && h.machineModule.Monitor != nil {
+		h.machineModule.Monitor.Invalidate(id)
+	}
 	if old, loaded := machineTerminalSessions.LoadAndDelete(id); loaded {
 		_ = old.(*websocket.Conn).Close()
 	}

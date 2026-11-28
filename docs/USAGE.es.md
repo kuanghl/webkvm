@@ -387,6 +387,17 @@ La primera conexión a un host SSH muestra la huella de su clave y no hace nada 
 hasta que la confirmes. Un cambio posterior de clave es un error, no un aviso:
 verifica la huella por otro canal antes de volver a fijarla.
 
+Las máquinas SSH tienen además una pestaña **Recursos**: CPU, carga, memoria, el
+sistema de ficheros raíz y tiempo encendido, muestreados por la misma conexión
+SSH que usa el explorador de archivos (sin agente ni puerto extra). La lista de
+montajes muestra los sistemas de ficheros reales de más a menos llenos, oculta
+los que están por debajo del 1 % (salvo `/`) y se corta en 24; la tarjeta
+principal siempre informa de `/`. Las muestras se cachean en el servidor —la
+ventana es **Ajustes → Máquinas → Caché de muestras de recursos** (2–300 s, 5 s por
+defecto)— y el intervalo de refresco del panel (2/5/10/30 s) se elige al pie de
+la pestaña. En la pestaña Terminal, **Ver archivos** abre el explorador al lado
+del shell; ambas vistas comparten un solo listado y una sola selección.
+
 La máquina **Local** integrada también puede guardar una cuenta y una
 contraseña, desde su pestaña **Settings** (solo admin): con ambas guardadas, la
 terminal del host inicia sesión sola —teclea la contraseña una vez en el prompt

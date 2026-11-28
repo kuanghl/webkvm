@@ -5,6 +5,10 @@ package api
 //
 // GET /api/ssh-machines/{id}/metrics   (console capability)
 //
+// The response is one sample (cpu_percent, load1/5/15, mem_*, disk_* for the
+// root filesystem, uptime_seconds) plus `disks`: every real mount worth
+// showing, fullest first, under 1 % hidden except "/", capped at 24.
+//
 // Scope rules mirror the rest of the machine plane:
 //   - the built-in host card is admin-only (gateHostCard answers 404 to anyone
 //     else, exactly like an id that does not exist);
@@ -16,6 +20,7 @@ package api
 
 import (
 	"errors"
+	"log/slog"
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
@@ -38,9 +43,18 @@ func (h *Handler) MachineMetrics(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusServiceUnavailable, "machine monitor not initialized")
 		return
 	}
+	// A cache hit needs neither credentials nor the network. Reading the
+	// secrets file here would unmarshal every machine's blob on every poll
+	// (once per tab and interval), which is exactly what the cache exists to
+	// avoid.
+	if metrics, ok := h.machineModule.Monitor.Peek(id); ok {
+		jsonResp(w, http.StatusOK, metrics)
+		return
+	}
 	secret, _, err := h.machines.GetSecret(id)
 	if err != nil {
-		jsonErr(w, http.StatusBadRequest, "machine has no usable credentials: "+err.Error())
+		slog.Warn("ssh_machine_credentials_unreadable", "machine", id, "err", err)
+		jsonErr(w, http.StatusBadRequest, "machine has no usable credentials")
 		return
 	}
 	metrics, err := h.machineModule.Monitor.Sample(r.Context(), machine, secret)

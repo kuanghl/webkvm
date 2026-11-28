@@ -29,6 +29,10 @@ type sftpSessionEntry struct {
 	// conn is the transport under the client: the SSH connection for a
 	// dialed machine, both ends of the pipe for the built-in host.
 	conn io.Closer
+	// ssh is the same connection typed, for callers that need another
+	// channel (the resource monitor runs a shell over it). nil for the
+	// built-in host card, which has no SSH transport.
+	ssh *ssh.Client
 	// lastUsed is written from Get/Touch/Acquire and read by the reaper.
 	// It used to be a plain int64 written by Touch after releasing r.mu,
 	// which is a data race the -race detector flags as soon as two
@@ -66,6 +70,12 @@ func NewSFTPSessionRegistry(store *Store) *SFTPSessionRegistry {
 // failures are returned as *HostKeyError so the API layer can turn them
 // into the re-pin flow.
 func (r *SFTPSessionRegistry) Get(machineID string) (*sftp.Client, error) {
+	return r.get(machineID, 15*time.Second)
+}
+
+// get is Get with an explicit dial deadline: AcquireSSH passes the monitor's
+// budget so a down host fails as fast as the plain sampling path always did.
+func (r *SFTPSessionRegistry) get(machineID string, timeout time.Duration) (*sftp.Client, error) {
 	r.mu.Lock()
 	if e, ok := r.sessions[machineID]; ok {
 		e.lastUsed.Store(time.Now().Unix())
@@ -81,7 +91,7 @@ func (r *SFTPSessionRegistry) Get(machineID string) (*sftp.Client, error) {
 	}
 	r.mu.Unlock()
 
-	client, closer, err := openSFTP(r.store, machineID)
+	client, closer, raw, err := openSFTP(r.store, machineID, timeout)
 	if err != nil {
 		return nil, err
 	}
@@ -96,16 +106,83 @@ func (r *SFTPSessionRegistry) Get(machineID string) (*sftp.Client, error) {
 		if live != nil {
 			r.mu.Unlock()
 			_ = client.Close()
+			// closer is the transport itself for a dialed machine (the same
+			// *ssh.Client raw points at) and both pipe ends for the host card.
 			_ = closer.Close()
 			existing.lastUsed.Store(time.Now().Unix())
 			return live, nil
 		}
 	}
-	e := &sftpSessionEntry{client: client, conn: closer}
+	e := &sftpSessionEntry{client: client, conn: closer, ssh: raw}
 	e.lastUsed.Store(time.Now().Unix())
 	r.sessions[machineID] = e
 	r.mu.Unlock()
 	return client, nil
+}
+
+// ErrNoSSHSession is returned for the built-in host card, which is an
+// in-process pipe and has no SSH transport to run a command over.
+var ErrNoSSHSession = errors.New("this machine has no ssh transport")
+
+// errSessionClosed is the Get/lease race: the entry was reaped between the
+// two lookups. The caller should simply dial again.
+var errSessionClosed = errors.New("session closed")
+
+// AcquireSSH hands out the pooled SSH transport with a lease, opening the
+// pooled session (dialing within timeout) when none exists. The caller must
+// NOT close the transport: the registry owns it and the idle reaper closes it.
+// release is idempotent and drops the lease that keeps the reaper off it.
+//
+// The monitor uses this so a poll reuses the connection the Files tab already
+// keeps open instead of paying a handshake every sample. A transport can die
+// or be reaped at any moment, so callers must treat a run error as "drop and
+// retry", which Drop exists for.
+func (r *SFTPSessionRegistry) AcquireSSH(machineID string, timeout time.Duration) (*ssh.Client, func(), error) {
+	// The built-in host card has no SSH transport. Answer before dialing:
+	// get() would open the in-process root-privileged SFTP pipe and pool it
+	// only to reject it afterwards.
+	if machineID == HostMachineID {
+		return nil, nil, ErrNoSSHSession
+	}
+	if _, err := r.get(machineID, timeout); err != nil {
+		return nil, nil, err
+	}
+	r.mu.Lock()
+	e, ok := r.sessions[machineID]
+	r.mu.Unlock()
+	if !ok {
+		return nil, nil, errSessionClosed
+	}
+	e.mu.Lock()
+	client := e.ssh
+	if client == nil {
+		e.mu.Unlock()
+		return nil, nil, ErrNoSSHSession
+	}
+	e.refs.Add(1)
+	e.lastUsed.Store(time.Now().Unix())
+	e.mu.Unlock()
+	var once sync.Once
+	return client, func() {
+		once.Do(func() {
+			e.refs.Add(-1)
+			e.lastUsed.Store(time.Now().Unix())
+		})
+	}, nil
+}
+
+// DropIdle closes a machine's pooled session only when no lease is held.
+// The monitor uses it after a sample fails: a dead transport should be
+// replaced, but a cosmetic sample must never cut a running transfer, which
+// holds a lease for exactly that reason.
+func (r *SFTPSessionRegistry) DropIdle(machineID string) {
+	r.mu.Lock()
+	e, ok := r.sessions[machineID]
+	r.mu.Unlock()
+	if !ok || e.refs.Load() != 0 {
+		return
+	}
+	r.closeEntry(machineID)
 }
 
 // Acquire hands out a machine's client together with a release func.
@@ -196,6 +273,10 @@ func (r *SFTPSessionRegistry) closeEntry(machineID string) {
 		_ = e.conn.Close()
 		e.conn = nil
 	}
+	// ssh is the same transport typed, so a caller that grabbed the entry
+	// just before closeEntry must see "no transport" instead of a closed
+	// client it would hand to a session.
+	e.ssh = nil
 	e.mu.Unlock()
 }
 
@@ -260,30 +341,31 @@ func (r *SFTPSessionRegistry) reapIdle() {
 // the built-in host card (see local_sftp.go). Authorization is not this
 // function's business — the API layer is the only caller that can tell
 // who asked, and it answers the host card to admins alone.
-func openSFTP(store *Store, machineID string) (*sftp.Client, io.Closer, error) {
+func openSFTP(store *Store, machineID string, timeout time.Duration) (*sftp.Client, io.Closer, *ssh.Client, error) {
 	if machineID == HostMachineID {
-		return dialLocalSFTP()
+		client, conn, err := dialLocalSFTP()
+		return client, conn, nil, err
 	}
 	machine, ok := store.Get(machineID)
 	if !ok {
-		return nil, nil, errors.New("machine not found")
+		return nil, nil, nil, errors.New("machine not found")
 	}
 	sec, _, err := store.GetSecret(machineID)
 	if err != nil {
-		return nil, nil, fmt.Errorf("read stored credentials: %w", err)
+		return nil, nil, nil, fmt.Errorf("read stored credentials: %w", err)
 	}
-	client, conn, err := dialSFTP(machine, sec)
+	client, conn, err := dialSFTP(machine, sec, timeout)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return client, conn, nil
+	return client, conn, conn, nil
 }
 
 // dialSFTP dials the machine (strict host key) and negotiates the SFTP
 // subsystem. Returns (client, conn); on subsystem failure both are
 // closed and a wrapped error is returned.
-func dialSFTP(m *Machine, sec MachineSecret) (*sftp.Client, *ssh.Client, error) {
-	conn, err := Dial(m, sec, 15*time.Second)
+func dialSFTP(m *Machine, sec MachineSecret, timeout time.Duration) (*sftp.Client, *ssh.Client, error) {
+	conn, err := Dial(m, sec, timeout)
 	if err != nil {
 		return nil, nil, err
 	}

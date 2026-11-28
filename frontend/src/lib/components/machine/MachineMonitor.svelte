@@ -2,10 +2,10 @@
   /**
    * MachineMonitor — remote resource usage for an SSH machine.
    *
-   * There is no agent: the backend samples /proc and df over the SSH transport
-   * (one ~300 ms round trip, cached 5 s server-side). This component polls the
-   * cached endpoint every 5 s, only while the tab is visible, and keeps the
-   * last few minutes as sparklines.
+   * There is no agent: the backend samples /proc and df over the pooled SSH
+   * transport (one ~300 ms round trip, cached server-side). This component
+   * polls the cached endpoint only while the tab is visible, at an interval
+   * the operator picks, and keeps the last 60 samples as sparklines.
    */
   import { onMount, onDestroy } from 'svelte';
   import { api } from '$lib/stores/auth.svelte.js';
@@ -13,48 +13,96 @@
   import Chart from '$lib/components/Chart.svelte';
   import Spinner from '$lib/components/Spinner.svelte';
   import { formatBytes } from '$lib/utils/format.js';
-  import { formatUptime, seriesPoints, pctLabel } from '$lib/utils/machineMetrics.js';
+  import { safeStorage } from '$lib/utils/storage.js';
+  import {
+    formatUptime,
+    seriesPoints,
+    pctLabel,
+    POLL_OPTIONS,
+    parsePollMs,
+  } from '$lib/utils/machineMetrics.js';
 
-  let { machineId = '' } = $props();
+  let { machineId = '', active = true } = $props();
 
-  const POLL_MS = 5000;
-  const HISTORY_CAP = 60; // 5 minutes at the poll rate
+  const POLL_KEY = 'webkvm.machines.poll.v1';
+  const HISTORY_CAP = 60;
+
+  function readPollMs() {
+    return parsePollMs(safeStorage.getItem(POLL_KEY));
+  }
 
   let metrics = $state(null);
   let error = $state('');
   let history = $state([]);
   let loading = $state(true);
+  let pollMs = $state(readPollMs());
   let timer = null;
   let destroyed = false;
+  // A slow host (dial + a wedged df) can outlive several ticks. Re-entering
+  // load() would stack requests that the browser then queues ahead of the
+  // rest of the page's API calls, so one poll is in flight at a time.
+  let busy = false;
 
   async function load() {
-    if (!machineId || destroyed) return;
+    if (!machineId || destroyed || busy || !active) return;
+    busy = true;
     try {
       const sample = await api.getMachineMetrics(machineId);
       if (destroyed) return;
       metrics = sample;
       error = '';
-      history = [...history, sample].slice(-HISTORY_CAP);
+      // Polling faster than the server TTL returns the same sampled_at
+      // again; pushing those duplicates would shrink the real time window
+      // the sparkline claims to cover.
+      if (history.at(-1)?.sampled_at !== sample.sampled_at) {
+        history = [...history, sample].slice(-HISTORY_CAP);
+      }
     } catch (e) {
       if (destroyed) return;
       error = e?.message || String(e);
     } finally {
+      busy = false;
       if (!destroyed) loading = false;
     }
   }
 
-  onMount(() => {
-    load();
+  function startTimer() {
+    if (timer) clearInterval(timer);
     timer = setInterval(() => {
       // A hidden tab costs nothing: the server has the cache for the next
       // visible poll anyway.
-      if (!document.hidden) load();
-    }, POLL_MS);
+      if (!destroyed && active && !document.hidden) load();
+    }, pollMs);
+  }
+
+  function setPoll(ms) {
+    if (!POLL_OPTIONS.includes(ms)) return;
+    pollMs = ms;
+    safeStorage.setItem(POLL_KEY, String(ms));
+    startTimer();
+  }
+
+  function onVisibilityChange() {
+    if (!document.hidden) load();
+  }
+
+  // The tab may stay mounted while another section is on screen (the host
+  // keeps its panes alive); sampling it would pay an SSH round trip for a
+  // card nobody is looking at. Load when it becomes active, including the
+  // first time.
+  $effect(() => {
+    if (active) load();
+  });
+
+  onMount(() => {
+    startTimer();
+    document.addEventListener('visibilitychange', onVisibilityChange);
   });
 
   onDestroy(() => {
     destroyed = true;
     if (timer) clearInterval(timer);
+    document.removeEventListener('visibilitychange', onVisibilityChange);
   });
 
   // The Disk card already shows "/", so the list earns its space only when
@@ -148,6 +196,7 @@
         </div>
         <ul class="max-h-56 divide-y divide-border overflow-y-auto">
           {#each mounts as disk (disk.mount)}
+            {@const pct = pctLabel(disk.used_percent)}
             <li class="flex items-center gap-3 px-4 py-2 text-xs">
               <div class="min-w-0 flex-1">
                 <div class="truncate font-mono text-foreground/90">{disk.mount}</div>
@@ -156,23 +205,35 @@
               <div class="hidden w-24 shrink-0 sm:block">
                 <div class="h-1.5 overflow-hidden rounded-full bg-muted">
                   <div
-                    class="h-full {pctLabel(disk.used_percent) >= 90 ? 'bg-destructive' : 'bg-accent'}"
-                    style="width:{pctLabel(disk.used_percent)}%"
+                    class="h-full {pct >= 90 ? 'bg-destructive' : 'bg-accent'}"
+                    style="width:{pct}%"
                   ></div>
                 </div>
               </div>
               <div class="w-32 shrink-0 text-right tabular-nums text-muted-foreground">
                 {formatBytes(disk.used_bytes ?? 0)} / {formatBytes(disk.total_bytes ?? 0)}
               </div>
-              <div class="w-10 shrink-0 text-right font-semibold tabular-nums">
-                {pctLabel(disk.used_percent)}%
-              </div>
+              <div class="w-10 shrink-0 text-right font-semibold tabular-nums">{pct}%</div>
             </li>
           {/each}
         </ul>
       </div>
     {/if}
 
-    <p class="text-[11px] text-muted-foreground">{t('machines.monHint')}</p>
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <p class="text-[11px] text-muted-foreground">{t('machines.monHint')}</p>
+      <label class="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+        {t('machines.monRefresh')}
+        <select
+          class="input h-7 py-0 text-[11px]"
+          value={pollMs}
+          onchange={(e) => setPoll(Number(e.currentTarget.value))}
+        >
+          {#each POLL_OPTIONS as ms (ms)}
+            <option value={ms}>{ms / 1000} s</option>
+          {/each}
+        </select>
+      </label>
+    </div>
   {/if}
 </div>

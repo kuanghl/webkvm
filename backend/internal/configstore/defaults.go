@@ -18,6 +18,8 @@ func DefaultSchema() Schema {
 	zero := 0.0
 	confirmWindowMin := 10.0
 	confirmWindowMax := 300.0
+	machinesTTLMin := 2.0
+	machinesTTLMax := 300.0
 	return Schema{Fields: []Field{
 		// --- Server ---------------------------------------------------------
 		{
@@ -287,6 +289,18 @@ func DefaultSchema() Schema {
 			Description: "Expose Prometheus / OpenMetrics scraping endpoints at /metrics and /api/metrics/prometheus. Applies immediately.",
 			Type:        FieldBool,
 			Default:     true,
+			HotReload:   true,
+		},
+		// --- Machines -------------------------------------------------------
+		{
+			Key:         "machines.metrics_ttl_seconds",
+			Section:     "Machines",
+			Label:       "Resource sample cache (seconds)",
+			Description: "How long the backend reuses one remote CPU/memory/disk sample before asking the machine again over SSH (2–300 s; default 5). Samples use the pooled SSH connection when one exists; a host without an SFTP subsystem dials per sample. Applies immediately.",
+			Type:        FieldInt,
+			Default:     5,
+			Min:         &machinesTTLMin,
+			Max:         &machinesTTLMax,
 			HotReload:   true,
 		},
 		{

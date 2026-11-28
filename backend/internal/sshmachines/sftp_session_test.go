@@ -1,9 +1,13 @@
 package sshmachines
 
 import (
+	"errors"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/pkg/sftp"
+	"golang.org/x/crypto/ssh"
 )
 
 // The lease-aware reaper is the riskiest new logic in the registry: a
@@ -112,5 +116,73 @@ func TestConcurrentTouchAndReapIsRaceFree(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+	r.Stop()
+}
+
+// AcquireSSH must hold a lease for the whole sample, exactly like the SFTP
+// Acquire path: the idle reaper has to leave a transport alone while a
+// command is running over it, and release must be idempotent.
+func TestAcquireSSHLeasesTransport(t *testing.T) {
+	r := pooledRegistry()
+	e := &sftpSessionEntry{client: &sftp.Client{}, ssh: &ssh.Client{}}
+	e.lastUsed.Store(time.Now().Unix())
+	r.sessions["m"] = e
+
+	client, release, err := r.AcquireSSH("m", time.Second)
+	if err != nil {
+		t.Fatalf("AcquireSSH: %v", err)
+	}
+	if client != e.ssh {
+		t.Fatalf("AcquireSSH returned a different transport")
+	}
+	if got := e.refs.Load(); got != 1 {
+		t.Fatalf("refs = %d, want 1", got)
+	}
+	release()
+	release() // idempotent
+	if got := e.refs.Load(); got != 0 {
+		t.Fatalf("refs after release = %d, want 0", got)
+	}
+	// The fixture has no real transport, so drop the record instead of
+	// letting closeEntry call Close on a zero-value client.
+	delete(r.sessions, "m")
+	r.Stop()
+}
+
+// The built-in host card has no SSH transport; the monitor must get a typed
+// "unsupported channel" answer instead of a nil client.
+func TestAcquireSSHRejectsMissingTransport(t *testing.T) {
+	r := pooledRegistry()
+	e := &sftpSessionEntry{client: &sftp.Client{}}
+	e.lastUsed.Store(time.Now().Unix())
+	r.sessions["host"] = e
+	if _, _, err := r.AcquireSSH("host", time.Second); !errors.Is(err, ErrNoSSHSession) {
+		t.Fatalf("err = %v, want ErrNoSSHSession", err)
+	}
+	if got := e.refs.Load(); got != 0 {
+		t.Fatalf("refs = %d, want no lease without a transport", got)
+	}
+	delete(r.sessions, "host")
+	r.Stop()
+}
+
+// DropIdle is the monitor's escape hatch: it replaces a dead sample transport
+// but never closes one a transfer is leasing.
+func TestDropIdleHonoursLeases(t *testing.T) {
+	r := pooledRegistry()
+	e := &sftpSessionEntry{}
+	e.lastUsed.Store(time.Now().Unix())
+	e.refs.Store(1)
+	r.sessions["m"] = e
+
+	r.DropIdle("m")
+	if r.sessions["m"] == nil {
+		t.Fatal("a leased session was dropped by the monitor")
+	}
+	e.refs.Store(0)
+	r.DropIdle("m")
+	if r.sessions["m"] != nil {
+		t.Fatal("an idle dead session survived DropIdle")
+	}
 	r.Stop()
 }

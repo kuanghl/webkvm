@@ -167,6 +167,25 @@ func newHandler(deps RouterDeps) *Handler {
 	h.machineModule = sshmachines.NewModule(h.machines, deps.Events, cfg.DataDir)
 	h.sftpSessions = h.machineModule.Sessions
 	h.transfers = h.machineModule.Transfers
+	// Samples reuse the pooled SSH transport the Files tab already keeps
+	// open. The server cache window is a hot-reload setting; the Resources
+	// tab picks its own poll interval independently, so polling faster than
+	// the TTL simply re-reads the cached sample.
+	h.machineModule.Monitor.SetSessions(h.machineModule.Sessions)
+	if deps.Settings != nil {
+		settings := deps.Settings
+		h.machineModule.Monitor.SetTTLSource(func() time.Duration {
+			seconds := settings.GetInt("machines.metrics_ttl_seconds")
+			// GetInt reads the file as-is; clamp here too so a hand-edited
+			// value cannot freeze the panel for days.
+			if seconds < 2 {
+				seconds = 5
+			} else if seconds > 300 {
+				seconds = 300
+			}
+			return time.Duration(seconds) * time.Second
+		})
+	}
 
 	// Wire the scheduled-upgrade callback now that the Handler exists.
 	if deps.HostScheduler != nil {

@@ -871,8 +871,9 @@ export const messages = {
       monUptime: 'Uptime',
       monSampled: 'Sampled at',
       monMounts: 'Mounts',
+      monRefresh: 'Refresh',
       monHint:
-        'Sampled over SSH from /proc and df (no agent). Cached for 5 seconds, refreshed every 5 seconds while this tab is visible.',
+        'Sampled over SSH from /proc and df (no agent), reusing the Files connection. Server-side caching absorbs extra polls; the interval only changes how often this tab asks. Mounts are listed fullest first, under 1 % are hidden (except /) and the list stops at 24.',
       settings: 'Settings',
       hostkeyNotPinnedTitle: 'New host — review the host key',
       hostkeyNotPinnedDesc:
@@ -2850,6 +2851,7 @@ export const messages = {
       field_branding_favicon: 'Favicon',
       field_metrics_prometheus_enabled: 'Enable Prometheus metrics',
       field_metrics_allow_unauthenticated: 'Allow unauthenticated scraping',
+      field_machines_metrics_ttl_seconds: 'Resource sample cache (seconds)',
       field_server_libvirt_start_delay_sec: 'Libvirt start delay (seconds)',
       field_incus_allowed_profiles: 'Incus profiles for non-admins',
       field_alerts_webhook_secret: 'Alertmanager Webhook Secret',
@@ -2862,6 +2864,7 @@ export const messages = {
       section_terminal: 'Terminal',
       section_branding: 'Branding',
       section_metrics: 'Metrics',
+      section_machines: 'Machines',
       section_containers: 'Containers',
       prometheusHelperTitle: 'Prometheus / OpenMetrics Scraper Configuration',
       prometheusHelperDesc:
@@ -7388,8 +7391,9 @@ export const messages = {
       monUptime: 'Actividad',
       monSampled: 'Muestreado a las',
       monMounts: 'Montajes',
+      monRefresh: 'Frecuencia',
       monHint:
-        'Muestreado por SSH desde /proc y df (sin agente). Se cachea 5 segundos y se refresca cada 5 segundos mientras esta pestaña está visible.',
+        'Muestreado por SSH desde /proc y df (sin agente), reutilizando la conexión de Archivos. La caché del servidor absorbe sondeos extra; el intervalo solo cambia cada cuánto pregunta esta pestaña. Los montajes van de más a menos llenos, se ocultan los de menos del 1 % (salvo /) y la lista se corta en 24.',
       settings: 'Ajustes',
       hostkeyNotPinnedTitle: 'Host nuevo — revisa la clave del host',
       hostkeyNotPinnedDesc:
@@ -9405,6 +9409,7 @@ export const messages = {
       field_branding_favicon: 'Favicon',
       field_metrics_prometheus_enabled: 'Habilitar métricas Prometheus',
       field_metrics_allow_unauthenticated: 'Permitir raspado no autenticado',
+      field_machines_metrics_ttl_seconds: 'Caché de muestras de recursos (segundos)',
       field_server_libvirt_start_delay_sec: 'Retardo de inicio de Libvirt (segundos)',
       field_incus_allowed_profiles: 'Perfiles Incus para no administradores',
       field_alerts_webhook_secret: 'Secreto de webhook de Alertmanager',
@@ -9417,6 +9422,7 @@ export const messages = {
       section_terminal: 'Terminal',
       section_branding: 'Marca',
       section_metrics: 'Métricas',
+      section_machines: 'Máquinas',
       section_containers: 'Contenedores',
       prometheusHelperTitle: 'Configuración de Scraping para Prometheus / OpenMetrics',
       prometheusHelperDesc:
@@ -14003,8 +14009,9 @@ export const messages = {
       monUptime: 'Activitat',
       monSampled: 'Mostrejat a les',
       monMounts: 'Muntatges',
+      monRefresh: 'Freqüència',
       monHint:
-        'Mostrejat per SSH des de /proc i df (sense agent). Es memoritza 5 segons i es refresca cada 5 segons mentre aquesta pestanya és visible.',
+        "Mostrejat per SSH des de /proc i df (sense agent), reutilitzant la connexió de Fitxers. La memòria cau del servidor absorbeix sondejos extra; l'interval només canvia cada quant pregunta aquesta pestanya. Els muntatges van de més a menys plens, s'amaguen els de menys de l'1 % (excepte /) i la llista es talla a 24.",
       settings: 'Configuració',
       hostkeyNotPinnedTitle: 'Host nou — revisa la clau del host',
       hostkeyNotPinnedDesc:
@@ -16021,6 +16028,7 @@ export const messages = {
       field_branding_favicon: 'Favicon',
       field_metrics_prometheus_enabled: 'Habilitar mètriques Prometheus',
       field_metrics_allow_unauthenticated: 'Permetre raspat no autenticat',
+      field_machines_metrics_ttl_seconds: 'Memòria cau de mostres de recursos (segons)',
       field_server_libvirt_start_delay_sec: "Retard d'inici de Libvirt (segons)",
       field_incus_allowed_profiles: 'Perfils Incus per a no administradors',
       field_alerts_webhook_secret: "Secret de webhook d'Alertmanager",
@@ -16033,6 +16041,7 @@ export const messages = {
       section_terminal: 'Terminal',
       section_branding: 'Marca',
       section_metrics: 'Mètriques',
+      section_machines: 'Màquines',
       section_containers: 'Contenidors',
       prometheusHelperTitle: 'Configuració de Scraping per a Prometheus / OpenMetrics',
       prometheusHelperDesc:

@@ -641,9 +641,7 @@
             </CardContent>
           </Card>
         {:else}
-          {#if activated.has('monitor')}
-            <MachineMonitor machineId={machine.id} />
-          {/if}
+          <MachineMonitor machineId={machine.id} active={activeSection === 'monitor'} />
         {/if}
       </div>
     {/if}
