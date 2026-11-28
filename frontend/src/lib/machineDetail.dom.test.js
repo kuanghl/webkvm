@@ -14,7 +14,12 @@ import { mount, unmount, flushSync } from 'svelte';
  * can store credentials for (auto-login + test), so its Settings tab and
  * the save call it makes are pinned too.
  */
-const fx = vi.hoisted(() => ({ machine: null, updateMachineCalls: [], sftpListCalls: [] }));
+const fx = vi.hoisted(() => ({
+  machine: null,
+  updateMachineCalls: [],
+  sftpListCalls: [],
+  metricsCalls: 0,
+}));
 
 vi.mock('$lib/stores/auth.svelte.js', () => {
   const api = {
@@ -27,6 +32,12 @@ vi.mock('$lib/stores/auth.svelte.js', () => {
       return Promise.resolve({ path: path || '/', entries: [] });
     },
     machineSFTPSizes: () => Promise.resolve({}),
+    // The Terminal tab mounts the resident monitor; count the polls so a
+    // second live instance or a hidden one is visible to the test.
+    getMachineMetrics: () => {
+      fx.metricsCalls++;
+      return Promise.resolve({});
+    },
     updateMachine: (id, body) => {
       fx.updateMachineCalls.push([id, body]);
       return Promise.resolve({
@@ -108,6 +119,8 @@ beforeEach(() => {
   setLocale('en');
   localStorage.clear();
   fx.updateMachineCalls = [];
+  fx.sftpListCalls = [];
+  fx.metricsCalls = 0;
   target = document.createElement('div');
   document.body.appendChild(target);
 });
@@ -183,15 +196,141 @@ describe('MachineDetail files/terminal workspace', () => {
     await clickTab('Files');
     expect(fx.sftpListCalls.filter((c) => c.id === SSH.id).length).toBe(afterTab);
 
-    // Opening the split beside the terminal reuses that same workspace.
+    // The terminal tab opens with Files resident on the left and Resources
+    // below the shell. Both reuse the same workspace/monitor, so entering
+    // the tab must not list the directory again.
     await clickTab('Terminal');
-    const toggle = [...target.querySelectorAll('button')].find((b) =>
-      b.textContent.includes('Show files')
-    );
-    expect(toggle).toBeTruthy();
-    toggle.click();
-    await settle();
     expect(fx.sftpListCalls.filter((c) => c.id === SSH.id).length).toBe(afterTab);
+    // Two Terminal entries in this test (the tab-switch check above), each
+    // mounting the resident monitor once. What matters below is that a
+    // collapsed monitor stops polling.
+    expect(fx.metricsCalls).toBe(2);
+
+    const button = (label) =>
+      [...target.querySelectorAll('button')].find((b) => b.textContent.includes(label));
+    const separators = () => target.querySelectorAll('[role="separator"]').length;
+    expect(button('Hide files')).toBeTruthy();
+    expect(button('Hide resources')).toBeTruthy();
+    expect(separators()).toBe(2);
+
+    // Resources really unmounts when collapsed (one splitter left) and the
+    // hidden monitor stops polling.
+    button('Hide resources').click();
+    await settle();
+    expect(button('Show resources')).toBeTruthy();
+    expect(separators()).toBe(1);
+    expect(fx.metricsCalls).toBe(2);
+    button('Show resources').click();
+    await settle();
+    expect(separators()).toBe(2);
+
+    // Collapsing Files persists the state and keeps the same workspace: the
+    // listing is not thrown away and not fetched a second time.
+    button('Hide files').click();
+    await settle();
+    expect(button('Show files')).toBeTruthy();
+    expect(separators()).toBe(1);
+    expect(JSON.parse(localStorage.getItem('webkvm.machines.terminalLayout.v1')).filesOpen).toBe(
+      false
+    );
+
+    // A fresh mount restores the collapsed pane from storage.
+    await unmount(app);
+    app = null;
+    target.replaceChildren();
+    app = mount(MachineDetail, { target, props: { machineId: SSH.id } });
+    await settle();
+    await clickTab('Terminal');
+    expect(
+      [...target.querySelectorAll('button')].some((b) => b.textContent.includes('Show files'))
+    ).toBe(true);
+    expect(separators()).toBe(1);
+    [...target.querySelectorAll('button')]
+      .find((b) => b.textContent.includes('Show files'))
+      .click();
+    await settle();
+    expect(separators()).toBe(2);
+    expect(fx.sftpListCalls.filter((c) => c.id === SSH.id).length).toBe(afterTab);
+  }, 30000);
+
+  it('resizes both panes by drag and keyboard, clamped and persisted', async () => {
+    vi.spyOn(Element.prototype, 'getBoundingClientRect').mockReturnValue({
+      left: 0,
+      top: 0,
+      width: 1000,
+      height: 600,
+      right: 1000,
+      bottom: 600,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    fx.machine = SSH;
+    app = mount(MachineDetail, { target, props: { machineId: SSH.id } });
+    await settle();
+    [...target.querySelectorAll('[role="tab"]')]
+      .find((b) => b.textContent.includes('Terminal'))
+      .click();
+    await settle();
+
+    const [filesHandle, resourcesHandle] = target.querySelectorAll('[role="separator"]');
+    expect(filesHandle).toBeTruthy();
+    expect(resourcesHandle).toBeTruthy();
+
+    // 900/1000 = 90% would leave the shell 100px; the drag stops at 60%.
+    filesHandle.dispatchEvent(
+      new window.MouseEvent('pointerdown', { bubbles: true, clientX: 320 })
+    );
+    window.dispatchEvent(new window.MouseEvent('pointermove', { bubbles: true, clientX: 900 }));
+    flushSync();
+    expect(filesHandle.getAttribute('aria-valuenow')).toBe('60');
+    window.dispatchEvent(new window.MouseEvent('pointerup', { bubbles: true }));
+    expect(JSON.parse(localStorage.getItem('webkvm.machines.terminalLayout.v1')).filesPct).toBe(60);
+
+    // Arrow keys move 2% (Shift 5%) and persist as well.
+    filesHandle.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
+    flushSync();
+    expect(filesHandle.getAttribute('aria-valuenow')).toBe('58');
+
+    // Resources: the bottom pane is (bottom - clientY) / height.
+    resourcesHandle.dispatchEvent(
+      new window.MouseEvent('pointerdown', { bubbles: true, clientY: 100 })
+    );
+    window.dispatchEvent(new window.MouseEvent('pointermove', { bubbles: true, clientY: 300 }));
+    flushSync();
+    expect(resourcesHandle.getAttribute('aria-valuenow')).toBe('50');
+    window.dispatchEvent(new window.MouseEvent('pointerup', { bubbles: true }));
+    expect(JSON.parse(localStorage.getItem('webkvm.machines.terminalLayout.v1')).resourcesPct).toBe(
+      50
+    );
+  }, 30000);
+
+  it('offers no Resources pane on the host card and no panes on telnet', async () => {
+    fx.machine = HOST;
+    app = mount(MachineDetail, { target, props: { machineId: 'host' } });
+    await settle();
+    [...target.querySelectorAll('[role="tab"]')]
+      .find((b) => b.textContent.includes('Terminal'))
+      .click();
+    await settle();
+    const labels = [...target.querySelectorAll('button')].map((b) => b.textContent);
+    expect(labels.some((x) => x.includes('Hide files'))).toBe(true);
+    expect(labels.some((x) => x.includes('Hide resources'))).toBe(false);
+
+    await unmount(app);
+    app = null;
+    target.replaceChildren();
+    fx.machine = TELNET;
+    app = mount(MachineDetail, { target, props: { machineId: TELNET.id } });
+    await settle();
+    [...target.querySelectorAll('[role="tab"]')]
+      .find((b) => b.textContent.includes('Terminal'))
+      .click();
+    await settle();
+    const telnetLabels = [...target.querySelectorAll('button')].map((b) => b.textContent);
+    expect(telnetLabels.some((x) => x.includes('Hide files'))).toBe(false);
+    expect(telnetLabels.some((x) => x.includes('Hide resources'))).toBe(false);
+    expect(target.querySelectorAll('[role="separator"]').length).toBe(0);
   }, 30000);
 });
 

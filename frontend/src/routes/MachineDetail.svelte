@@ -2,10 +2,13 @@
   /**
    * MachineDetail — one remote host.
    *
-   * Tabs: overview / terminal / files (ssh only) / settings. A panel
-   * mounts the first time its tab is opened and then stays mounted
-   * (CSS-hidden), so visiting the page never dials a terminal nobody
-   * asked for, while an opened one survives a tab switch.
+   * Tabs: overview / terminal / files (ssh only) / resources (ssh only) /
+   * settings. A panel mounts the first time its tab is opened and then
+   * stays mounted (CSS-hidden), so visiting the page never dials a terminal
+   * nobody asked for, while an opened one survives a tab switch. The
+   * terminal's own Files and Resources panes are the exception: they
+   * unmount while another section is on screen, because the dedicated tabs
+   * mount the same workspace/monitor.
    *
    * Trust gate: ssh machines without a pinned host key show the
    * accept-and-pin flow instead of the terminal / file browser — dials
@@ -23,16 +26,8 @@
   import HostKeyDialog from '$lib/components/machine/HostKeyDialog.svelte';
   import MachineMonitor from '$lib/components/machine/MachineMonitor.svelte';
   import SftpBrowser from '$lib/components/machine/SftpBrowser.svelte';
-  import TerminalPanel from '$lib/components/TerminalPanel.svelte';
-  import {
-    Server,
-    ArrowLeft,
-    PlugZap,
-    Trash2,
-    Loader2,
-    Save,
-    FolderTree,
-  } from '@lucide/svelte';
+  import TerminalWorkspace from '$lib/components/machine/TerminalWorkspace.svelte';
+  import { Server, ArrowLeft, PlugZap, Trash2, Loader2, Save } from '@lucide/svelte';
   import { api, auth } from '$lib/stores/auth.svelte.js';
   import { SvelteSet } from 'svelte/reactivity';
   import { getRoute, navigate } from '$lib/router.svelte.js';
@@ -66,9 +61,6 @@
   let loadError = $state('');
 
   let activeSection = $state('overview');
-  // The terminal tab can show the file browser beside it: browsing and typing
-  // on the same host used to mean swapping tabs and losing the shell's scroll.
-  let terminalFiles = $state(false);
 
   // Lazy-first-then-keep. TerminalPanel connects its WebSocket in
   // onMount and SftpBrowser starts browsing on mount, so a panel that is
@@ -82,14 +74,16 @@
   // `CarriesFiles()` on the server decides who gets the file plane; the
   // tab has to ask the same question or it offers a route that 400s.
   const browsesFiles = $derived(carriesFiles(machine));
+  // The Resources tab and the resident panel below the terminal must agree:
+  // an SSH machine gets both, the built-in host card and telnet/serial get
+  // neither (the host's own monitoring lives in System).
+  const canMonitor = $derived(machine?.protocol === 'ssh' && !machine?.builtin);
 
   const sectionTabs = $derived(
     [
       { id: 'overview', label: t('machines.overview') },
       { id: 'terminal', label: t('machines.terminal') },
-      ...(machine?.protocol === 'ssh' && !machine?.builtin
-        ? [{ id: 'monitor', label: t('machines.monitor') }]
-        : []),
+      ...(canMonitor ? [{ id: 'monitor', label: t('machines.monitor') }] : []),
       ...(browsesFiles ? [{ id: 'sftp', label: t('machines.sftp') }] : []),
       ...(settingsVisible ? [{ id: 'settings', label: t('machines.settings') }] : []),
     ].filter(Boolean)
@@ -549,7 +543,9 @@
       </div>
     {/if}
 
-    <!-- Terminal -->
+    <!-- Terminal. TerminalWorkspace owns the editor-style layout: the file
+         browser on the left, the shell top-right, resources below it. Both
+         side panes collapse from its own toolbar and keep the shell mounted. -->
     {#if activated.has('terminal')}
       <div class="space-y-4 {activeSection === 'terminal' ? '' : 'hidden'}">
         {#if machine.protocol === 'mosh'}
@@ -584,37 +580,14 @@
             </CardContent>
           </Card>
         {:else}
-          {#if browsesFiles}
-            <div class="flex items-center justify-end">
-              <Button
-                size="xs"
-                variant="outline"
-                onclick={() => (terminalFiles = !terminalFiles)}
-                aria-pressed={terminalFiles}
-              >
-                <FolderTree class="w-3.5 h-3.5 mr-1.5" />
-                {terminalFiles ? t('machines.hideFiles') : t('machines.showFiles')}
-              </Button>
-            </div>
-          {/if}
-          <div class={terminalFiles ? 'grid gap-4 lg:grid-cols-2' : ''}>
-            <Card>
-              <CardContent class="p-0">
-                <TerminalPanel
-                  mode={machine.builtin ? 'host' : 'machine'}
-                  machineId={machine.id}
-                  machineProtocol={machine.protocol}
-                  height="calc(100vh - 320px)"
-                />
-              </CardContent>
-            </Card>
-            {#if terminalFiles && browsesFiles && activeSection === 'terminal'}
-              <!-- Same host, same tab: browse while the shell stays in view.
-                   It shares the Files tab's workspace, so opening both never
-                   means two listings of the same directory. -->
-              <SftpBrowser machineId={machine.id} />
-            {/if}
-          </div>
+          <TerminalWorkspace
+            machineId={machine.id}
+            machineProtocol={machine.protocol}
+            mode={machine.builtin ? 'host' : 'machine'}
+            canBrowseFiles={browsesFiles}
+            {canMonitor}
+            active={activeSection === 'terminal'}
+          />
         {/if}
       </div>
     {/if}

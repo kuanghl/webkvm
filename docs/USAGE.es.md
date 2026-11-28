@@ -394,9 +394,14 @@ montajes muestra los sistemas de ficheros reales de más a menos llenos, oculta
 los que están por debajo del 1 % (salvo `/`) y se corta en 24; la tarjeta
 principal siempre informa de `/`. Las muestras se cachean en el servidor —la
 ventana es **Ajustes → Máquinas → Caché de muestras de recursos** (2–300 s, 5 s por
-defecto)— y el intervalo de refresco del panel (2/5/10/30 s) se elige al pie de
-la pestaña. En la pestaña Terminal, **Ver archivos** abre el explorador al lado
-del shell; ambas vistas comparten un solo listado y una sola selección.
+defecto)— y el intervalo de refresco del panel (2/5/10/30 s) se elige al pie del
+panel de recursos. La pestaña **Terminal** mantiene el explorador de archivos a la
+izquierda y el monitor de recursos debajo del shell; cada panel tiene su botón
+**Ver/Ocultar** y los divisores se arrastran (o se mueven con las flechas). Las
+pestañas Archivos y Recursos muestran esos mismos paneles a pantalla completa
+cuando necesitas más espacio. Los tamaños y el estado colapsado se recuerdan en
+el navegador; por debajo de 1024 px los paneles se apilan y los divisores se
+ocultan.
 
 La máquina **Local** integrada también puede guardar una cuenta y una
 contraseña, desde su pestaña **Settings** (solo admin): con ambas guardadas, la

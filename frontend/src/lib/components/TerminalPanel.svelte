@@ -56,6 +56,7 @@
     machineId = null,
     machineProtocol = '',
     height = '480px',
+    minHeight = '380px',
     fullPage = false,
     node = '',
     hv = '',
@@ -937,7 +938,7 @@
       ? 'auto'
       : fullPage
         ? 'calc(100vh - 180px)'
-        : height}; min-height: 380px;"
+        : height}; min-height: {minHeight};"
   ></div>
 </div>
 

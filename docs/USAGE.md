@@ -367,8 +367,13 @@ fullest first, hides the ones under 1 % used (except `/`) and stops at 24; the
 headline disk card always reports `/`. Samples are cached server-side — the
 window is **Settings → Machines → Resource sample cache** (2–300 s, 5 s by
 default) — and the panel's own refresh interval (2/5/10/30 s) is chosen at the
-bottom of the tab. In the terminal tab, **Show files** opens the file browser
-beside the shell; both views share one listing and one selection.
+bottom of the resource panel. The **Terminal** tab keeps the file browser on the
+left and the resource monitor below the shell; each pane has a **Show/Hide**
+button and the dividers between panes can be dragged (or moved with the arrow
+keys). The
+Files and Resources tabs show the same panes full-width when you want more
+room. Sizes and the collapsed state are remembered by the browser; below
+1024 px the panes stack and the dividers are hidden.
 
 The built-in **Local** machine can also store an account and a password, from
 its **Settings** tab (admin only): with both stored, the host terminal signs
