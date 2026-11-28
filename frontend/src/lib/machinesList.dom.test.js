@@ -85,6 +85,7 @@ describe('MachinesList with the built-in host machine', () => {
   }, 120000);
 
   beforeEach(() => {
+    localStorage.clear();
     target = document.createElement('div');
     document.body.appendChild(target);
   });
@@ -121,6 +122,30 @@ describe('MachinesList with the built-in host machine', () => {
     expect(subtitle).toContain('2');
     expect(subtitle).toContain('1 SSH');
     expect(subtitle).toContain('1 Local');
+  }, 30000);
+
+  it('switches to the dense table view and keeps the same rows', async () => {
+    const el = await mountList();
+    const tableButton = [...el.querySelectorAll('button')].find((b) =>
+      b.getAttribute('title')?.includes('Table')
+    );
+    expect(tableButton).toBeTruthy();
+    tableButton.click();
+    await settle();
+    expect(localStorage.getItem('webkvm.machines.view_mode')).toBe('table');
+    expect(el.querySelectorAll('tbody tr').length).toBe(2);
+  }, 30000);
+
+  it('opens the terminal directly from a card quick action', async () => {
+    const el = await mountList();
+    const sshCard = [...el.querySelectorAll('[role="button"]')].find((d) =>
+      d.textContent.includes('router')
+    );
+    const terminal = sshCard.querySelector('button[aria-label="Open terminal"]');
+    expect(terminal).toBeTruthy();
+    terminal.click();
+    await settle();
+    expect(navigate).toHaveBeenCalledWith('/machines/m-1', { query: { tab: 'terminal' } });
   }, 30000);
 
   it('navigates to the built-in host terminal', async () => {

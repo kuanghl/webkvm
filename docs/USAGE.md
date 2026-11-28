@@ -347,6 +347,11 @@ no Mosh support: the terminal refuses to open one, so use SSH.
 
 | Action | Who |
 |--------|-----|
+The page has two views, switched from the toolbar and remembered by the
+browser: **cards** (name, address, one status pill and quick actions) and a
+dense **table**. Protocol and **Not pinned** chips filter the list; the
+terminal icon on a card jumps straight to that machine's Terminal tab.
+
 | Add / edit / delete a machine, pin a host key, test the link | `operator` and above |
 | Open a terminal, browse files, transfer | the `console` capability (a viewer with an explicit grant included) |
 | Browse or transfer on the built-in **Local** machine | `admin` only |

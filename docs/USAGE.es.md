@@ -375,6 +375,12 @@ a abrirla, así que usa SSH.
 
 | Acción | Quién |
 |--------|------|
+La página tiene dos vistas, se cambian desde la barra y el navegador las
+recuerda: **tarjetas** (nombre, dirección, una píldora de estado y acciones
+rápidas) y una **tabla** densa. Los chips de protocolo y **Sin fijar** filtran
+la lista; el icono de terminal de una tarjeta salta directo a la pestaña
+Terminal de esa máquina.
+
 | Añadir / editar / borrar una máquina, fijar una clave de host, probar el enlace | `operator` o superior |
 | Abrir terminal, explorar archivos, transferir | la capacidad `console` (incluido un viewer con permiso explícito) |
 | Explorar o transferir en la máquina **Local** integrada | solo `admin` |

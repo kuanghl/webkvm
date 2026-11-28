@@ -60,13 +60,14 @@
   let loading = $state(true);
   let loadError = $state('');
 
-  let activeSection = $state('overview');
+  let activeSection = $state(getRoute().query?.tab === 'terminal' ? 'terminal' : 'overview');
 
   // Lazy-first-then-keep. TerminalPanel connects its WebSocket in
   // onMount and SftpBrowser starts browsing on mount, so a panel that is
-  // always mounted opens a remote session for a tab nobody clicked.
-  // `overview` is the tab the page lands on, hence its seed.
-  const activated = new SvelteSet(['overview']);
+  // always mounted opens a remote session for a tab nobody clicked. Seed
+  // with the landing tab: `overview` normally, `terminal` after a list
+  // quick action (`?tab=terminal`).
+  const activated = new SvelteSet([activeSection]);
   $effect(() => {
     activated.add(activeSection);
   });
@@ -345,80 +346,100 @@
   {:else if machine}
     {@const PIcon = protocolIcon(machine.protocol, Server)}
     {@const needsTrust = machine.protocol === 'ssh' && !machine.host_key}
-    <div class="flex flex-wrap items-center justify-between gap-3 mb-6">
-      <div class="flex items-center gap-3 flex-wrap min-w-0 flex-1">
+    <div class="mb-6">
+      <div class="flex items-center gap-2 mb-2 min-w-0">
         <button
           onclick={() => navigate('/machines')}
-          class="p-1.5 rounded-md hover:bg-muted text-muted-foreground hover:text-foreground transition-colors shrink-0"
+          class="p-1 rounded-md hover:bg-muted text-muted-foreground hover:text-foreground transition-colors shrink-0"
           aria-label={t('common.back')}
         >
           <ArrowLeft class="w-4 h-4" />
         </button>
-        <div
-          class="w-9 h-9 rounded-lg bg-gradient-to-br from-accent/20 via-muted to-muted border border-border flex items-center justify-center text-accent shrink-0"
-        >
-          <PIcon size={18} />
+        <span class="text-xs text-muted-foreground truncate">{t('machines.title')}</span>
+      </div>
+
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div class="flex items-center gap-3 min-w-0 flex-1">
+          <div
+            class="w-9 h-9 rounded-lg bg-gradient-to-br from-accent/20 via-muted to-muted border border-border flex items-center justify-center text-accent shrink-0"
+          >
+            <PIcon size={18} />
+          </div>
+          <div class="min-w-0">
+            <div class="flex items-center gap-2 min-w-0">
+              <h1 class="text-xl font-semibold tracking-tight truncate min-w-0">{machine.name}</h1>
+              {#if machine.builtin}
+                <span
+                  class="inline-flex items-center text-[11px] px-1.5 py-0.5 rounded bg-muted border border-border text-muted-foreground font-medium shrink-0"
+                >
+                  {t('machines.badgeBuiltin')}
+                </span>
+              {/if}
+            </div>
+            <div class="flex items-center gap-1.5 text-xs text-muted-foreground min-w-0">
+              <span class="shrink-0">{protocolLabel(machine.protocol, t)}</span>
+              {#if !machine.builtin}
+                <span class="opacity-50 shrink-0" aria-hidden="true">·</span>
+                <span class="font-mono truncate" title={targetLabel(machine)}>
+                  {targetLabel(machine)}
+                </span>
+              {/if}
+              {#if machine.protocol !== 'serial' && machine.user}
+                <span class="opacity-50 shrink-0" aria-hidden="true">·</span>
+                <span class="truncate">{machine.user}</span>
+              {/if}
+              {#if needsTrust}
+                <span class="opacity-50 shrink-0" aria-hidden="true">·</span>
+                <span class="inline-flex items-center gap-1 shrink-0 text-warning">
+                  <span class="w-1.5 h-1.5 rounded-full bg-warning"></span>
+                  {t('machines.hostKeyUnpinned')}
+                </span>
+              {:else if machine.protocol === 'ssh'}
+                <span class="opacity-50 shrink-0" aria-hidden="true">·</span>
+                <span
+                  class="inline-flex items-center gap-1 shrink-0 text-success"
+                  title={machine.host_key}
+                >
+                  <span class="w-1.5 h-1.5 rounded-full bg-success"></span>
+                  {t('machines.hostKeyPinned')}
+                </span>
+              {:else if machine.protocol === 'mosh'}
+                <span class="opacity-50 shrink-0" aria-hidden="true">·</span>
+                <span
+                  class="inline-flex items-center gap-1 shrink-0"
+                  title={t('machines.moshUnavailable')}
+                >
+                  <span class="w-1.5 h-1.5 rounded-full bg-muted-foreground/50"></span>
+                  {t('common.disabled')}
+                </span>
+              {/if}
+            </div>
+          </div>
         </div>
-        <h1 class="text-xl font-semibold tracking-tight truncate min-w-0">{machine.name}</h1>
-        {#if machine.builtin}
-          <span
-            class="inline-flex items-center text-xs px-2 py-0.5 rounded bg-muted border border-border text-muted-foreground font-medium shrink-0"
-          >
-            {t('machines.badgeBuiltin')}
-          </span>
-        {/if}
-        <span
-          class="inline-flex items-center gap-1 text-xs px-2 py-0.5 rounded bg-accent/10 border border-accent/20 text-accent font-mono shrink-0 max-w-[24rem]"
-          title={targetLabel(machine)}
-        >
-          {targetLabel(machine)}
-        </span>
-        {#if needsTrust}
-          <span
-            class="inline-flex items-center gap-1 text-xs px-2 py-0.5 rounded bg-warning/10 border border-warning/30 text-warning font-medium shrink-0"
-          >
-            ⚠ {t('machines.hostKeyUnpinned')}
-          </span>
-        {:else if machine.protocol === 'ssh'}
-          <span
-            class="inline-flex items-center gap-1 text-xs px-2 py-0.5 rounded bg-success/10 border border-success/30 text-success font-medium shrink-0"
-            title={machine.host_key}
-          >
-            ✓ {t('machines.hostKeyPinned')}
-          </span>
-        {/if}
-        {#if machine.protocol === 'mosh'}
-          <span
-            class="inline-flex items-center gap-1 text-xs px-2 py-0.5 rounded bg-destructive/10 border border-destructive/30 text-destructive font-medium shrink-0"
-            title={t('machines.moshUnavailable')}
-          >
-            {t('common.disabled')}
-          </span>
+        {#if (isBuiltin && auth.isAdmin()) || (!isBuiltin && auth.canMutate())}
+          <div class="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
+            <Button variant="outline" size="sm" onclick={runTest} disabled={testBusy}>
+              {#if testBusy}
+                <Loader2 class="w-3.5 h-3.5 animate-spin mr-1.5" />
+              {:else}
+                <PlugZap class="w-3.5 h-3.5 mr-1.5" />
+              {/if}
+              {testBusy ? t('machines.testing') : t('machines.test')}
+            </Button>
+            {#if !isBuiltin}
+              <Button
+                variant="outline"
+                size="sm"
+                class="text-destructive border-destructive/40 hover:bg-destructive/10"
+                onclick={() => (deleteOpen = true)}
+              >
+                <Trash2 class="w-3.5 h-3.5 mr-1.5" />
+                {t('machines.delete')}
+              </Button>
+            {/if}
+          </div>
         {/if}
       </div>
-      {#if (isBuiltin && auth.isAdmin()) || (!isBuiltin && auth.canMutate())}
-        <div class="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
-          <Button variant="outline" size="sm" onclick={runTest} disabled={testBusy}>
-            {#if testBusy}
-              <Loader2 class="w-3.5 h-3.5 animate-spin mr-1.5" />
-            {:else}
-              <PlugZap class="w-3.5 h-3.5 mr-1.5" />
-            {/if}
-            {testBusy ? t('machines.testing') : t('machines.test')}
-          </Button>
-          {#if !isBuiltin}
-            <Button
-              variant="outline"
-              size="sm"
-              class="text-destructive border-destructive/40 hover:bg-destructive/10"
-              onclick={() => (deleteOpen = true)}
-            >
-              <Trash2 class="w-3.5 h-3.5 mr-1.5" />
-              {t('machines.delete')}
-            </Button>
-          {/if}
-        </div>
-      {/if}
     </div>
 
     <Tabs tabs={sectionTabs} bind:active={activeSection} class="mb-1" />
