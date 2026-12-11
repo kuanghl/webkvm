@@ -31,13 +31,17 @@ import (
 	"webkvm/internal/nodes"
 	"webkvm/internal/notify"
 	"webkvm/internal/sshmachines"
+	"webkvm/internal/teams"
 	"webkvm/internal/tokens"
 	"webkvm/internal/user"
 	"webkvm/internal/vmsched"
+	"webkvm/internal/volumes"
 	"webkvm/internal/webpush"
 )
 
 type Handler struct {
+	workloadStarter *WorkloadStarter
+
 	lv *libvirt.Connector
 	// compute is the generic ComputeBackend (v1.4 Fase 0): every instance
 	// operation goes through this seam. h.lv is kept ONLY for
@@ -48,6 +52,11 @@ type Handler struct {
 	loginLimiter *auth.LoginRateLimiter
 	jail         *netguard.Jail
 	userStore    *user.Store
+	teams        *teams.Store
+	volumeOwners *volumes.Store
+	// reservations holds in-flight disk reservations so two concurrent
+	// creations cannot both pass the quota check against the same usage.
+	reservations *quotaReservations
 	cfg          *config.Config
 	hub          *events.Hub
 	gs           *groupsStore
@@ -141,8 +150,11 @@ type Handler struct {
 // deployState serializes appliance deployments per VM name. It lives behind
 // a pointer so Handler clones share it and never copy the mutex.
 type deployState struct {
-	mu    sync.Mutex
-	locks map[string]*deployLockEntry
+	// Keep disk copy/move jobs from opening a replacement at a path
+	// authorized before a whole VM move or fresh disk creation.
+	storageMoveMu sync.RWMutex
+	mu            sync.Mutex
+	locks         map[string]*deployLockEntry
 }
 
 // sharedInitMu guards the lazy creation of the pointer-held shared state of
@@ -231,12 +243,15 @@ func (h *Handler) acquireDeployLock(vmName string) func() {
 // uses as the rollback trigger.
 func (h *Handler) Health(w http.ResponseWriter, r *http.Request) {
 	health := map[string]interface{}{
-		"status":     "ok",
-		"libvirt":    "ok",
-		"uptime":     int64(time.Since(h.StartedAt).Seconds()),
-		"data_dir":   h.cfg.DataDir,
-		"version":    h.cfg.Version,
-		"build_time": h.cfg.BuildTime,
+		"status":  "ok",
+		"libvirt": "ok",
+		"uptime":  int64(time.Since(h.StartedAt).Seconds()),
+		// Real host OS uptime. The node card used the process uptime above,
+		// so a service restart looked like a host reboot.
+		"host_uptime_sec": readHostUptimeSec(),
+		"data_dir":        h.cfg.DataDir,
+		"version":         h.cfg.Version,
+		"build_time":      h.cfg.BuildTime,
 	}
 
 	// libvirt connectivity. h.lv can be nil in unit tests that

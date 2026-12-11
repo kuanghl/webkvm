@@ -35,6 +35,7 @@ class EventsStore {
   reconnecting = $state(false);
   reconnectAttempts = $state(0);
   lastError = $state(null);
+  reconnectVersion = $state(0);
 
   constructor() {
     this._es = null;
@@ -51,6 +52,8 @@ class EventsStore {
 
   connect() {
     if (!browser) return;
+    // No EventSource in SSR/headless test environments.
+    if (typeof EventSource === 'undefined') return;
     if (!auth.isLoggedIn) return;
     // /api/events answers 403 until the forced password change is done;
     // connecting anyway left a "Reconnecting…" pill and a retry loop.
@@ -76,6 +79,8 @@ class EventsStore {
     this._es = es;
 
     es.addEventListener('open', () => {
+      if (this._es !== es) return;
+      const recovered = this.reconnecting;
       // The socket is up again: a manual reconnect queued while it was
       // down is now redundant (the browser auto-reconnects on its own,
       // and this open proves it worked). Leaving the timer armed would
@@ -88,6 +93,7 @@ class EventsStore {
       this.reconnecting = false;
       this.reconnectAttempts = 0;
       this.lastError = null;
+      if (recovered) this.reconnectVersion += 1;
       // Everything the socket missed while it was down is gone for good:
       // anyone who derives state from these events has to resync now.
       for (const fn of this._openListeners) {
@@ -100,6 +106,7 @@ class EventsStore {
     });
 
     es.addEventListener('connected', () => {
+      if (this._es !== es) return;
       this.connected = true;
     });
 

@@ -25,7 +25,7 @@
 <BlockCard bid="disks" title={t('host.diskUsage')}>
   <div class="space-y-4">
     {#if groups}
-      {#each groups as group}
+      {#each groups as group (group.name || group.device)}
         <!-- Physical Disk Card -->
         <div class="border border-border rounded-lg overflow-hidden">
           <!-- Disk Header -->
@@ -36,7 +36,8 @@
                 <span class="text-sm font-mono font-semibold">{group.device}</span>
                 {#if group.partitions.length > 1}
                   <span class="text-xs px-1.5 py-0.5 rounded bg-accent/20 text-accent">
-                    {group.partitions.length} {t('host.partitions')}
+                    {group.partitions.length}
+                    {t('host.partitions')}
                   </span>
                 {/if}
               </div>
@@ -76,13 +77,15 @@
 
           <!-- Partitions List -->
           <div class="divide-y divide-border">
-            {#each group.partitions as partition}
+            {#each group.partitions as partition (partition.device)}
               <div class="px-4 py-3">
                 <!-- Partition Header -->
                 <div class="flex items-center justify-between mb-2">
                   <div class="flex items-center gap-2">
                     <Icon name="layers" size={13} class="text-muted-foreground" />
-                    <span class="text-xs font-mono font-medium text-foreground">{partition.device}</span>
+                    <span class="text-xs font-mono font-medium text-foreground"
+                      >{partition.device}</span
+                    >
                     <span class="text-xs text-muted-foreground">
                       {formatBytes(partition.used_bytes)} / {formatBytes(partition.total_bytes)}
                     </span>
@@ -102,15 +105,24 @@
 
                 <!-- Mount Points -->
                 <div class="space-y-1 ml-5">
-                  {#each partition.mounts as mount, mountIdx}
-                    {@const isPrimary = mountIdx === 0 && partition.mounts.reduce((minIdx, m, idx, arr) => m.path.length < arr[minIdx].path.length ? idx : minIdx, 0) === 0}
-                    {@const primaryIdx = partition.mounts.reduce((minIdx, m, idx, arr) => m.path.length < arr[minIdx].path.length ? idx : minIdx, 0)}
+                  {#each partition.mounts as mount, mountIdx (mount.path || mountIdx)}
+                    {@const primaryIdx = partition.mounts.reduce(
+                      (minIdx, m, idx, arr) =>
+                        m.path.length < arr[minIdx].path.length ? idx : minIdx,
+                      0
+                    )}
                     {@const isPrimaryMount = mountIdx === primaryIdx}
                     <div class="flex items-center justify-between text-xs">
                       <div class="flex items-center gap-2">
-                        <Icon name={isPrimaryMount ? "folder" : "link"} size={11} class={isPrimaryMount ? "text-muted-foreground" : "text-accent"} />
+                        <Icon
+                          name={isPrimaryMount ? 'folder' : 'link'}
+                          size={11}
+                          class={isPrimaryMount ? 'text-muted-foreground' : 'text-accent'}
+                        />
                         <span class="font-mono text-foreground">{mount.path}</span>
-                        <span class="text-muted-foreground px-1 py-0.5 rounded bg-muted/50 text-[10px]">
+                        <span
+                          class="text-muted-foreground px-1 py-0.5 rounded bg-muted/50 text-[10px]"
+                        >
                           {mount.fs_type}
                         </span>
                         {#if !isPrimaryMount}
@@ -132,7 +144,7 @@
       {/each}
     {:else if disks && disks.length > 0}
       <!-- Fallback: show individual disks if no grouping available -->
-      {#each disks as disk}
+      {#each disks as disk (disk.device)}
         <div class="border border-border rounded-lg p-3">
           <div class="flex items-center justify-between mb-2">
             <div class="flex items-center gap-2">

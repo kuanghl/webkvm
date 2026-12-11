@@ -43,14 +43,14 @@
       {#if cpu?.per_core?.length > 0}
         <button
           class="mt-2 flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground transition-colors"
-          onclick={() => showPerCore = !showPerCore}
+          onclick={() => (showPerCore = !showPerCore)}
         >
           <Icon name={showPerCore ? 'chevron-down' : 'chevron-right'} size={12} />
           {t('host.perCoreUsage')}
         </button>
         {#if showPerCore}
           <div class="mt-2 grid grid-cols-8 gap-1">
-            {#each cpu.per_core as core}
+            {#each cpu.per_core as core, i (core.id ?? i)}
               <div
                 class="aspect-square rounded flex flex-col items-center justify-center text-[10px] text-white transition-transform hover:scale-110"
                 style="background: {getCoreColor(core.usage)}"

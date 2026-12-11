@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -76,7 +77,7 @@ type ClusterRequest struct {
 }
 
 // SBDEnabled applies the default (true).
-func (r ClusterRequest) SBDEnabled() bool { return r.SBDEnable == nil || *r.SBDEnable }
+func (r ClusterRequest) SBDEnabled() bool { return r.SBDEnable != nil && *r.SBDEnable }
 
 // SBDTimeout applies the default.
 func (r ClusterRequest) SBDTimeout() int {
@@ -133,12 +134,44 @@ type ClusterEnv struct {
 	PcsKnownHosts string
 	WatchdogGlob  string
 	SBDPaths      []string
+	ProcMounts    string
+	PVEMountPoint string
+	PVECorosync   string
+	DataDir       string
+	BackupDir     string
+	LookPath      func(string) (string, error)
 	Hostname      func() (string, error)
 	LocalIPs      func() []netip.Addr
+	LookupHost    func(ctx context.Context, host string) ([]string, error)
+	LookupAddr    func(ctx context.Context, addr string) ([]string, error)
+	DialCheck     func(ctx context.Context, network, addr string) error
+	ProbeJoiner   func(ctx context.Context, host, addr string) (JoinerProbeResult, error)
+	// PCSDAuthExchange and PCSDRegisterKnownHosts replace the pinned
+	// /remote/auth exchange and the local known-hosts registration in unit
+	// tests that do not exercise the channel. Production leaves both nil; the
+	// channel itself is tested against localhost TLS peers.
+	PCSDAuthExchange       func(ctx context.Context, host, addr, expectedFP, username, password string) (string, error)
+	PCSDRegisterKnownHosts func(ctx context.Context, hosts []PCSDKnownHost) error
+	// pcsdDialContext is a package-private test hook for routing localhost TLS
+	// lab peers without adding loopback exceptions to DNS validation.
+	pcsdDialContext func(ctx context.Context, network, addr string) (net.Conn, error)
+	// PcsdCertPath is the local pcsd certificate (pcs settings
+	// pcsd_cert_location). Its fingerprint pins the connection that registers
+	// tokens in the local pcsd known-hosts.
+	PcsdCertPath string
+	ActiveJobs   func() bool
 	// ClusterCIDR is ha.cluster_cidr; empty means "not configured".
 	ClusterCIDR string
 	// PackagesOK is the hainstall gate result.
 	PackagesOK bool
+	// HostsPath is the hosts file corrected by ApplyHostsFix (/etc/hosts).
+	HostsPath string
+	// CloudInitDir receives the cloud-init drop-in (/etc/cloud/cloud.cfg.d).
+	// Empty or missing means cloud-init is not installed; nothing is written.
+	CloudInitDir string
+	// DpkgStatus is the dpkg status file read for the installed pcs version
+	// (/var/lib/dpkg/status). Empty skips the check.
+	DpkgStatus string
 }
 
 // DefaultClusterEnv points at the real host files.
@@ -151,12 +184,50 @@ func DefaultClusterEnv(runner sysutil.CommandRunner) ClusterEnv {
 		CorosyncConf:  "/etc/corosync/corosync.conf",
 		CIBPath:       "/var/lib/pacemaker/cib/cib.xml",
 		PcsKnownHosts: "/var/lib/pcsd/known-hosts",
+		PcsdCertPath:  "/var/lib/pcsd/pcsd.crt",
 		WatchdogGlob:  "/dev/watchdog*",
 		SBDPaths:      []string{"/etc/sysconfig/sbd", "/etc/default/sbd"},
+		ProcMounts:    "/proc/mounts",
+		PVEMountPoint: "/etc/pve",
+		PVECorosync:   "/etc/pve/corosync.conf",
+		HostsPath:     "/etc/hosts",
+		CloudInitDir:  "/etc/cloud/cloud.cfg.d",
+		DpkgStatus:    "/var/lib/dpkg/status",
+		LookPath:      exec.LookPath,
 		Hostname:      os.Hostname,
 		LocalIPs:      interfaceAddrs,
+		LookupHost:    net.DefaultResolver.LookupHost,
+		LookupAddr:    net.DefaultResolver.LookupAddr,
+		DialCheck:     defaultDialCheck,
 		PackagesOK:    true,
 	}
+}
+
+func defaultDialCheck(ctx context.Context, network, addr string) error {
+	d := net.Dialer{Timeout: 5 * time.Second}
+	conn, err := d.DialContext(ctx, network, addr)
+	if err != nil {
+		return err
+	}
+	_ = conn.Close()
+	return nil
+}
+
+func (e ClusterEnv) pveEnv() PVEEnv {
+	return PVEEnv{
+		Runner:        e.Runner,
+		ProcMounts:    e.ProcMounts,
+		PVEMountPoint: e.PVEMountPoint,
+		PVECorosync:   e.PVECorosync,
+		CorosyncConf:  e.CorosyncConf,
+		LookPath:      e.LookPath,
+	}
+}
+
+// PVEManaged reports whether this host is a Proxmox VE node with a managed
+// cluster stack. Callers must treat err != nil as blocked (fail-closed).
+func (e ClusterEnv) PVEManaged(ctx context.Context) (bool, error) {
+	return pveManaged(ctx, e.pveEnv())
 }
 
 func interfaceAddrs() []netip.Addr {
@@ -214,6 +285,33 @@ func (e ClusterEnv) ClusterExists(ctx context.Context) []string {
 		_ = err
 	}
 	return reasons
+}
+
+// ClusterServicesRunning checks whether corosync or pacemaker is active via
+// `systemctl is-active`. Detection failures return an error so callers fail
+// closed and require explicit acknowledgement.
+func ClusterServicesRunning(ctx context.Context, runner sysutil.CommandRunner) (bool, error) {
+	if runner == nil {
+		return false, errors.New("command runner unavailable")
+	}
+	for _, unit := range []string{"corosync", "pacemaker"} {
+		cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		out, err := runner.Run(cctx, "systemctl", "is-active", unit)
+		cancel()
+		state := strings.TrimSpace(string(out))
+		switch state {
+		case "inactive", "failed", "unknown":
+			// Definitively not running.
+		case "":
+			if err != nil {
+				return false, fmt.Errorf("%s state cannot be read: %w", unit, err)
+			}
+			return false, fmt.Errorf("%s state cannot be read", unit)
+		default:
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func firstWord(s string) string {
@@ -470,6 +568,9 @@ func (e ClusterEnv) Plan(ctx context.Context, req ClusterRequest) ClusterPlan {
 	}
 	b := &planBuilder{plan: &plan, seen: map[string]bool{}}
 
+	if pve, err := e.PVEManaged(ctx); err != nil || pve {
+		b.add(CodeProxmoxManaged, false, "critical", ProxmoxManagedMessage)
+	}
 	if e.PackagesOK {
 		b.add(CodePackagesMissing, true, "critical", "")
 	} else {
@@ -481,6 +582,26 @@ func (e ClusterEnv) Plan(ctx context.Context, req ClusterRequest) ClusterPlan {
 		b.add(CodeClusterExists, false, "critical", strings.Join(reasons, "; "))
 	} else {
 		b.add(CodeClusterExists, true, "critical", "no corosync.conf, CIB or active cluster service")
+	}
+	if corosyncDefaultConfig(e.CorosyncConf) {
+		b.add(CodeCorosyncDefaultConfig, false, "warning",
+			"corosync.conf has a cluster_name but no nodelist (package default): pcsd will not save known-hosts while it is set")
+		plan.ManualSteps = append(plan.ManualSteps,
+			"Remove the cluster_name line from /etc/corosync/corosync.conf on this node before setup. WebKVM does not edit this file for you.")
+	}
+	if e.LookupHost != nil {
+		ok, detail := selfResolutionCheck(ctx, e)
+		b.add(CodeSelfResolution, ok, "critical", detail)
+	}
+	if e.DialCheck != nil && len(req.Nodes) > 0 {
+		ok, detail := peerPCSDPorts(ctx, e, req.Nodes)
+		b.add(CodePeerPCSDPort, ok, "critical", detail)
+	}
+	if e.DpkgStatus != "" {
+		if v, found, err := pcsPackageVersion(e.DpkgStatus); err == nil && found {
+			b.add(CodePCSVersion, validatedPCSVersion(v), "warning",
+				"pcs "+v+" (validated by WebKVM: "+strings.Join(validatedPCSVersions, ", ")+")")
+		}
 	}
 
 	sbdOn := req.SBDEnabled()
@@ -629,7 +750,10 @@ func sbdEnableArgs(req ClusterRequest, device string) []string {
 }
 
 func propertyArgs(req ClusterRequest) []string {
-	args := []string{"property", "set", "stonith-enabled=true"}
+	// Council B: fencing is on only when the operator opts into SBD in this
+	// setup. Without it, stonith-enabled=false and automatic failover stays off
+	// (see CodeSBDDisabledWarning). Existing clusters are never changed here.
+	args := []string{"property", "set", "stonith-enabled=" + strconv.FormatBool(req.SBDEnabled())}
 	if req.SBDEnabled() {
 		args = append(args, "stonith-watchdog-timeout="+strconv.Itoa(2*req.SBDTimeout())+"s")
 	}

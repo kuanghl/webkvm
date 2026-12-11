@@ -258,7 +258,7 @@
     <DataTable
       columns={[
         { key: 'username', label: t('users.username'), render: userCell },
-        { key: 'role', label: t('users.role'), width: '110px', render: roleCell },
+        { key: 'role', label: t('users.role'), width: '240px', render: roleCell },
         { key: 'active', label: t('users.active'), width: '70px', render: activeCell },
         {
           key: 'created_at',
@@ -274,7 +274,7 @@
           class: 'tnum text-muted-foreground',
           render: lastLoginCell,
         },
-        { key: 'actions', label: '', align: 'right', width: '150px', render: actionsCell },
+        { key: 'actions', label: '', align: 'right', width: '180px', render: actionsCell },
       ]}
       rows={paginated}
       rowKey="username"
@@ -313,7 +313,7 @@
 {/snippet}
 
 {#snippet lastLoginCell(row)}
-  {row.last_login_at ? row.last_login_at.replace('T', ' ').slice(0, 16) : '—'}
+  {row.last_login_at ? new Date(row.last_login_at).toLocaleString() : '—'}
 {/snippet}
 
 {#snippet activeCell(row)}
@@ -356,9 +356,9 @@
       </div>
     {/if}
     <div class="min-w-0">
-      <div class="font-medium truncate">{row.username}</div>
+      <div class="font-medium truncate" title={row.username}>{row.username}</div>
       {#if row.email}
-        <div class="text-xs text-muted-foreground truncate">{row.email}</div>
+        <div class="text-xs text-muted-foreground truncate" title={row.email}>{row.email}</div>
       {/if}
     </div>
   </div>
@@ -398,10 +398,10 @@
       <div class="flex items-center gap-1 flex-wrap pt-0.5">
         {#if granted.length}
           {#each granted as cap (cap)}
-            <span class="text-[9px] px-1 rounded bg-muted text-muted-foreground">{cap}</span>
+            <span class="text-[10px] px-1 rounded bg-muted text-muted-foreground">{cap}</span>
           {/each}
         {:else}
-          <span class="text-[9px] text-muted-foreground">{t('users.noCapabilities')}</span>
+          <span class="text-[10px] text-muted-foreground">{t('users.noCapabilities')}</span>
         {/if}
       </div>
     {/if}
@@ -435,19 +435,19 @@
   <div class="flex items-center gap-1 justify-end">
     <button
       onclick={() => openEdit(row)}
-      class="text-xs text-accent hover:bg-muted px-2 py-1 rounded"
+      class="text-xs text-accent hover:bg-muted px-2 py-1 rounded whitespace-nowrap"
       aria-label={`${t('users.editUser', { name: row.username })}`}>{t('common.edit')}</button
     >
     {#if row.username !== auth.user}
       <button
         onclick={() => revokeSessions(row.username)}
-        class="text-xs text-muted-foreground hover:text-foreground hover:bg-muted px-2 py-1 rounded"
+        class="text-xs text-muted-foreground hover:text-foreground hover:bg-muted px-2 py-1 rounded whitespace-nowrap"
         aria-label={`${t('users.revokeSessions')} ${row.username}`}
         title={t('users.revokeSessionsConfirmDesc')}>{t('users.revokeSessionsShort')}</button
       >
       <button
         onclick={() => deleteUser(row.username)}
-        class="text-xs text-muted-foreground hover:text-destructive hover:bg-destructive/10 px-2 py-1 rounded"
+        class="text-xs text-muted-foreground hover:text-destructive hover:bg-destructive/10 px-2 py-1 rounded whitespace-nowrap"
         aria-label={`${t('users.deleteUser')} ${row.username}`}>{t('common.delete')}</button
       >
     {/if}

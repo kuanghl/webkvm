@@ -44,6 +44,11 @@ type quotaUsageResponse struct {
 	// carrying an explicit limit even when nothing is stored there yet:
 	// a limit with no usage is exactly what an admin needs to see.
 	Pools []poolQuotaUsage `json:"pools"`
+	// Unassigned is the fleet's usage that belongs to no account (VMs with
+	// no recorded owner). It is read-only and identical in every report: it
+	// exists so an administrator can see capacity sitting outside any quota
+	// instead of meeting it as unexplained headroom.
+	Unassigned quotaUsage `json:"unassigned"`
 }
 
 // buildQuotaUsage assembles the live usage/limit report for a user.
@@ -54,10 +59,17 @@ func (h *Handler) buildQuotaUsage(username string) (quotaUsageResponse, error) {
 	if err != nil {
 		return resp, err
 	}
-	byPool, err := h.diskUsageByPool(username)
+	byPool, err := h.diskUsageByPool(username, true)
 	if err != nil {
 		return resp, err
 	}
+	// Standalone volumes are billed on creation-time checks; showing them
+	// here keeps the report consistent with what enforcement counts.
+	used.Disk = 0
+	for _, gb := range byPool {
+		used.Disk += gb
+	}
+	resp.Unassigned, _ = h.unassignedUsage()
 
 	var q models.Quota
 	if h.userStore != nil {

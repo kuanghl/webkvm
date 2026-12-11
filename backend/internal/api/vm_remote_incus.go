@@ -33,7 +33,10 @@ func (h *Handler) createRemoteIncusVM(w http.ResponseWriter, r *http.Request, re
 		return
 	}
 	if req.CloudInit != nil {
-		h.scrubCloudInitSnippets(r, req.CloudInit)
+		if err := h.scrubCloudInitSnippets(r, req.CloudInit); err != nil {
+			jsonErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		if err := (cloudinit.Config{
 			User: req.CloudInit.User, Password: req.CloudInit.Password,
 			SSHKey: req.CloudInit.SSHKey, Hostname: req.CloudInit.Hostname,
@@ -129,6 +132,9 @@ func (h *Handler) createRemoteIncusVM(w http.ResponseWriter, r *http.Request, re
 		h.audit.Log(auditFor(r, "vm.create", vm.ID, map[string]any{"node": node.ID, "backend": nodes.BackendIncus, "name": vm.Name}))
 	}
 	resp := map[string]any{"id": vm.ID, "name": vm.Name, "node": node.ID, "backend": nodes.BackendIncus}
+	if vm.CreateWarning != "" {
+		resp["warning"] = vm.CreateWarning
+	}
 	if req.CloudInit != nil && req.CloudInit.Password != "" {
 		resp["password"] = req.CloudInit.Password
 		resp["password_warning"] = "Save this password! It won't be shown again."

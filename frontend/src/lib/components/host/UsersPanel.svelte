@@ -36,7 +36,7 @@
           </tr>
         </thead>
         <tbody class="font-mono">
-          {#each users as user}
+          {#each users as user, i (user.name || user.username || i)}
             <tr class="border-b border-border/50 hover:bg-muted/30">
               <td class="px-3 py-2">
                 <div class="flex items-center gap-2">

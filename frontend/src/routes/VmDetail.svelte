@@ -19,6 +19,7 @@
   import { isContainer } from '$lib/utils/computeType.js';
   import { networkOptionLabel } from '$lib/utils/networkLabel.js';
   import { vmIps } from '$lib/utils/vmIps.js';
+  import { motionDuration } from '$lib/utils/motion.js';
   import { events } from '$lib/stores/events.svelte.js';
   import { fleetNodes } from '$lib/stores/nodes.svelte.js';
   import { navigate, getRoute } from '$lib/router.svelte.js';
@@ -62,6 +63,7 @@
     vmHv,
     remoteLoadUnsupported,
   } from '$lib/utils/remoteRoutes.js';
+  import { vmNodeName } from '$lib/utils/nodes.js';
   import { safeStorage } from '$lib/utils/storage.js';
   import HaToggle from '$lib/components/HaToggle.svelte';
   import { clusterModule, refreshClusterModule } from '$lib/stores/clusterModule.svelte.js';
@@ -104,6 +106,8 @@
   const remoteVm = $derived(isRemoteVm(vm));
   const registryNode = $derived(findNode(clusterNodes, vm));
   const isIncusInstance = $derived(vm?.hypervisor === 'incus');
+  const localNodeName = $derived(clusterNodes.find((n) => n.type === 'local')?.name || 'local');
+  const nodeLabel = $derived(vmNodeName(vm, clusterNodes, localNodeName));
   const canMoveMember = $derived(
     isIncusInstance && !remoteVm && auth.isAdmin() && incusMembers.length > 1
   );
@@ -295,7 +299,7 @@
   let identityTab = $state('alias'); // 'alias' | 'cover' | 'network' | 'notes' | 'groups'
   let eAlias = $state('');
   let eNotes = $state('');
-  let eNotesOriginal = $state(''); // tracks the last-saved value for blur autosave
+  let eNotesOriginal = $state('');
   // Selected group names for this VM. A Set, not free text — a group
   // name can itself contain spaces (e.g. "APPS WEBS"), and the old
   // comma-or-space-separated text field silently split those into
@@ -483,13 +487,14 @@
       if (deleting || e.vm_id !== vmId) return;
       if (vm && vm.state !== e.state) {
         vm = { ...vm, state: e.state, name: e.name || vm.name };
-        refreshVM();
+        // Light refetch to update uptime/ip
+        load(true, true);
       }
     });
     // The socket never replays what it missed: a shutoff that landed
     // while the SSE was down would leave this page's state stale until
     // a remount. A silent refetch on every (re)open heals it.
-    const offOpen = events.onOpen(() => load(true));
+    const offOpen = events.onOpen(() => load(true, true));
     let unsubscribed = false;
     unsubscribeEvents = () => {
       if (unsubscribed) return;
@@ -567,20 +572,50 @@
     }
   }
 
-  // The page is split in two: what it needs to render, and what it only needs
-  // when a panel asks for it. `load()` used to wait for the VM, its snapshots
-  // and the boot device before painting anything, and it re-fetched the picker
-  // bundle (pools, networks, ISOs, identity, metadata) on every reload of the
-  // same VM. Now the VM paints first and everything else lands behind it.
-  async function load(silent = false) {
-    if (!vmId || deleting) return;
+  let loadFlight = null;
+  let queuedLoad = null;
+  function load(silent = false, snapshotOnly = false) {
+    if (!vmId || deleting || destroyed) return Promise.resolve();
+    if (loadFlight) {
+      queuedLoad = {
+        silent: (queuedLoad?.silent ?? true) && silent,
+        snapshotOnly: (queuedLoad?.snapshotOnly ?? true) && snapshotOnly,
+      };
+      return loadFlight;
+    }
+    let options = { silent, snapshotOnly };
+    loadFlight = (async () => {
+      do {
+        queuedLoad = null;
+        await loadSnapshot(options);
+        options = queuedLoad;
+      } while (options && !destroyed && !deleting);
+    })().finally(() => (loadFlight = null));
+    return loadFlight;
+  }
+
+  async function loadSnapshot({ silent, snapshotOnly }) {
     if (!silent) loading = true;
     error = '';
+    const autostartBeforeLoad = vm?.autostart;
     try {
       const vmData = await api.getVM(vmId, vmNode, hv);
-      if (destroyed) return;
-      vm = vmData;
+      if (destroyed || deleting) return;
+      const autostartChanged = autostartSaving || vm?.autostart !== autostartBeforeLoad;
+      vm = snapshotOnly && autostartChanged ? { ...vmData, autostart: vm?.autostart } : vmData;
+      if (snapshotOnly && vmMeta) {
+        vm = {
+          ...vm,
+          alias: vmMeta.alias || '',
+          cover: vmMeta.cover || '',
+          groups: vmMeta.groups || [],
+        };
+      }
       loadError = null;
+      if (snapshotOnly) {
+        snapshots = await api.listSnapshots(vmId, vmNode, vmHvSel).catch(() => snapshots);
+        return;
+      }
       loading = false;
       if (!metricsRequested) {
         metricsRequested = true;
@@ -589,6 +624,7 @@
       // Secondary data, in the background: the page is already usable.
       void loadSecondary(vmData);
     } catch (e) {
+      if (destroyed || deleting) return;
       if (
         e.status === 403 ||
         (e.message && (e.message.toLowerCase().includes('forbidden') || e.message.includes('403')))
@@ -601,7 +637,7 @@
       error = e.message;
       loadError = e;
     } finally {
-      if (!silent) loading = false;
+      if (!destroyed && !silent) loading = false;
     }
   }
 
@@ -768,15 +804,14 @@
     }
   }
 
-  // Notes blur-autosave: only fires if the value actually changed since
-  // the last save (openIdentity / successful save updates eNotesOriginal).
   async function saveNotesIfChanged() {
     if (eNotes === eNotesOriginal) return;
+    const notes = eNotes;
     notesStatus = 'saving';
     notesError = '';
     try {
-      await api.updateVMMeta(vmId, { notes: eNotes }, vmNode, vmHvSel);
-      eNotesOriginal = eNotes;
+      await api.updateVMMeta(vmId, { notes }, vmNode, vmHvSel);
+      eNotesOriginal = notes;
       notesStatus = 'saved';
       later(() => {
         if (notesStatus === 'saved') notesStatus = '';
@@ -1107,12 +1142,13 @@
     }
     actionLoading = action;
     try {
+      let result;
       if (action === 'forceRebootVM') {
         await api.forceOffVM(vmId, vmNode, vmHvSel);
         await waitForState('shutoff', 30000);
         await api.startVM(vmId, vmNode, vmHvSel);
       } else {
-        await api[action](vmId, vmNode, vmHvSel);
+        result = await api[action](vmId, vmNode, vmHvSel);
       }
       const labels = {
         startVM: t('vmDetail.actionStarted'),
@@ -1123,9 +1159,13 @@
         resumeVM: t('vmDetail.actionResumed'),
         forceOffVM: t('vmDetail.actionForceOff'),
       };
-      toast.success(
-        t('vmDetail.vmActionToast', { label: labels[action] || t('vmDetail.actionUpdated') })
-      );
+      if (action === 'shutdownVM' && result?.confirmed === false) {
+        toast.warning(t('vmDetail.vmActionToast', { label: t('vmDetail.actionNotConfirmed') }));
+      } else {
+        toast.success(
+          t('vmDetail.vmActionToast', { label: labels[action] || t('vmDetail.actionUpdated') })
+        );
+      }
       await load();
     } catch (e) {
       toast.error(e.message, { duration: 0 });
@@ -1133,20 +1173,6 @@
       actionLoading = '';
       confirmState.open = false;
       confirmState.loading = false;
-    }
-  }
-
-  // One GET for the fields that move with the power state. The rest of load()
-  // is structural and does not need to re-run on a start/stop.
-  async function refreshVM() {
-    if (!vmId || deleting) return;
-    try {
-      const fresh = await api.getVM(vmId, vmNode, hv);
-      if (destroyed || !fresh) return;
-      vm = fresh;
-    } catch {
-      // Keep the state the event delivered; a transient failure must not
-      // blank the page.
     }
   }
 
@@ -1504,11 +1530,15 @@
           toast.success(t('vmDetail.diskRemoved'));
           await load();
         } catch (e) {
-          toast.error(e.message);
+          toast.error(detachErrorMessage(e), { duration: 0 });
           confirmState.loading = false;
         }
       },
     });
+  }
+
+  function detachErrorMessage(e) {
+    return e?.code === 'device_still_attached' ? t('vmDetail.deviceStillAttached') : e.message;
   }
 
   async function addNet() {
@@ -1550,7 +1580,7 @@
           toast.success(t('vmDetail.netRemoved'));
           await load();
         } catch (e) {
-          toast.error(e.message);
+          toast.error(detachErrorMessage(e), { duration: 0 });
           confirmState.loading = false;
         }
       },
@@ -1783,7 +1813,14 @@
         class="p-1.5 rounded-md hover:bg-muted text-muted-foreground hover:text-foreground transition-colors shrink-0"
         aria-label="Back"
       >
-        <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+        <svg
+          class="w-4 h-4"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          viewBox="0 0 24 24"
+          aria-hidden="true"
+        >
           <polyline points="15 18 9 12 15 6" />
         </svg>
       </button>
@@ -1883,8 +1920,13 @@
     </Alert>
   {/if}
 
-  {#if vm && (remoteVm || (isIncusInstance && vm.node))}
-    <RemoteNodeBanner {vm} node={registryNode} error={loadError} />
+  {#if vm && (remoteVm || isIncusInstance)}
+    <RemoteNodeBanner
+      {vm}
+      node={registryNode}
+      nodeLabel={remoteVm ? vm.node : nodeLabel}
+      error={loadError}
+    />
   {/if}
   {#if remoteVm && vmMeta?.template}
     <Alert variant="info">{t('vmDetail.remoteTemplateLocalOnly')}</Alert>
@@ -2174,7 +2216,7 @@
             </h2>
             <div class="space-y-2">
               {#key vm.state}
-                <div transition:fade={{ duration: 150 }}>
+                <div transition:fade={{ duration: motionDuration(150) }}>
                   {#if vm.state === 'shutoff' && vmMeta?.template}
                     <p class="text-xs text-muted-foreground text-center py-2">
                       {t('vmDetail.templateStartBlocked')}
@@ -3288,6 +3330,7 @@
                 stroke="currentColor"
                 stroke-width="1.5"
                 viewBox="0 0 24 24"
+                aria-hidden="true"
                 ><rect x="3" y="3" width="18" height="18" rx="2" /><circle
                   cx="8.5"
                   cy="8.5"
@@ -3376,6 +3419,7 @@
               stroke="currentColor"
               stroke-width="2"
               viewBox="0 0 24 24"
+              aria-hidden="true"
               ><path d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" /></svg
             >
             <span>{t('vmDetail.networkHotChangeHint')}</span>
@@ -3430,7 +3474,7 @@
                     />
                   </div>
                 </div>
-                {#if support && !support.supported}
+                {#if edit.vlan && support && !support.supported}
                   <p class="text-xs text-warning">
                     {t('vmDetail.vlanUnavailable', { reason: support.reason })}
                   </p>
@@ -3463,22 +3507,22 @@
           <textarea
             id="ident-notes"
             bind:value={eNotes}
-            onblur={() => saveNotesIfChanged()}
             rows="8"
             class="input !text-sm font-mono"
             placeholder={t('vmDetail.notesPlaceholder')}
           ></textarea>
-          <p class="text-xs text-muted-foreground mt-1 flex items-center gap-1.5">
+          <p role="status" class="text-xs text-muted-foreground mt-1 flex items-center gap-1.5">
             {#if notesStatus === 'saving'}
               <Spinner size="xs" />
               <span>{t('vmDetail.notesSaving')}</span>
-            {:else if notesStatus === 'saved'}
+            {:else if notesStatus === 'saved' && eNotes === eNotesOriginal}
               <svg
                 class="w-3 h-3 text-success"
                 fill="none"
                 stroke="currentColor"
                 stroke-width="2.5"
-                viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12" /></svg
+                viewBox="0 0 24 24"
+                aria-hidden="true"><polyline points="20 6 9 17 4 12" /></svg
               >
               <span class="text-success">{t('vmDetail.notesSaved')}</span>
             {:else if notesStatus === 'error'}
@@ -3488,6 +3532,7 @@
                 stroke="currentColor"
                 stroke-width="2"
                 viewBox="0 0 24 24"
+                aria-hidden="true"
                 ><circle cx="12" cy="12" r="10" /><line x1="12" y1="8" x2="12" y2="12" /><line
                   x1="12"
                   y1="16"
@@ -3496,10 +3541,16 @@
                 /></svg
               >
               <span class="text-destructive">{notesError}</span>
-            {:else}
-              <span>{t('vmDetail.autoSaves')}</span>
             {/if}
           </p>
+        </div>
+        <div class="flex justify-end pt-2">
+          <Button
+            onclick={saveNotesIfChanged}
+            disabled={eNotes === eNotesOriginal || notesStatus === 'saving'}
+          >
+            {t('common.save')}
+          </Button>
         </div>
       </div>
     {:else if identityTab === 'groups'}

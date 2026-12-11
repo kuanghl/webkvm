@@ -8,6 +8,12 @@ INSTALL="${ROOT}/packaging/standalone/install.sh"
 bash -n "${INSTALL}"
 bash -n "${ROOT}/scripts/install-webkvm.sh"
 
+# Missing optional configuration must not prevent systemd from starting.
+grep -Eq '^ReadWritePaths=.* -/etc/webkvm([[:space:]]|$)' "${ROOT}/scripts/webkvm.service"
+grep -Eq '^ReadWritePaths=.* -/etc/webkvm([[:space:]]|$)' "${INSTALL}"
+grep -Eq '^ReadWritePaths=.* -/var/lib/libvirt([[:space:]]|$)' "${ROOT}/scripts/webkvm.service"
+grep -Eq '^ReadWritePaths=.* -/var/lib/libvirt([[:space:]]|$)' "${INSTALL}"
+
 # Legacy invariants that must survive.
 grep -F 'WEBKVM_BINARY_SHA256' "${INSTALL}" >/dev/null
 grep -F 'HEALTH_FILE' "${INSTALL}" >/dev/null
@@ -140,9 +146,8 @@ fi
 # difference between a failed update and a host left with no service at all.
 # A single instance (two runs race over backup/stop/rename)...
 grep -F 'flock -n 9' "${ROOT}/packaging/standalone/update.sh" >/dev/null
-# ...a rollback that cannot abort under `set -e` before it restarts the
-# service (a bare `install` there used to exit silently, leaving it down)...
-grep -F 'restored=1' "${ROOT}/packaging/standalone/update.sh" >/dev/null
+# ...verified rollback and updater replacement with mocked system commands...
+bash "${ROOT}/packaging/standalone/test-updater.sh"
 # ...and cleanup of the downloaded binary on every exit path, not just the
 # happy one.
 grep -F 'trap cleanup EXIT' "${ROOT}/packaging/standalone/update.sh" >/dev/null

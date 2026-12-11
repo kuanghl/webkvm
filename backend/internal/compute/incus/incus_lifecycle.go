@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	incusclient "github.com/lxc/incus/v7/client"
 	"github.com/lxc/incus/v7/shared/api"
@@ -85,7 +86,9 @@ func (b *IncusBackend) DomainExists(name string) (bool, error) {
 }
 
 func (b *IncusBackend) DeleteDomain(id string) error {
+	finish := b.trackInstanceMutation(id, api.EventLifecycleInstanceDeleted)
 	op, err := b.client.DeleteInstance(id)
+	defer finish(err == nil)
 	if err != nil {
 		return err
 	}
@@ -145,9 +148,11 @@ func (b *IncusBackend) CloneDomain(id string, req models.CloneVMRequest) (models
 	}
 	source.Devices = devices
 
+	finish := b.trackInstanceMutation(name, api.EventLifecycleInstanceCreated)
 	op, err := b.client.CopyInstance(b.client, *source, &incusclient.InstanceCopyArgs{
 		Name: name, InstanceOnly: true,
 	})
+	defer finish(err == nil)
 	if err != nil {
 		return models.VM{}, err
 	}
@@ -250,13 +255,9 @@ func (b *IncusBackend) CreateDomain(req models.CreateVMRequest) (models.VM, erro
 	if err := b.authorizeSpec(req.Scope, req.Privileged, req.Nesting, req.Profiles); err != nil {
 		return models.VM{}, err
 	}
-	nestingDefault := "false"
-	if req.Scope.Admin || req.Scope.CanNesting {
-		nestingDefault = "true"
-	}
 	config := map[string]string{
 		"boot.autostart":   "true",
-		"security.nesting": nestingDefault,
+		"security.nesting": "false",
 	}
 	if req.VCPUs > 0 {
 		config["limits.cpu"] = strconv.Itoa(req.VCPUs)
@@ -272,6 +273,17 @@ func (b *IncusBackend) CreateDomain(req models.CreateVMRequest) (models.VM, erro
 	}
 	if req.Nesting != nil {
 		config["security.nesting"] = strconv.FormatBool(*req.Nesting)
+	}
+	if rawIDMap, err := compute.ValidateRawIDMap(req.RawIDMap); err != nil {
+		return models.VM{}, err
+	} else if rawIDMap != "" {
+		if strings.EqualFold(req.Type, "vm") {
+			return models.VM{}, fmt.Errorf("%w: raw.idmap is only supported on unprivileged containers", compute.ErrInvalidInput)
+		}
+		if req.Privileged != nil && *req.Privileged {
+			return models.VM{}, fmt.Errorf("%w: raw.idmap cannot be used on privileged containers", compute.ErrInvalidInput)
+		}
+		config["raw.idmap"] = rawIDMap
 	}
 	profiles := req.Profiles
 	if len(profiles) == 0 {
@@ -305,6 +317,7 @@ func (b *IncusBackend) CreateDomain(req models.CreateVMRequest) (models.VM, erro
 		ci := cloudinit.Config{
 			User:            req.CloudInit.User,
 			Password:        req.CloudInit.Password,
+			SudoNoPassword:  req.CloudInit.SudoNoPassword,
 			SSHKey:          req.CloudInit.SSHKey,
 			Hostname:        req.CloudInit.Hostname,
 			ProvisionScript: req.CloudInit.ProvisionScript,
@@ -320,9 +333,15 @@ func (b *IncusBackend) CreateDomain(req models.CreateVMRequest) (models.VM, erro
 			config[k] = v
 		}
 	}
+	meta := models.VMMeta{OwnerID: req.OwnerID}
 	var ciNetworks []models.CloudInitNetworkConfig
 	if req.CloudInit != nil {
 		ciNetworks = req.CloudInit.Networks
+		meta.CiUser = req.CloudInit.User
+	}
+	if meta.OwnerID != "" || meta.CiUser != "" {
+		meta.UpdatedAt = time.Now().Unix()
+		applyMetaToConfig(config, meta)
 	}
 	config["user.network-config"] = lxdNetworkConfig(devices, ciNetworks)
 	source := api.InstanceSource{Type: "image"}
@@ -351,14 +370,23 @@ func (b *IncusBackend) CreateDomain(req models.CreateVMRequest) (models.VM, erro
 	if target != "" {
 		creator = b.client.UseTarget(target)
 	}
+	finish := b.trackInstanceMutation(req.Name, api.EventLifecycleInstanceCreated)
 	op, err := creator.CreateInstance(post)
+	defer finish(err == nil)
 	if err != nil {
 		return models.VM{}, err
 	}
 	if err := waitOperation(op); err != nil {
 		return models.VM{}, err
 	}
-	return b.GetDomain(req.Name)
+	vm, err := b.GetDomain(req.Name)
+	if err != nil {
+		vm = instanceToVM(&api.Instance{
+			Name: req.Name, Type: string(post.Type), Location: target, InstancePut: post.InstancePut,
+		})
+		vm.CreateWarning = "Instance created, but its details could not be read"
+	}
+	return vm, nil
 }
 
 // UpdateDomain updates a container's writable properties: name, CPU/RAM, and options.
@@ -411,30 +439,50 @@ func (b *IncusBackend) UpdateDomain(id string, req models.UpdateVMRequest) (mode
 				delete(cfg, "limits.memory")
 			}
 		}
-		op, err := b.client.UpdateInstance(id, api.InstancePut{
+		if err := b.updateInstance(id, api.InstancePut{
 			Config:      cfg,
 			Devices:     inst.Devices,
 			Profiles:    inst.Profiles,
 			Description: inst.Description,
-		}, etag)
-		if err != nil {
-			return models.VM{}, err
-		}
-		if err := waitOperation(op); err != nil {
+		}, etag, waitOperation); err != nil {
 			return models.VM{}, err
 		}
 	}
-	if req.Privileged != nil || req.Nesting != nil || req.Autostart != nil || req.Profiles != nil || req.GPU != nil {
+	if req.Privileged != nil || req.Nesting != nil || req.RawIDMap != nil || req.Autostart != nil || req.Profiles != nil || req.GPU != nil {
 		inst, etag, err := b.client.GetInstance(id)
 		if err != nil {
 			return models.VM{}, err
 		}
 		cfg := inst.Config
+		if cfg == nil {
+			cfg = make(map[string]string)
+		}
+		effectivePrivileged := cfg["security.privileged"] == "true"
 		if req.Privileged != nil {
 			if inst.StatusCode == api.Running {
 				return models.VM{}, fmt.Errorf("cannot change security.privileged while the container is running — stop it first")
 			}
+			effectivePrivileged = *req.Privileged
 			cfg["security.privileged"] = strconv.FormatBool(*req.Privileged)
+		}
+		if req.RawIDMap != nil {
+			rawIDMap, err := compute.ValidateRawIDMap(*req.RawIDMap)
+			if err != nil {
+				return models.VM{}, err
+			}
+			if rawIDMap != "" {
+				if inst.Type == string(api.InstanceTypeVM) {
+					return models.VM{}, fmt.Errorf("%w: raw.idmap is only supported on unprivileged containers", compute.ErrInvalidInput)
+				}
+				if effectivePrivileged {
+					return models.VM{}, fmt.Errorf("%w: raw.idmap cannot be used on privileged containers (disable security.privileged first)", compute.ErrInvalidInput)
+				}
+				cfg["raw.idmap"] = rawIDMap
+			} else {
+				delete(cfg, "raw.idmap")
+			}
+		} else if effectivePrivileged && cfg["raw.idmap"] != "" {
+			return models.VM{}, fmt.Errorf("%w: cannot enable security.privileged while raw.idmap is configured (clear raw.idmap first)", compute.ErrInvalidInput)
 		}
 		if req.Nesting != nil {
 			cfg["security.nesting"] = strconv.FormatBool(*req.Nesting)
@@ -465,16 +513,12 @@ func (b *IncusBackend) UpdateDomain(id string, req models.UpdateVMRequest) (mode
 				}
 			}
 		}
-		op, err := b.client.UpdateInstance(id, api.InstancePut{
+		if err := b.updateInstance(id, api.InstancePut{
 			Config:      cfg,
 			Devices:     devices,
 			Profiles:    profiles,
 			Description: inst.Description,
-		}, etag)
-		if err != nil {
-			return models.VM{}, err
-		}
-		if err := waitOperation(op); err != nil {
+		}, etag, waitOperation); err != nil {
 			return models.VM{}, err
 		}
 	}

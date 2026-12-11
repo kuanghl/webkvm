@@ -1,9 +1,15 @@
 package api
 
 import (
+	"io"
 	"net/http"
 	"strings"
+	"time"
 )
+
+// uploadReadTimeout is how long an actual upload read may take. Bulk upload
+// handlers extend the server ReadTimeout while they stream.
+const uploadReadTimeout = 2 * time.Minute
 
 // defaultMaxBodyBytes caps the size of an ordinary JSON request body.
 //
@@ -11,20 +17,6 @@ import (
 // JSON payloads in the tree are a firewall ruleset import and a
 // cloud-init snippet, both of which are bounded well below this.
 const defaultMaxBodyBytes int64 = 1 << 20
-
-// bulkUploadPrefixes are the routes that stream large binaries (ISOs,
-// disk images, OVAs, VM imports, backup restores). They install their
-// OWN, much larger http.MaxBytesReader — see UploadISO, UploadDisk and
-// friends in storage.go — so the global cap must not apply to them.
-// Everything else — including /api/firewall/import, which installs its
-// own 1 MB cap, and the appliance deploy endpoints, which take small
-// JSON — is covered by the global limit.
-var bulkUploadPrefixes = []string{
-	"/api/storage/upload-iso",
-	"/api/storage/upload-disk",
-	"/api/media/upload",
-	"/api/vms/import",
-}
 
 // ownLimitRoutes are per-resource upload routes whose path carries an
 // id segment, so they cannot be matched by prefix. Each entry is a
@@ -36,13 +28,23 @@ var ownLimitRoutes = []struct{ prefix, suffix string }{
 	{"/api/ssh-machines/", "/transfers"},
 }
 
-// exemptFromGlobalLimit reports whether path is a route that installs
-// its own, larger body limit.
-func exemptFromGlobalLimit(path string) bool {
-	for _, p := range bulkUploadPrefixes {
-		if strings.HasPrefix(path, p) {
-			return true
-		}
+// exemptFromGlobalLimit matches only POST upload routes whose handlers
+// install their own, larger MaxBytesReader.
+func exemptFromGlobalLimit(r *http.Request) bool {
+	if r.Method != http.MethodPost {
+		return false
+	}
+	// Match the routing path chi uses, including escaped segments.
+	path := r.URL.RawPath
+	if path == "" {
+		path = r.URL.Path
+	}
+	return exemptUploadPath(path)
+}
+
+func exemptUploadPath(path string) bool {
+	if isBulkUploadPath(path) {
+		return true
 	}
 	for _, rt := range ownLimitRoutes {
 		if !strings.HasPrefix(path, rt.prefix) || !strings.HasSuffix(path, rt.suffix) {
@@ -57,6 +59,34 @@ func exemptFromGlobalLimit(path string) bool {
 		}
 	}
 	return false
+}
+
+func isBulkUploadPath(path string) bool {
+	switch path {
+	case "/api/storage/upload-iso", "/api/storage/upload-iso/raw",
+		"/api/storage/upload-disk", "/api/media/upload",
+		"/api/vms/import", "/api/vms/import-ova":
+		return true
+	}
+	return false
+}
+
+// uploadBody extends the read deadline only when the handler actually reads
+// the upload; rejected requests keep the server deadline for cleanup.
+type uploadBody struct {
+	io.ReadCloser
+	controller *http.ResponseController
+	eof        bool
+}
+
+func (b *uploadBody) Read(p []byte) (int, error) {
+	if b.eof {
+		return 0, io.EOF
+	}
+	_ = b.controller.SetReadDeadline(time.Now().Add(uploadReadTimeout))
+	n, err := b.ReadCloser.Read(p)
+	b.eof = err == io.EOF
+	return n, err
 }
 
 // limitRequestBody caps how many bytes a handler can read from a request.
@@ -79,7 +109,10 @@ func limitRequestBody(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if exemptFromGlobalLimit(r.URL.Path) {
+		if exemptFromGlobalLimit(r) {
+			if isBulkUploadPath(r.URL.Path) {
+				r.Body = &uploadBody{ReadCloser: r.Body, controller: http.NewResponseController(w)}
+			}
 			next.ServeHTTP(w, r)
 			return
 		}

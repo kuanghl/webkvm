@@ -69,8 +69,7 @@ export function applyJobEvent(job) {
     title,
     pct,
     stage: job.stage || '',
-    message:
-      job.message || (job.status === 'queued' ? t('taskCenter.queuedMessage') : `${pct}%`),
+    message: job.message || (job.status === 'queued' ? t('taskCenter.queuedMessage') : `${pct}%`),
     status: 'running',
   });
 }

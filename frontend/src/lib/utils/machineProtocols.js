@@ -57,9 +57,7 @@ export const PROTOCOLS = {
 export const PROTOCOL_VALUES = Object.keys(PROTOCOLS);
 
 /** The protocols the create/detail forms offer (no host card). */
-export const CREATABLE_PROTOCOLS = PROTOCOL_VALUES.filter(
-  (p) => PROTOCOLS[p].creatable
-);
+export const CREATABLE_PROTOCOLS = PROTOCOL_VALUES.filter((p) => PROTOCOLS[p].creatable);
 
 export function protocolIcon(p, fallback = null) {
   return PROTOCOLS[p]?.icon ?? fallback;

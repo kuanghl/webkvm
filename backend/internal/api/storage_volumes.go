@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -16,6 +18,7 @@ import (
 	"webkvm/internal/config"
 	"webkvm/internal/diskprobe"
 	"webkvm/internal/models"
+	"webkvm/internal/volumes"
 )
 
 func (h *Handler) ListVolumes(w http.ResponseWriter, r *http.Request) {
@@ -140,12 +143,12 @@ func (h *Handler) ProbeStorageDisk(w http.ResponseWriter, r *http.Request) {
 		job := h.jobsRegistry().submitJob(jobOwner(r), "disk-probe", func() (any, error) {
 			cctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
 			defer cancel()
-			return diskprobe.Deep(cctx, req.Path, inspector), nil
+			return diskprobe.Deep(cctx, safePath, inspector), nil
 		})
 		jsonResp(w, http.StatusAccepted, job)
 		return
 	}
-	res, err := diskprobe.Basic(r.Context(), req.Path)
+	res, err := diskprobe.Basic(r.Context(), safePath)
 	if err != nil {
 		jsonErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -180,6 +183,10 @@ func (h *Handler) CreateVolume(w http.ResponseWriter, r *http.Request) {
 			jsonErr(w, http.StatusForbidden, err.Error())
 			return
 		}
+		if u.Quota.MaxDiskGB > 0 || u.Quota.PoolQuotas[req.Pool] > 0 {
+			jsonErr(w, http.StatusForbidden, "standalone volume creation is unavailable when disk quota applies; contact an administrator")
+			return
+		}
 		if err := h.checkDiskQuota(owner, map[string]int64{req.Pool: req.Capacity}); err != nil {
 			jsonErr(w, http.StatusConflict, err.Error())
 			return
@@ -189,6 +196,12 @@ func (h *Handler) CreateVolume(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		jsonErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if h.volumeOwners != nil {
+		// req.Capacity is in GB (the libvirt XML uses unit='G').
+		_ = h.volumeOwners.Set(req.Pool, vol.Name, volumes.Owner{
+			Owner: owner, CreatedAt: time.Now().UTC(), Capacity: req.Capacity << 30,
+		})
 	}
 	jsonResp(w, http.StatusCreated, vol)
 }
@@ -220,6 +233,9 @@ func (h *Handler) DeleteVolume(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if h.volumeOwners != nil {
+		_ = h.volumeOwners.Delete(pool, name)
+	}
 	jsonResp(w, http.StatusOK, map[string]string{"status": "deleted"})
 }
 
@@ -241,9 +257,14 @@ func (h *Handler) ResizeVolume(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusBadRequest, "capacity must be positive")
 		return
 	}
-	owner, role, _ := audit.FromRequest(r)
+	// Keep the requested capacity representable in the registry's byte units.
+	if req.Capacity > math.MaxInt64>>30 {
+		jsonErr(w, http.StatusBadRequest, "capacity is too large")
+		return
+	}
+	caller, role, _ := audit.FromRequest(r)
 	if role != models.RoleAdmin {
-		u, uerr := h.userStore.Get(owner)
+		u, uerr := h.userStore.Get(caller)
 		if uerr != nil {
 			jsonErr(w, http.StatusUnauthorized, "user not found")
 			return
@@ -252,13 +273,50 @@ func (h *Handler) ResizeVolume(w http.ResponseWriter, r *http.Request) {
 			jsonErr(w, http.StatusForbidden, err.Error())
 			return
 		}
-		if cur, err := h.compute.GetStorageVolume(pool, name); err == nil {
-			delta := req.Capacity - bytesToGB(cur.Capacity)
-			if delta > 0 {
-				if err := h.checkDiskQuota(owner, map[string]int64{pool: delta}); err != nil {
-					jsonErr(w, http.StatusConflict, err.Error())
+	}
+	ok, err := h.requireVolumeAccess(r, pool, name)
+	if err != nil {
+		if errors.Is(err, compute.ErrVolumeNotFound) {
+			jsonErr(w, http.StatusNotFound, err.Error())
+		} else {
+			jsonErr(w, http.StatusBadGateway, "could not verify volume attachments")
+		}
+		return
+	}
+	if !ok {
+		jsonErr(w, http.StatusForbidden, "access denied: the volume belongs to another user, or it is not attached to a VM you can access")
+		return
+	}
+	if h.assertNoBackingDependents(w, fmt.Sprintf("volume %s/%s", pool, name), pool, name) {
+		return
+	}
+	if role != models.RoleAdmin {
+		cur, err := h.compute.GetStorageVolume(pool, name)
+		if err != nil {
+			if errors.Is(err, compute.ErrVolumeNotFound) {
+				jsonErr(w, http.StatusNotFound, err.Error())
+			} else {
+				jsonErr(w, http.StatusBadGateway, "could not verify volume capacity")
+			}
+			return
+		}
+		if req.Capacity > cur.Capacity/(1<<30) {
+			charges, err := h.volumeGrowthCharges(pool, name, cur.Path, req.Capacity)
+			if err != nil {
+				jsonErr(w, http.StatusServiceUnavailable, "could not verify volume quota attribution")
+				return
+			}
+			for owner, byPool := range charges {
+				release, err := h.reserveDiskQuota(owner, byPool)
+				if err != nil {
+					msg := "volume growth exceeds quota or quota could not be verified"
+					if owner == caller {
+						msg = err.Error()
+					}
+					jsonErr(w, http.StatusConflict, msg)
 					return
 				}
+				defer release()
 			}
 		}
 	}
@@ -270,5 +328,56 @@ func (h *Handler) ResizeVolume(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if h.volumeOwners != nil {
+		if rec, ok := h.volumeOwners.Get(pool, name); ok {
+			rec.Capacity = req.Capacity << 30
+			_ = h.volumeOwners.Set(pool, name, rec)
+		}
+	}
 	jsonResp(w, http.StatusOK, map[string]string{"status": "resized"})
+}
+
+// volumeGrowthCharges mirrors diskUsageByPool and standaloneUsageByPool.
+// Attached disks are billed to their VM owners, even when the registry
+// names a different owner. Each counted attachment contributes to usage.
+func (h *Handler) volumeGrowthCharges(pool, name, path string, capacityGB int64) (map[string]map[string]int64, error) {
+	vms, err := h.compute.ListDomains()
+	if err != nil {
+		return nil, err
+	}
+	charges := map[string]map[string]int64{}
+	addCharge := func(owner, chargedPool string, currentGB int64) {
+		if charges[owner] == nil {
+			charges[owner] = map[string]int64{}
+		}
+		charges[owner][chargedPool] += max(0, capacityGB-currentGB)
+	}
+	billedAsStandalone := true
+	for _, vm := range vms {
+		for _, disk := range vm.Disks {
+			if disk.Source == "" {
+				continue
+			}
+			sameVolumeKey := disk.Pool == pool && filepath.Base(disk.Source) == name
+			if sameVolumeKey {
+				billedAsStandalone = false
+			}
+			if !sameVolumeKey && disk.Source != path {
+				continue
+			}
+			if !countsAgainstQuota(disk) || vm.OwnerID == "" {
+				continue
+			}
+			addCharge(vm.OwnerID, disk.Pool, disk.SizeGB)
+		}
+	}
+	if billedAsStandalone && h.volumeOwners != nil {
+		if rec, ok := h.volumeOwners.Get(pool, name); ok && rec.Owner != "" {
+			addCharge(rec.Owner, pool, bytesToGB(rec.Capacity))
+		}
+	}
+	if len(charges) == 0 {
+		return nil, errors.New("volume has no verifiable accounting owner")
+	}
+	return charges, nil
 }

@@ -6,6 +6,7 @@
   import { events } from './lib/stores/events.svelte.js';
   import { refreshBranding } from './lib/stores/branding.svelte.js';
   import { initJobSync } from './lib/stores/jobs.svelte.js';
+  import { motionDuration } from './lib/utils/motion.js';
   import { t } from './lib/i18n.svelte.js';
   import Login from './routes/Login.svelte';
   import Layout from './lib/components/Layout.svelte';
@@ -40,6 +41,10 @@
     storage: () => import('./routes/Storage.svelte'),
     media: () => import('./routes/Media.svelte'),
     networks: () => import('./routes/Networks.svelte'),
+    migration: () =>
+      auth.role === 'admin'
+        ? import('./routes/Migration.svelte')
+        : Promise.resolve({ default: AccessDenied }),
     users: () => import('./routes/Users.svelte'),
     nodes: () => import('./routes/Nodes.svelte'),
     snapshots: () => import('./routes/Snapshots.svelte'),
@@ -62,7 +67,21 @@
   // reload.
   let loadError = $state(null);
 
+  // RBAC: if the matched route declares a `roles` list and the
+  // current role isn't in it, render AccessDenied.
+  const access = $derived.by(() => {
+    if (!auth.isLoggedIn) return { allowed: true };
+    if (!route.roles) return { allowed: true };
+    if (route.roles.includes(auth.role || '')) return { allowed: true };
+    return { allowed: false, reason: `Requires role: ${route.roles.join(' or ')}` };
+  });
+
   $effect(() => {
+    if (!auth.isLoggedIn || !access.allowed) {
+      PageComponent = null;
+      loadError = null;
+      return;
+    }
     const loader = routeLoaders[route.name];
     if (!loader) {
       PageComponent = null;
@@ -88,6 +107,7 @@
   });
 
   function retryLoad() {
+    if (!auth.isLoggedIn || !access.allowed) return;
     const loader = routeLoaders[route.name];
     if (!loader) return;
     loadError = null;
@@ -166,15 +186,6 @@
     }
   });
 
-  // RBAC: if the matched route declares a `roles` list and the
-  // current role isn't in it, render AccessDenied.
-  const access = $derived.by(() => {
-    if (!auth.isLoggedIn) return { allowed: true };
-    if (!route.roles) return { allowed: true };
-    if (route.roles.includes(auth.role || '')) return { allowed: true };
-    return { allowed: false, reason: `Requires role: ${route.roles.join(' or ')}` };
-  });
-
   // On session changes, re-validate the cached user/role by calling
   // /auth/me so a freshly-demoted user doesn't keep stale perms.
   $effect(() => {
@@ -222,7 +233,7 @@
       {#key route.name + (route.params.id || '')}
         <!-- 200ms matches --motion-slow (app.css): a full route swap is the
              largest-surface transition in the app. -->
-        <div in:fly={{ y: 6, duration: 200 }}>
+        <div in:fly={{ y: 6, duration: motionDuration(200) }}>
           {#if !routeLoaders[route.name]}
             <NotFound />
           {:else if loadError}

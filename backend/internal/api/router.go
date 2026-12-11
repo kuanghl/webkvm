@@ -1,6 +1,7 @@
 package api
 
 import (
+	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
@@ -28,9 +29,11 @@ import (
 	"webkvm/internal/notify"
 	"webkvm/internal/sshmachines"
 	"webkvm/internal/sysutil"
+	"webkvm/internal/teams"
 	"webkvm/internal/tokens"
 	"webkvm/internal/user"
 	"webkvm/internal/vmsched"
+	"webkvm/internal/volumes"
 	"webkvm/internal/webpush"
 
 	"github.com/go-chi/chi/v5"
@@ -83,6 +86,10 @@ type RouterDeps struct {
 	IncusMetrics   *incus.MetricsCollector
 }
 
+func configuredCORSOrigins(value string) []string {
+	return strings.FieldsFunc(value, func(r rune) bool { return r == ',' || r == ' ' })
+}
+
 // newHandler builds the API Handler and every derived collaborator from
 // the subsystems NewRouter receives, and runs the one-shot wiring that
 // needs a Handler to exist (scheduled-upgrade callback, media dirs, the
@@ -91,6 +98,11 @@ type RouterDeps struct {
 func newHandler(deps RouterDeps) *Handler {
 	cfg := deps.Cfg
 	snippetsStore, _ := cloudinit.NewSnippetStore(cfg.DataDir)
+	volumeOwners, _ := volumes.New(cfg.DataDir)
+	teamStore, teamErr := teams.New(cfg.DataDir)
+	if teamErr != nil {
+		slog.Error("loading teams", "error", teamErr)
+	}
 
 	var clusterFW *firewall.ClusterManager
 	if deps.FirewallStore != nil {
@@ -100,48 +112,52 @@ func newHandler(deps RouterDeps) *Handler {
 	}
 
 	h := &Handler{
-		lv:            deps.Libvirt,
-		compute:       deps.Compute,
-		auth:          deps.Auth,
-		loginLimiter:  deps.LoginLimiter,
-		jail:          deps.Jail,
-		userStore:     deps.Users,
-		cfg:           cfg,
-		hub:           deps.Events,
-		gs:            newGroupsStore(cfg.GroupsFile()),
-		appStore:      appliances.NewStore(cfg.AppliancesFile()),
-		helperScripts: helperscripts.NewStore(cfg.HelperScriptsFile()),
-		metrics:       deps.VMMetrics,
-		hostMetrics:   deps.HostMetrics,
-		audit:         deps.Audit,
-		settings:      deps.Settings,
-		tokens:        deps.Tokens,
-		nodes:         deps.Nodes,
-		sshKeys:       nodes.SharedSSHKeyStore(cfg.DataDir),
-		libvirtPool:   deps.LibvirtPool,
-		jobs:          newJobRegistry(cfg.DataDir),
-		backupStore:   deps.BackupStore,
-		backupRunner:  deps.BackupRunner,
-		notifier:      deps.Notifier,
-		fwStore:       deps.FirewallStore,
-		fwMgr:         deps.FirewallMgr,
-		clusterFW:     clusterFW,
-		haInstall:     hainstall.New(cfg.DataDir, sysutil.DefaultRunner),
-		vmSchedStore:  deps.VMSchedStore,
-		vmScheduler:   deps.VMScheduler,
-		hostSched:     deps.HostSchedStore,
-		hostScheduler: deps.HostScheduler,
-		snippets:      snippetsStore,
-		metricHist:    deps.MetricHistory,
-		alerter:       deps.Alerter,
-		incusMetrics:  deps.IncusMetrics,
-		webauthn:      auth.NewWebAuthnManager(cfg),
-		workloads:     newWorkloadStore(cfg.DataDir),
-		StartedAt:     time.Now(),
-		hostMonitor:   monitor.NewHostMonitor(),
-		oidc:          deps.OIDC,
-		webPush:       deps.WebPush,
-		machines:      sshmachines.NewStore(cfg.SSHMachinesFile(), cfg.SSHMachineSecretsFile()),
+		lv:              deps.Libvirt,
+		compute:         deps.Compute,
+		auth:            deps.Auth,
+		loginLimiter:    deps.LoginLimiter,
+		jail:            deps.Jail,
+		userStore:       deps.Users,
+		teams:           teamStore,
+		volumeOwners:    volumeOwners,
+		reservations:    newQuotaReservations(),
+		workloadStarter: NewWorkloadStarter(deps.Compute, deps.Users),
+		cfg:             cfg,
+		hub:             deps.Events,
+		gs:              newGroupsStore(cfg.GroupsFile()),
+		appStore:        appliances.NewStore(cfg.AppliancesFile()),
+		helperScripts:   helperscripts.NewStore(cfg.HelperScriptsFile()),
+		metrics:         deps.VMMetrics,
+		hostMetrics:     deps.HostMetrics,
+		audit:           deps.Audit,
+		settings:        deps.Settings,
+		tokens:          deps.Tokens,
+		nodes:           deps.Nodes,
+		sshKeys:         nodes.SharedSSHKeyStore(cfg.DataDir),
+		libvirtPool:     deps.LibvirtPool,
+		jobs:            newJobRegistry(cfg.DataDir),
+		backupStore:     deps.BackupStore,
+		backupRunner:    deps.BackupRunner,
+		notifier:        deps.Notifier,
+		fwStore:         deps.FirewallStore,
+		fwMgr:           deps.FirewallMgr,
+		clusterFW:       clusterFW,
+		haInstall:       hainstall.New(cfg.DataDir, sysutil.DefaultRunner),
+		vmSchedStore:    deps.VMSchedStore,
+		vmScheduler:     deps.VMScheduler,
+		hostSched:       deps.HostSchedStore,
+		hostScheduler:   deps.HostScheduler,
+		snippets:        snippetsStore,
+		metricHist:      deps.MetricHistory,
+		alerter:         deps.Alerter,
+		incusMetrics:    deps.IncusMetrics,
+		webauthn:        auth.NewWebAuthnManager(cfg),
+		workloads:       newWorkloadStore(cfg.DataDir),
+		StartedAt:       time.Now(),
+		hostMonitor:     monitor.NewHostMonitor(),
+		oidc:            deps.OIDC,
+		webPush:         deps.WebPush,
+		machines:        sshmachines.NewStore(cfg.SSHMachinesFile(), cfg.SSHMachineSecretsFile()),
 	}
 	// Job events are owner-filtered by the SSE handler, exactly like the REST
 	// endpoints; without a hub (tests) publishing is a no-op.
@@ -193,6 +209,12 @@ func newHandler(deps RouterDeps) *Handler {
 	}
 
 	h.EnsureMediaDirs()
+	// Record volume ownership from the evidence libvirt already has. It
+	// runs in the background: until it finishes, requireVolumeAccess keeps
+	// using the attachment rule, so nobody is blocked while the pools are
+	// scanned.
+	go h.migrateVolumeOwnership()
+	go h.migrateTeams()
 	return h
 }
 
@@ -214,7 +236,7 @@ func NewRouter(deps RouterDeps) (*chi.Mux, *Handler) {
 	r.Use(securityHeaders)
 	r.Use(requestLogger)
 	r.Use(limitRequestBody)
-	origins := strings.FieldsFunc(cfg.CORSOrigin, func(r rune) bool { return r == ',' || r == ' ' })
+	origins := configuredCORSOrigins(cfg.CORSOrigin)
 	// V13-SEC-01: cookie sessions need AllowCredentials when a real
 	// cross-origin deployment is configured (explicit origins). A
 	// wildcard "*" cannot carry credentials, so it stays as-is
@@ -287,6 +309,9 @@ func NewRouter(deps RouterDeps) (*chi.Mux, *Handler) {
 	r.Get("/api/alerts/incidents", h.ListIncidents)
 	r.With(auth.RequireRole(modelsRoleAdmin())).Delete("/api/alerts/incidents/resolved", h.ClearResolvedIncidents)
 	r.Get("/api/tags", h.ListAllTags)
+	r.Get("/api/teams", h.ListTeams)
+	r.With(auth.RequireRole(modelsRoleAdmin())).Put("/api/teams/{name}", h.PutTeam)
+	r.With(auth.RequireRole(modelsRoleAdmin())).Delete("/api/teams/{name}", h.DeleteTeam)
 	r.Get("/api/events", h.EventsSSE)
 	r.Post("/api/events/ticket", h.EventsTicket)
 
@@ -318,6 +343,25 @@ func NewRouter(deps RouterDeps) (*chi.Mux, *Handler) {
 		r.Use(auth.RequireAtLeast("admin"))
 		r.Get("/api/host/terminal", h.HostTerminal)
 		r.Post("/api/host/terminal-ticket", h.HostTerminalTicket)
+	})
+
+	// Migration from Proxmox VE. Admin-only: the page keeps a list of prepared
+	// nodes and the server performs the transfer. Preparing a node asks for
+	// its root password, authorises the cluster SSH key, creates a
+	// least-privilege API token and pins both host keys.
+	r.Group(func(r chi.Router) {
+		r.Use(auth.RequireAtLeast("admin"))
+		r.Get("/api/pve/sources", h.ListPVESources)
+		r.Post("/api/pve/probe", h.ProbePVE)
+		r.Post("/api/pve/sources", h.AddPVESource)
+		r.Post("/api/pve/sources/{host}/test", h.TestPVESource)
+		r.Delete("/api/pve/sources/{host}", h.RemovePVESource)
+		r.Post("/api/pve/sources/{host}/guests", h.ListPVESourceGuests)
+		r.Post("/api/pve/sources/{host}/browse", h.BrowsePVESource)
+		r.Post("/api/pve/sources/{host}/preflight", h.PreflightPVESource)
+		r.Post("/api/pve/sources/{host}/import", h.ImportFromPVESource)
+		r.Post("/api/pve/export", h.ExportToPVE)
+		r.Post("/api/pve/discover", h.DiscoverPVEHosts)
 	})
 
 	// VM templates.

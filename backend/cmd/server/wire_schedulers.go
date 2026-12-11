@@ -171,6 +171,7 @@ func wireSchedulers(d schedulerDeps) *schedulerStack {
 		// re-emit the live bans or the jail_blacklist set would come back
 		// empty while the jail still lists those IPs as banned.
 		fwMgr.SetJailBans(jail.ActiveBans)
+		fwMgr.SetJailWebBans(jail.ActiveWebBans)
 		if n := jail.ReapplyBans(); n > 0 {
 			logger.Info("jail_bans_restored", "count", n)
 		}

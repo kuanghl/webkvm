@@ -699,22 +699,191 @@ Validated live in that lab (v0.1.12): standby failover, two real fence events
 (10/10), managed SSH key rotation/test/rollback, remote VM editing and the
 noVNC console through a real browser.
 
-Not tested live:
+### 10.1 Phase 0 lab results (v0.1.14-fix02, 2026-11-26)
+
+Three Ubuntu 24.04 VMs on Proxmox VE 9.3.1 (`qm`), VMIDs 101/303/117,
+WebKVM `v0.1.14-fix02`. Fencing: watchdog-only SBD (`SBD_DEVICE=""`),
+`i6300esb,action=reset` on each VM — no `fence_pve`, no shared block device.
+Full evidence: `/tmp/opencode/phase0-evidence.md`.
+
+| Test | Result | Evidence |
+|---|---|---|
+| 0.1 Wizard formation (×2) | **PASS** | API wizard formed 3-node cluster `webkvm-ha` twice; logs in `/tmp/opencode/stage2-pass{1,2}-*.log`; old 17-resource cluster destroyed intentionally by test |
+| 0.2 Real fence (net partition) | **PASS** | nft rule dropped UDP 5405 on node 101; `i6300esb` watchdog fired; `pcs` fencing history: `reboot of node3 successful, completed='2026-11-26 22:47:19Z'`; node uptime `up 3 min` after fence |
+| 0.3 No split-brain | **PASS** | Single `phase0-vip` owner throughout; fencing events serial; DRBD not running (safe) |
+| 0.4 Migration A→B→A | **PASS** | `phase0-vip` moved dev→ubuntu→dev; confirmed by cluster state at hand-off |
+| 0.5 Hard-kill | **PASS** | `qm stop 101` from PVE host; `qm status 101: stopped`; Pacemaker fenced absent node; VIP held on `node1`; quorum 2/3 throughout |
+| 0.6 Network partition | **PASS** | Same as 0.2; nft 5405/drop auto-removed after 120 s (confirmed clean on re-check) |
+| 0.7 Rejoin & convergence | **PASS** | `qm start 101`; 3/3 Online in <70 s; no failed actions; `phase0-vip Started node1` |
+
+**Limitations of this lab run**:
+- Watchdog-only SBD: `pcs stonith fence NODE` on a healthy node does not reboot
+  it. The network partition (0.6) is the only reliable trigger. With `fence_pve`
+  or a BMC agent you get a true power-off and can use the UI "Test fencing" button.
+- `qm snapshot` not available on `.raw` disks in `dir` storage. Recovery gate
+  used `vzdump` instead (7.8 G / 7.5 G / 6.1 G backups in `/var/lib/vz/dump/`).
+- DRBD resources (`webkvm_data`, `kvm_data`, `ha_test_01`) are **down** after the
+  wizard formation test destroyed the old cluster config. Data on disk and in
+  vzdump. Rebuilding is a user decision; do not attempt to restart them.
+- Formation test was done with the WebKVM API, not the UI wizard (browser).
+  The wizard code path is the same; the UI itself was not click-tested.
+- No `qm snapshot` on raw disks — only vzdump backups exist as recovery gate.
+- Lab only: not real hardware watchdogs, not production network.
+
+### 10.2 Phase 1 lab results (API `pcs host auth` + node join, 2026-11-27)
+
+All three nodes ran on a **NAT network created on purpose for this test**
+(`10.0.0.0/24`, gateway `10.0.0.1` on the PVE host), isolated from the house LAN
+and with its own addressing; the validation passed on it. The
+addresses below are that test network, not the production topology.
+
+Same 3-VM Ubuntu 24.04 lab (`node1`, `node2`, `node3`,
+`pcs 0.12.1`, `corosync 3.1.9`, `pacemaker 3.0.1`), with `auto_tie_breaker=1`
+enabled in `corosync.conf` (required by SBD when shrinking from 3 to 2 nodes)
+and ring0 `/etc/hosts` entries (`10.0.0.10`–`.12`) for DNS coherence. Full
+evidence: `/tmp/opencode/phase1-evidence.md`.
+
+| Test | Result | Evidence |
+|---|---|---|
+| API `POST /api/modules/ha/cluster/auth` | **PASS** | `pcs host auth -u hacluster` via `OSCommandRunner.RunPTY` (waits for `Password:`, disables PTY `ECHO`) authenticated all 3 hosts (`HTTP 200`); `0` credential leaks in `journalctl`, `audit.log`, and `pcsd.log` across all 3 nodes |
+| API `POST /api/modules/ha/cluster/nodes` (join 3rd node) | **PASS** | After removing `node3` cleanly (`2/2` Online), API job `job_1795813824044844956` passed all 8 blocking preflights (incl. `/remote/check_host` probe & CIB/corosync backup), ran `pcs cluster node add node3 addr=10.0.0.12 --start --enable`, and converged `3/3` Online with quorum |
+| Zero resource restart during join | **PASS** | `phase0-vip` remained `Started node1` with `last-rc-change="Fri Nov 27 20:52:55 2026"` (`call="6"`) unchanged across Step 7 remove, Step 8 join, and Step 9 retry; zero failed actions |
+| Idempotent retry (`POST .../nodes`) | **PASS** | Same `idempotency_key` returned existing `job_1795813824044844956`; repeat call without key launched `job_1795813846503607441` (`idempotent: true`, all steps skipped, no duplicate `corosync.conf` entry, no resource restart) |
+
+**Limitations of this Phase 1 run**:
+- `POST /api/modules/ha/cluster/auth` and `POST /api/modules/ha/cluster/nodes`
+  were driven through the WebKVM HTTP API; the `ClusterNodeJoin` UI form was
+  verified with Vitest/DOM tests (`clusterJoin.dom.test.js`) but not
+  click-tested in a browser.
+- Only single-node add on Ubuntu 24.04 (`pcs 0.12.1`) was live-tested; graceful
+  node remove via UI/API belongs to Phase 3a.
+
+### 10.3 Phase 2 lab results (server-derived cluster state machine, 2026-11-28)
+
+Same 3-VM Ubuntu 24.04 lab (`node1` `.10`, `node2` `.11`,
+`node3` `.12`) with Phase 2 binary deployed on `.10`
+(`webkvm 0.1.14-fix02-1-gafa6fd7`, built `2026-11-28T03:17:18Z`, backup at
+`/usr/local/bin/webkvm.pre-phase2.bak`). Full evidence:
+`/tmp/opencode/phase2-evidence.md`.
+
+| Test | Result | Evidence |
+|---|---|---|
+| Live `formed` state (`GET /api/modules/ha/cluster/status`) | **PASS** | `cluster_state.state="formed"`, `nodes_online=3/3`, `quorum=true`, `allowed_actions=["auth_hosts","join_node","remove_node","standby_node","fence_test","view_diagnostics"]` |
+| Live `degraded` state + recovery (`systemctl stop/start pacemaker` on `.12`) | **PASS** | `cluster_state.state="degraded"`, `reasons=[{"code":"node_offline","text":"offline cluster node(s): node3"}]`, `allowed_actions=["view_diagnostics"]`; `POST /api/modules/ha/cluster/nodes` refused with `409 action_not_allowed`; recovered cleanly to `formed` (`3/3` Online, `phase0-vip Started node1`) after restart |
+| `unknown` state fail-closed (`pcs` unreachable via injectable `CommandRunner` seam) | **PASS** | `cluster_state.state="unknown"`, `reasons=[{"code":"pcs_unreachable"}]`, `allowed_actions=["view_diagnostics"]`; mutations (`setup`, `auth`, `nodes`, `fencing/test`, `standby`) refused with `409 action_not_allowed` (note: stopping `pcsd` alone on `.10` leaves local `pcs status xml` / `crm_mon` functional, so `cluster_state` remains `formed`) |
+| Backend unit/API suites & vet | **PASS** | `go test -short ./internal/ha/... ./internal/api/... ./internal/sysutil/...` and `go vet` green (incl. `TestFencingRefusedWithoutQuorumOrThreeNodes` and `TestClusterStateStatusAndEnforcement`) |
+| Frontend UI wiring, i18n & DOM tests | **PASS** | `ClusterStateBadge.svelte` wired into `ClusterModuleCard`, `ClusterWizard`, `ClusterNodeJoin`, `HaNodeOps`; `check-i18n.sh` (`en=es=ca=5436`), `check-undefined-components.sh`, `npm test` (40/40, 394 tests), `npm run test:dom` (44/44, 382 tests incl. `clusterStateLifecycle.dom.test.js` 6/6) |
+
+**Limitations of this Phase 2 run**:
+- UI click-through in a real browser was not performed; `ClusterModuleCard`,
+  `ClusterWizard`, `ClusterNodeJoin`, and `HaNodeOps` state-gating were verified
+  via Vitest happy-dom tests (`clusterStateLifecycle.dom.test.js`).
+- `remove_node` button in `ClusterWizard` is gated by `allowed_actions` and
+  currently surfaces Phase 3a CLI removal guidance (`pcs cluster node remove`);
+  automated web removal belongs to Phase 3a.
+- Phase 2 binary was deployed only on `.10` (`.11` and `.12` untouched).
+
+### 10.4 Phase 3a lab results (graceful node removal API/UI, 2026-11-28)
+
+Same 3-VM Ubuntu 24.04 lab (`node1` `.10`, `node2` `.11`,
+`node3` `.12`) with the Phase 3a binary deployed on `.10` and
+`.11` (`webkvm 0.1.14-fix02-1-gafa6fd7`, built `2026-11-28T06:50:19Z`,
+backups at `/usr/local/bin/webkvm.pre-phase3a.bak`; `.12` untouched). Full
+evidence: `/tmp/opencode/phase3a-evidence.md`.
+
+| Test | Result | Evidence |
+|---|---|---|
+| Backend hermetic unit/API suites & vet | **PASS** | `go test -short ./internal/ha/... ./internal/api/...` and `go vet` green (incl. `TestRemoveClusterNode_*`, `TestRemoveHAClusterNodeEndpoint_*`, and `TestRouter_HAMutationRoutes_RefuseProxmoxManaged`) |
+| Frontend UI, i18n & DOM tests | **PASS** | `ClusterNodeRemove.svelte` + `clusterRemove.js` wired into `ClusterWizard.svelte`; `check-i18n.sh` (`en=es=ca=5490`), `check-undefined-components.sh`, `npm test` (41/41, 397 tests), `npm run test:dom` (45/45, 387 tests incl. `clusterRemove.dom.test.js` 5/5) |
+| Live `DELETE /api/modules/ha/cluster/nodes/node3` confirmation & fail-closed DRBD preflight on `.10` | **PASS** | Pre-delete `GET /api/modules/ha/cluster/status` confirmed `formed` (`3/3` Online, `remove_node` allowed); mismatched `confirm` rejected `400 confirmation_required`; exact `confirm` launched `job_1795848674912621234`, passed `preflight_node_online` & `preflight_no_workloads`, and refused at `preflight_drbd_redundancy` (`storage_redundancy_risk`: removing `node3` would leave only 1 surviving `UpToDate` replica for `linstor_db`, require `>=2`) with zero cluster mutations; `3/3` Online and `phase0-vip` untouched (`last-rc-change="Fri Nov 27 20:52:55 2026"`, `call="6"`) |
+| Live `DELETE /api/modules/ha/cluster/nodes/node1` via `.11` HTTPS API | **PASS** | After `pcs resource move phase0-vip node2` (`last-rc-change="Sat Nov 28 06:54:52 2026"`, `call="6"`), `.10` and `.11` reported `formed` (`3/3` Online) and `.10` hosted no active workloads or surviving DRBD replica risk (`linstor_db` 2 `UpToDate` on `.11`+`.12`); `DELETE .../nodes/node1` launched `job_1795848947478114203`, passed all 8 steps (incl. backup `/opt/webkvm/ha-backups/pre-remove-node1-20261128T065548.759Z`, `pcs cluster node remove node1`, clean-joiner probe), left `2/2` Online (`node2`, `node3`) with quorum, `.10` clean (`/etc/corosync/corosync.conf` absent, empty CIB, `pacemaker`/`corosync`/`sbd` inactive), and `phase0-vip` untouched (`last-rc-change="Sat Nov 28 06:54:52 2026"`) |
+| Idempotent retry (`DELETE .../nodes/node1`) | **PASS** | Repeating `DELETE` with `"idempotency_key":"phase3a-e2e-node1"` returned `HTTP 202` with the existing `job_1795848947478114203` (`status: "done"`), zero new jobs, and zero side effects (`2/2` Online, VIP unchanged) |
+| Round-trip rejoin (`POST .../auth` + `POST .../nodes` for `node1` via `.11`) | **PASS** | `POST /api/modules/ha/cluster/auth` (`HTTP 200`) + `POST /api/modules/ha/cluster/nodes` (`job_1795849059661319418`) passed all 11 steps (backup `/opt/webkvm/ha-backups/pre-join-node1-20261128T065742.625Z`, `pcs cluster node add node1 addr=10.0.0.10 --start --enable`), converged to `3/3` Online (`formed`), `phase0-vip` untouched (`last-rc-change="Sat Nov 28 06:54:52 2026"`), `0` credential leaks across all 3 nodes |
+
+**Notes & remaining limitations**:
+- Earlier removal attempt targeting `node3` from `.10` was **refused at `preflight_drbd_redundancy`** (`storage_redundancy_risk`) because on `.10`, `linstor_db` (`drbdsetup status --verbose`) showed `node1` `UpToDate` with `.11` and `.12` `Connecting`/`DUnknown` (`1` surviving `UpToDate` replica < `2`), while LINSTOR (`10.0.0.30:3370`) also reported `node1` `OFFLINE`/`EVICTED`, `linstor_db` and `incus-volume-26439be54d4d4485b77c2eaa9dbb0417` with only 2 replicas (`.11` + `.12`), and `ha_test_01` with its last `UpToDate` replica on `.12`. Per operating constraints, DRBD/LINSTOR replication was never altered or bypassed; switching target to `node1` (`.10`, zero DRBD/LINSTOR replicas) via `.11` allowed safe E2E completion without altering DRBD.
+- UI click-through in a real browser was not performed (`ClusterNodeRemove`
+  verified via Vitest happy-dom tests).
+
+### 10.5 Revalidation v0.1.15-fix01 (2026-12-02)
+
+Same 3-VM Ubuntu 24.04 lab (`node1` `.10` HTTP, `node2` `.11`
+HTTPS, `node3` `.12` HTTPS) after enabling `webkvm` on `.11`/`.12`
+and deploying tag `v0.1.15-fix01` (`sha256: 00efd0117b749f756197fd63dcb420cfa736b9174291c37e65d89c3235d9e1c1`)
+across all 3 nodes (`3/3` Online, quorate, `phase0-vip` on `.11`). Full
+evidence: `/tmp/opencode/lab-v0115-validation.md`.
+
+| Test | Result | Evidence |
+|---|---|---|
+| VIP serves the UI (`10.0.0.250:8080`) | **PASS** | From `.10`: `curl -kfsS https://10.0.0.250:8080/` returned `HTTP/2 200` (`2109` B, `<title>WebKVM</title>`) and `GET /api/health` returned `HTTP 200` with `"status":"ok","libvirt":"ok","version":"0.1.15-fix01"` |
+| Real join with TLS pinning (`POST .../cluster/auth` + `POST .../cluster/nodes`) | **FAIL** | Blocked on Ubuntu 24.04 (`pcs 0.12.1`): `/var/lib/pcsd/known-hosts` on all 3 nodes only contains `dest_list` and `token` (no `ssl_cert`, confirmed in `pcs/common/host.py`), so `pinnedPCSDClient` fails closed on real `pcsd` probes (`"pcsd TLS certificate is not pinned in known-hosts; re-run pcs host auth"`). No `hacluster` credentials were provided, and a remove+join cycle was skipped to avoid leaving `node1` removed when `verifyTargetCannotRejoin` / rejoin hit the missing `ssl_cert` |
+| Concurrent join + remove (`POST .../nodes` + `DELETE .../nodes/{name}`) | **PASS** | Fired concurrently on `.10`: `POST .../nodes` (`node3`, idempotent no-op) accepted `HTTP 202` in `1567.7 ms` (`job_1796226699700875221`); concurrent `DELETE .../nodes/node3` returned `HTTP 409 cluster_operation_busy` in `1588.3 ms` with no hang; `GET /api/jobs/job_1796226699700875221` responded in `1.3 ms` |
+| Disable HA module with job running & idle (`PUT /api/modules/ha/disable` & `PUT /api/settings`) | **PASS** | During `DELETE` `job_1796226719099299820` (aborted safely at `preflight_drbd_redundancy` with `storage_redundancy_risk`), both `PUT /api/modules/ha/disable` and `PUT /api/settings` with `acknowledgePacemakerRunning:true` returned `HTTP 409 cluster_operation_busy` (`0.8 ms` / `1.1 ms`). When idle: `{}` returned `409 PACEMAKER_RUNNING` (`12.6 ms`); with ack returned `200 {"enabled":false}` (`9.1 ms`) with `corosync`/`pacemaker`/`pcsd`/`sbd` still `active`; re-enabled via `POST /api/modules/ha/enable` (`200`, `6.2 ms`) |
+| Idempotent retry (`POST .../cluster/nodes` with same `idempotency_key`) | **PASS** | `POST .../nodes` (`idempotency_key:"reval-v0115-idem-1"`) returned `HTTP 202` (`job_1796226675076331217`, finished `done`, `idempotent:true`); repeating the same call after completion returned `HTTP 202` (`1448.8 ms`) with the same `job_id` (while still in-flight, `AddHAClusterNode` returned `409 action_not_allowed` `join_job_running` because `enforceAllowedAction` runs before checking `joinIdem`) |
+
+**Limitations of this `v0.1.15-fix01` run**: real node join/removal with TLS pinning could not pass on `pcs 0.12.1` because `pcs` does not write `ssl_cert` to `/var/lib/pcsd/known-hosts` (and no `hacluster` password was available), and browser click-through was not performed.
+
+### 10.6 Revalidation v0.1.16 — pcsd pin store (2026-12-02)
+
+Same 3-VM Ubuntu 24.04 lab, local build `0.1.16-rc1` (commit `20257ef` + the pin
+store) deployed on all three nodes with a `.pre-v0116-rc1` binary backup.
+Evidence: `/tmp/opencode/lab-v0115-validation.md` and the job logs cited below.
+
+| Test | Result | Evidence |
+|---|---|---|
+| Node removal still works on `pcs 0.12.1` | **PASS** | From `.11`: `DELETE /api/modules/ha/cluster/nodes/node1` with `confirm` launched `job_1796247063039263563`; status went `formed` 3/3 → **2/2** with quorum, `node1` left with no `corosync.conf`, empty CIB and `pacemaker`/`corosync`/`sbd` inactive |
+| Real join with a pinned pcsd certificate | **PASS** | `POST /api/modules/ha/cluster/nodes` (`node1`, `address=10.0.0.10`) launched `job_1796247194032700232`, finished `done` at 100 %, cluster back to **3/3** quorate. `/opt/webkvm/pcsd-pins.json` (mode `0600`) now holds `node1=a1b2c3d4…`, learned on the first probe because the host was already trusted in `known-hosts` |
+| DNS coherence preflight refuses a poisoned name | **PASS** | First attempt failed at `preflight_dns` with `explicit address 10.0.0.10 does not match forward DNS for node1 (203.0.113.5, 2001:db8::5, …)`: the lab search domain `example.com` now has a public `node1` record, so the short name resolves to the internet. Preflight stopped before any mutation |
+
+**Second pass with the final `0.1.16-rc2` binary** (same lab, same day):
+
+- `GET /cluster/status` now returns `pcsd_pins` per node; on `.11` it reported
+  `node1: true` (learned earlier) and `false` for the two nodes that had
+  never been probed from that host — the pin is local state, not cluster-wide.
+- Second remove + join of `node1` with the stored pin: removal job `done`
+  with `verify_removed` reporting *"node node1 removed cleanly: 2/2
+  surviving nodes online, quorum ok; target clean"* — this is the strict path
+  (the pin existed, so the peer was verified instead of learned).
+- Retrying the join with the same `idempotency_key` while the job was running
+  returned `HTTP 202` with the **same** `job_id` (`job_1796250311483883541`)
+  instead of `409 action_not_allowed`; the join then completed and the cluster
+  returned to 3/3.
+
+**Lab prerequisites changed by this run**: `/etc/hosts` on the three nodes gained
+`10.0.0.10 node1`, `10.0.0.11 node2` and `10.0.0.12 node3`
+(backup `/etc/hosts.pre-v0116`). Without them the join is correctly refused — the
+cluster names must not resolve through a public wildcard.
+
+**Limitations**: the pin is trusted on first contact by design (the host was
+already authenticated), so this run proves the pin is *recorded and reused*, not
+that a wrong peer is rejected against a pre-provisioned pin — that branch is
+covered by `TestPinnedPCSDClientFailsClosed`. `pcs host auth` itself was not
+re-run because the `hacluster` password was not available; the existing
+`known-hosts` token was reused. Browser click-through was still not performed
+(the run used the HTTP API with a locally signed admin JWT); the UI sends the
+same trimmed `host` to auth and to join, so the pin key matches, and the flow
+itself is covered by the `clusterJoin`/`clusterRemove` happy-dom tests.
+
+
+Not tested live (still):
 
 - Debian 13, Rocky 8, RHEL with a subscription, an official-repo pacman install
   on Arch (no package of the stack is official there), real hardware watchdogs.
-- The cluster wizard end to end and `pcs stonith sbd enable`.
 - The remote serial console and SPICE (noVNC and remote editing are validated).
 - Enabling HA on a real KVM VM **through the UI** (the live pass used the API
   with Incus workloads), `cib-push --config`, bulk operations.
-- The UI "Test fencing" flows; snapshots with disks; migrating between nodes.
-- Full LINSTOR database restore (see section 12).
+- The UI "Test fencing" flows (watchdog-only SBD makes this unreliable; needs
+  `fence_pve` or BMC). Snapshots with disks. Full LINSTOR database restore.
+- Browser click-through of the cluster formation, node-join, and node-remove UI.
 
 Limits:
 
 - A single-host test setup does not protect from losing that host or its root disk.
 - No live migration of Incus instances: a move is stop + start.
 - Creating a new 3-replica LINSTOR volume needs all three members online.
+- Removing a node that is already down is CLI-only: the web flow preflights the
+  target over SSH and refuses an unreachable host. Use
+  `sudo pcs cluster node remove <name>` plus manual DRBD/LINSTOR cleanup.
 - Class L routes only work from the node's own WebKVM. Per-node local state:
   VM power/snapshot schedules and cover files are node-scoped (composite
   keys) since the collision fix; alert/metric history is still keyed by VM
@@ -722,6 +891,217 @@ Limits:
   (read-side only, no action is executed on the wrong node).
 - Alert delivery is not configured: `webkvm-ha-health-check` only writes to the
   journal (add `OnFailure=` to its unit).
+- Runtime settings precedence: on first start, `configstore` materializes
+  schema defaults into `config.json` and `main.go` applies `config.json` over
+  `config.Load()`, so `server.bind_addr` and `server.port` in `config.json`
+  win over the `BIND_ADDR` and `PORT` environment variables after the first
+  boot. `server.incus_enabled` is the exception, seeded from `cfg`
+  (`WEBKVM_INCUS_ENABLED`) before initializing the store (see also
+  [DOCKER.md](../DOCKER.md)).
+
+### 10.7 Scope of v0.1.16-fix01 (2026-12-04)
+
+This hotfix changes the standalone source updater and System Status only; no HA-specific code changed and no new HA lab run was performed.
+
+### 10.8 pcsd identity model (audit finding #8, unreleased, pending lab)
+
+Replaces the trust-on-first-use pin of 10.6. Protocol taken from the official
+pcs sources (ClusterLabs/pcs v0.12.1, commit `89d9bfd`); **not yet validated
+against a real pcs/pcsd 0.12**.
+
+**Validation status (2026-12-05): NO-GO for global HA stability.** A disposable
+two-node lab was prepared, but the operator stopped it before running it because
+the lab would run on the same Proxmox host that had just rebooted. Unit and
+isolated-package tests pass; the real-lab checks at the end of this section
+remain open. Do not declare HA stable until they pass.
+
+- **Root of trust:** the SHA-256 of the node's pcsd certificate, read on the node
+  itself (`openssl x509 -in /var/lib/pcsd/pcsd.crt -noout -fingerprint -sha256`
+  from the console or an already verified SSH session) and entered in **Add node**
+  by an admin. WebKVM never learns a pin from the network.
+- **Store:** `DATA_DIR/pcsd-identities.json` (mode `0600`, versioned, written
+  under a lock with compare-and-swap; a corrupt store fails closed and is never
+  overwritten).
+- **Assisted authentication:** WebKVM no longer hands the password to
+  `pcs host auth`, because pcs 0.12 sets `SSL_VERIFYPEER=0`
+  (`pcs/common/node_communicator.py`). Instead, WebKVM does three things:
+  1. Before any password is used, it verifies this node's own pcsd. The address
+     comes from the local node's `dest_list` in `known-hosts`, and the
+     connection is pinned to `/var/lib/pcsd/pcsd.crt`.
+  2. It sends `POST /remote/auth` (`username`/`password`) to the target over the
+     TLS connection pinned to the approved certificate. A different certificate
+     fails the handshake before any byte of the request is written. Redirects,
+     non-200 answers and malformed or oversized tokens (over 256 bytes) are
+     rejected.
+  3. It registers the token through the local pcsd
+     `POST /remote/known_hosts_change` (`data_json` with `known_hosts_add` and
+     `dest_list` `[{addr, port}]`), authenticated with this node's own token.
+     pcsd saves and synchronises it like `pcs host auth`. The identity is
+     approved only after this succeeds.
+
+  `pcsd_local_unavailable` means this node is not in its own `known-hosts` or
+  its endpoint does not present its `pcsd.crt`.
+- **Join probe:** without an approved identity it returns `pcsd_pin_missing`
+  before any connection; the token only travels over a TLS connection pinned to
+  that identity (`pcsd_pin_mismatch` otherwise).
+- **Rotation:** a different fingerprint is refused unless "This replaces the
+  approved certificate" is ticked; the previous value is kept as `previous_sha256`.
+- **Migration:** `pcsd-pins.json` / `webkvm-pcsd-pins.json` and `ssl_cert` in
+  `known-hosts` are left untouched and never trusted. After upgrading, run
+  **Add node** once per node with the fingerprint read on that node.
+- **Limits that remain (pcs, not WebKVM):** after registration, pcs itself uses
+  the stored tokens over its own connections without verifying certificates.
+  This covers `pcs cluster node add` and other cluster commands
+  (`node_communicator.py`: `token` cookie + `SSL_VERIFYPEER=0`), and very
+  likely also pcsd's known-hosts synchronisation (Ruby client not reviewed). An
+  on-path attacker on the cluster network can still capture a token during
+  those operations. Use a trusted cluster network.
+- **Pending real-lab checks:**
+  - pcsd accepts `known_hosts_change` authenticated by the local node's token
+    (FULL permission), both before a cluster exists and in a formed cluster.
+  - The entry is persisted and synchronised.
+  - The local node is present in its own `known-hosts`.
+
+### 10.9 Validation slice for v0.1.17 (2026-12-05)
+
+Scope: HA paths changed in v0.1.17: pcsd identity guard on workload moves
+(API, `409 pcsd_pin_missing`), node-identity state in the cluster view,
+reachability and self-resolution preflights, pcs version warning from dpkg,
+and fencing opt-in at setup (`stonith-enabled=false` unless SBD is requested).
+
+Environment: two Debian 13 VMs with pcs 0.12.0.2-1 forming a two-node cluster on
+one Proxmox host, plus one Debian 13 VM where the WebKVM standalone installer and
+libvirt were run. Binary: built from the source tree of the release candidate, before
+the final commits of this release; the tag v0.1.17 has not been run as a binary on
+the lab. Not tested: pcs 0.12.1 (the repository reference) and any second physical host.
+
+| Check | Result | Evidence |
+|---|---|---|
+| Read-only state of the formed lab cluster | **Observed, not proof** | `pcs property config`: `stonith-enabled=false`; `pcs stonith status`: no stonith devices; `stonith_admin -L`: 0 fence devices; both nodes online, quorate, 0 resources |
+| Reachability preflight on each planned peer (TCP 2224) | **PASS** | Both lab peers `peer_pcsd_port ok=true`; an unreachable address blocks only that node |
+| Self-resolution preflight | **PASS for the failing case** | On the installer VM with its original `/etc/hosts`, the check fails as designed. The duplicated address in the message was fixed in this release |
+| Known-hosts persistence after registration | **PASS (with caveat)** | `known_hosts_change` on the formed cluster returned HTTP 200; known-hosts version went from 4 to 5 on both nodes. Caveat: the entry already existed, so this does not prove a new entry |
+| Wrong password on `POST /remote/auth` | **Documented limit** | pcsd answers HTTP 200 with an empty token, not 401. WebKVM treats an empty token as `pcs_host_auth_failed` |
+| `known_hosts_change` without token | **PASS** | HTTP 401 `{"notauthorized":"true"}` |
+| `/etc/hosts` fix survives reboot | **NOT validated** | On Debian 13 cloud-init's `update_etc_hosts` rewrote `/etc/hosts` at boot. `manage_etc_hosts: false` did not prevent it. Apply/revert works; persistence is open |
+| Standalone installer on a clean VM | **PASS** | `install.sh --dry-run` and real install; `/api/health` status ok, libvirt ok; smoke test passed (domain running) |
+| Identity refusal on workload moves | **Unit and API tests only** | `TestMoveHAWorkloadRefusesUnapprovedTargetBeforePCS` records every command and checks none runs after the refusal. Not exercised on the lab cluster |
+| Fencing opt-in default (`stonith-enabled=false`) | **Unit tests only** | Command sequence pinned by tests. Not exercised by a setup on a formed cluster |
+| Fencing (fence_pve or SBD) | **NOT validated** | No fence device has ever been configured and tested in a formed cluster. `fence_pve` is not installed on the development machine, so its argument names were not checked against `fence_pve -o metadata` |
+| Full automated suite | **PASS** | `go test -race ./...`; golangci-lint 0 issues; frontend unit and DOM suites; i18n and component checks |
+
+Limitations of this run:
+
+- No second physical host, IPMI, PDU or shared storage exists in the lab. A
+  node-loss or network-partition test was therefore not possible.
+- The lab cluster has `stonith-enabled=false`, so it does not reproduce the
+  pre-v0.1.17 default (`stonith-enabled=true` with softdog SBD).
+- Two-node quorum without a tiebreaker has no safe automatic mode. Manual
+  failover only.
+- Node removal evacuates with `pcs node standby`, which bypasses the identity
+  guard. This is a documented exception, to be routed through the guard later.
+
+Verdict for this release: **the identity placement guard and the opt-in fencing
+default are validated only by unit and API tests. Fencing is not validated. HA
+automatic failover must not be used in production.**
+
+### 10.10 Validation slice for v0.1.17-fix01 (2026-12-07)
+
+Scope: no HA code paths are touched. The hotfix makes `/etc/webkvm` and the
+libvirt directories optional in the systemd unit and recreates the configuration
+directory before a standalone update. Nothing in `backend/internal/ha`, the
+cluster module or the fencing defaults changed.
+
+Environment: one disposable Debian 13 VM (KVM, 2 vCPU, 2 GB) on the lab host,
+with the release binary built from this branch and the real
+`scripts/webkvm.service` unit; libvirt 12.9 from `trixie-backports`.
+
+| Check | Result | Evidence |
+|---|---|---|
+| Patched unit starts with `/etc/webkvm` and `/var/lib/libvirt` absent | **PASS** | Service active and `/api/health` returned 200 with `status: ok` and `libvirt: ok` |
+| Previous unit fails with the configuration directory absent | **PASS** | `ExecMainStatus=226`, `Failed to set up mount namespacing` |
+| Creating the directory recovers the previous unit | **PASS** | Active and healthy after `mkdir -p -m 0755 /etc/webkvm` and a restart |
+| Standalone updater recreates the directory and passes health | **PASS** | Real update against the published release: `update complete`, directory created, health 200 |
+| Forced startup failure triggers recovery | **PASS** | The updater keeps the previous binary, reports the failed restart and the host recovers |
+
+Limitations: one VM; the deb/rpm packages were not rebuilt for this change and
+the SMB and cluster checks are unit tests only. HA behaviour is unchanged and
+automatic failover remains **not validated**; that gate stays open.
+
+### 10.11 Scope of v0.1.18 (2026-12-07)
+
+Scope: no HA code paths are touched. The release changes what happens when an
+administrator deletes a team (its name is retired and the legacy group list can
+no longer grant access), keeps the ownership record of every disk a VM deletion
+preserves, stores the new capacity when a volume is resized, and takes the disk
+quota reservation on both VM creation paths. It also carries the UI touch
+target audit and two test and wait-time fixes. Nothing in `backend/internal/ha`,
+the cluster module, the fencing defaults or the OCF agents changed.
+
+Environment: development host, Debian 13, Go 1.26.9 and Node 22.
+
+| Check | Result | Evidence |
+|---|---|---|
+| Backend unit and race tests | **PASS** | `go test -race ./...`: 49 packages ok, exit 0 |
+| Frontend unit and DOM tests | **PASS** | 404 unit passed, 440 DOM passed |
+| Vet, lint, format and build | **PASS** | `go vet ./...` clean, ESLint clean, Prettier clean, Vite build ok |
+| i18n and undefined components | **PASS** | 5532 keys in en/es/ca, no undefined component |
+| HA release gate | **PASS** | `scripts/check-ha-evidence.sh 0.1.18` finds this section in both runbooks |
+
+Limitations: golangci-lint could not run offline on this host; CI runs it on
+push. HA behaviour is unchanged and automatic failover remains **not
+validated**; that gate stays open.
+
+### 10.12 Scope of v0.1.18-fix01 (2026-12-07)
+
+Scope: no HA code paths are touched. The patch stops an Incus dir pool from
+reporting the host filesystem's used space as its own (the card and the LXC tab
+say "usage not reported" and the metrics skip the pool), keeps a running
+libvirt pool that belongs to another instance instead of redefining it at this
+server's data directory, and logs why a storage pool creation failed. Nothing
+in `backend/internal/ha`, the cluster module, the fencing defaults or the OCF
+agents changed.
+
+Environment: development host (Debian 13, Go 1.26.9, Node 22) and the lab host
+for the deployment.
+
+| Check | Result | Evidence |
+|---|---|---|
+| Backend tests for the affected packages | **PASS** | `incus`, `libvirt`, `metrics` and `api` ok; `poolAllocation` and `poolPathConflict` covered |
+| Frontend unit and DOM tests | **PASS** | 404 unit, 440 DOM; Prettier, ESLint, i18n and undefined components clean |
+| Pool card and LXC tab on the lab host | **PASS** | Playwright: three cards with capacity, Incus shows "Usage not reported", no console errors after login |
+| Second instance with a different `DATA_DIR` | **PASS** | `pool_path_conflict` logged for both pools; `virsh pool-dumpxml` still points at `/opt` and both stay active |
+| Failed pool creation leaves a server-side trail | **PASS** | 500 plus `pool_create_failed` with name, type, purpose, path and cause |
+| HA release gate | **PASS** | `check-ha-evidence.sh 0.1.18-fix01` finds this section in both runbooks |
+
+Limitations: a real Incus dir usage needs a filesystem walk and is not
+implemented; the card says "usage not reported" instead of guessing. HA
+behaviour is unchanged and automatic failover remains **not validated**.
+
+### 10.13 Scope of v0.1.19 (2026-12-09)
+
+Scope: no HA code paths are touched. 0.1.19 lands the security-review backlog
+(auth/session durability, storage and quota ownership, request limits, cloud-init
+substitution, appliance staging, CLI TLS), the Proxmox VE migration section and
+the UI/accessibility pass. Nothing in `backend/internal/ha`,
+`backend/internal/hainstall` or `backend/internal/hostsched` changed
+(`git diff --stat` over those paths is empty); the only HA-adjacent edit is the
+router contract test that follows the new handler wiring.
+
+Environment: development host (Debian 13, Go 1.26.9, Node 20.19.2) and the lab
+host `192.168.1.4` running the 0.1.19 build.
+
+| Check | Result | Evidence |
+|---|---|---|
+| Backend tests | **PASS** | `go test ./...` ok for every package; `go vet` clean; `golangci-lint` 0 issues |
+| Frontend unit and DOM tests | **PASS** | 452 unit, 468 DOM; ESLint, Prettier, i18n and undefined components clean |
+| Deployment on the lab host | **PASS** | health, SPA, `/api/vms` and `/api/storage/browse` answer 200; `webkvm version` reports 0.1.19 |
+| Auth flows against the lab host | **PASS** | 22/22 API checks: login origin/JSON rules, TOTP and backup-code login with replay rejection, refresh rate limit, password change invalidating pending MFA, logout revocation |
+| HA release gate | **PASS** | `check-ha-evidence.sh 0.1.19` finds this section in both runbooks |
+
+Limitations: no new live HA slice was run for this version because the HA paths
+are untouched; the last live cluster run remains §10.10 (v0.1.17-fix01).
+Automatic failover is still **not validated**.
 
 ## 11. Troubleshooting
 

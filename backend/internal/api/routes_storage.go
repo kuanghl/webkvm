@@ -46,6 +46,7 @@ func registerStorageRoutes(r chi.Router, h *Handler, deps RouterDeps) {
 			// names off the server's own filesystem.
 			r.Post("/browse-local", h.BrowseLocal)
 			r.Delete("/volumes/{pool}/{name}", h.DeleteVolume)
+			r.Put("/volumes/{pool}/{name}/owner", h.SetVolumeOwner)
 			r.Delete("/isos/{pool}/{name}", h.DeleteISO)
 			r.Patch("/isos/{pool}/{name}", h.RenameISO)
 		})

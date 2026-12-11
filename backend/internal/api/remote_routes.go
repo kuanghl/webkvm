@@ -15,18 +15,44 @@ type routeMode int
 const (
 	// modeLocal mounts the handlers as-is under /api/vms/{id}.
 	modeLocal routeMode = iota
+	// modeLocalAuthorized mounts the production local routes with their ACLs.
+	modeLocalAuthorized
 	// modeRemote mounts the same tree for a remote libvirt node: every route
 	// carries a class (A, B or L) and anything not served remotely answers 501.
 	modeRemote
 )
 
 // mountVMRoutes registers every per-VM route (relative to /api/vms/{id}) on r.
-// It does NOT apply the ownership gate nor the node dispatch: callers mount
-// those before it.
+// In production the two scoped handlers authorize their resolved workload;
+// other local handlers keep the legacy ACL before node dispatch.
 func (h *Handler) mountVMRoutes(r chi.Router, mode routeMode) {
 	if mode == modeRemote {
 		r = &classRouter{Router: r, h: h}
 	}
+	// Console routes authorize the resolved guest, and guest exec / metrics
+	// history resolve their own workload, so none of them take the legacy
+	// ACL first: it would authorize the wrong backend for ?hv=... requests.
+	if mode == modeLocalAuthorized {
+		h.mountVMConsoleRoutes(r.With(h.nodeDispatch, h.requireConsoleVM))
+	} else {
+		h.mountVMConsoleRoutes(r)
+	}
+	r.Group(func(r chi.Router) {
+		if mode == modeLocalAuthorized {
+			r.Use(h.nodeDispatch)
+		}
+		r.With(auth.RequireAtLeast("operator")).Post("/guest/exec", h.VMGuestExec)
+		r.Get("/metrics/history", h.GetVMMetricsHistory)
+	})
+	r.Group(func(r chi.Router) {
+		if mode == modeLocalAuthorized {
+			r.Use(h.requireVMOwnership, h.nodeDispatch)
+		}
+		h.mountGeneralVMRoutes(r, mode)
+	})
+}
+
+func (h *Handler) mountGeneralVMRoutes(r chi.Router, mode routeMode) {
 	r.Get("/", h.GetVM)
 	r.Group(func(r chi.Router) {
 		r.Use(auth.RequireAtLeast("operator"))
@@ -52,6 +78,9 @@ func (h *Handler) mountVMRoutes(r chi.Router, mode routeMode) {
 		r.Patch("/networks/{mac}", h.UpdateNetIface)
 		r.Delete("/networks/{mac}", h.DeleteNetIface)
 
+		r.Post("/proxies", h.CreateProxyDevice)
+		r.Delete("/proxies/{name}", h.DeleteProxyDevice)
+
 		r.Put("/meta", h.UpdateVMMeta)
 		r.Post("/cover", h.UploadCover)
 		r.Delete("/cover", h.DeleteCover)
@@ -60,11 +89,15 @@ func (h *Handler) mountVMRoutes(r chi.Router, mode routeMode) {
 		r.Post("/cloudinit", h.ReapplyCloudInit)
 		r.Get("/logs", h.GetVMLogs)
 
-		r.Post("/clone", h.CloneVM)
-		r.Post("/batch-clone", h.BatchCloneVM)
-		// Relocating an instance's storage to another pool.
-		// Same permission level as a clone: both copy the whole
-		// disk, neither can reach outside the caller's pools.
+		r.Group(func(r chi.Router) {
+			// Remote clones keep their existing unsupported response.
+			if mode != modeRemote {
+				r.Use(h.requireCapability("create_vm"))
+			}
+			r.Post("/clone", h.CloneVM)
+			r.Post("/batch-clone", h.BatchCloneVM)
+		})
+		// Relocating storage copies disks without creating a VM.
 		r.Post("/move-storage", h.MoveVMStorage)
 		r.Post("/boot", h.SetBootDevice)
 		r.Post("/autostart", h.SetAutostart)
@@ -91,9 +124,7 @@ func (h *Handler) mountVMRoutes(r chi.Router, mode routeMode) {
 		r.Get("/schedule", h.GetVMSchedule)
 		r.Put("/schedule", h.SetVMSchedule)
 		r.With(h.requireCapability("control_power")).Post("/power/{action}", h.PowerVMNow)
-		r.Post("/reset-password", h.ResetVMPassword)
 		r.Post("/guest/fstrim", h.VMGuestFSTrim)
-		r.Post("/guest/exec", h.VMGuestExec)
 		r.Post("/guest/freeze", h.VMGuestFSFreeze)
 		r.Get("/guest/freeze-status", h.VMGuestFSFreezeStatus)
 		r.Post("/guest/sync-time", h.VMGuestSyncTime)
@@ -105,28 +136,11 @@ func (h *Handler) mountVMRoutes(r chi.Router, mode routeMode) {
 		r.With(h.requireCapability("export")).Get("/export", h.ExportVM)
 	})
 
-	// Console access sits OUTSIDE the operator role gate on
-	// purpose. A viewer is read-only, but console is the one
-	// capability that can be granted to them explicitly — the
-	// support technician who must see a screen without being
-	// able to change anything. Nesting this group inside
-	// RequireAtLeast("operator") made that grant unreachable:
-	// the role gate answered 403 before requireCapability ever
-	// ran, so "viewer + console" was silently impossible.
-	//
-	// Ownership is still enforced: requireVMOwnership is applied
-	// by the parent route, and requireCapability("console")
-	// denies anyone whose console flag is off, operator included.
+	// Config-only device detachment: admin only, leaves live VM unchanged.
 	r.Group(func(r chi.Router) {
-		r.Use(h.requireCapability("console"))
-		r.Get("/graphics", h.GetGraphics)
-		r.Get("/vnc", h.VNCProxy)
-		r.Get("/spice-ws", h.SPICEProxy)
-		r.Get("/serial", h.SerialProxy)
-		r.Post("/console-ticket", h.VMConsoleTicket)
-		r.Post("/vnc-ticket", h.VNCTicket)
-		r.Get("/rdp", h.DownloadRDP)
-		r.Get("/spice", h.DownloadSPICE)
+		r.Use(auth.RequireRole(modelsRoleAdmin()))
+		r.Post("/disks/{dev}/detach-config-only", h.DeleteDiskConfigOnly)
+		r.Post("/networks/{mac}/detach-config-only", h.DeleteNetIfaceConfigOnly)
 	})
 
 	// USB device passthrough: admin only.
@@ -157,10 +171,10 @@ func (h *Handler) mountVMRoutes(r chi.Router, mode routeMode) {
 	r.Get("/disks", h.ListDisks)
 	r.Get("/disks/{dev}/probe", h.ProbeDisk)
 	r.Get("/networks", h.ListNetIfaces)
+	r.Get("/proxies", h.ListProxyDevices)
 	r.Get("/vlan-support", h.CheckVLANSupport)
 	r.Get("/meta", h.GetVMMeta)
 	r.Get("/metrics", h.GetVMMetrics)
-	r.Get("/metrics/history", h.GetVMMetricsHistory)
 	r.Get("/guest-info", h.GetGuestInfo)
 	r.Get("/alerts", h.GetVMAlerterRules)
 	// V13-C-04: alert rules for a VM are admin-editable.
@@ -171,6 +185,23 @@ func (h *Handler) mountVMRoutes(r chi.Router, mode routeMode) {
 	r.Get("/boot", h.GetBootDevice)
 	r.Get("/autostart", h.GetAutostart)
 	r.Get("/snapshots", h.ListSnapshots)
+}
+
+func (h *Handler) mountVMConsoleRoutes(r chi.Router) {
+	r.With(auth.RequireAtLeast("operator")).Post("/reset-password", h.ResetVMPassword)
+
+	// A viewer with an explicit console grant can use these routes.
+	r.Group(func(r chi.Router) {
+		r.Use(h.requireCapability("console"))
+		r.Get("/graphics", h.GetGraphics)
+		r.Get("/vnc", h.VNCProxy)
+		r.Get("/spice-ws", h.SPICEProxy)
+		r.Get("/serial", h.SerialProxy)
+		r.Post("/console-ticket", h.VMConsoleTicket)
+		r.Post("/vnc-ticket", h.VNCTicket)
+		r.Get("/rdp", h.DownloadRDP)
+		r.Get("/spice", h.DownloadSPICE)
+	})
 }
 
 // vmRouteClasses is the class of EVERY route mounted by mountVMRoutes,
@@ -184,26 +215,28 @@ func (h *Handler) mountVMRoutes(r chi.Router, mode routeMode) {
 // and fails TestEveryVMRouteHasARemoteClass: when in doubt, choose L, never
 // silently act on the local host.
 var vmRouteClasses = map[string]routeClass{
-	"GET /":                        classA,
-	"PATCH /":                      classB, // no local path validation
-	"DELETE /":                     classB, // volumes deleted through libvirt
-	"POST /start":                  classA,
-	"POST /shutdown":               classA,
-	"POST /forceoff":               classA,
-	"POST /reboot":                 classA,
-	"POST /suspend":                classA,
-	"POST /resume":                 classA,
-	"POST /migrate":                classB, // client-orchestrated (Pool.MigrateDomain)
-	"POST /move":                   classL, // Incus cluster members only
-	"PUT /managed":                 classA, // local state keyed by (node,hv,id)
-	"POST /disks":                  classB, // pools of the node; no local media/zvol
-	"PUT /disks/{dev}":             classL, // media source swap resolves paths locally
-	"DELETE /disks/{dev}":          classA,
-	"POST /disks/{dev}/resize":     classB, // stopped resize through the pool volume
-	"POST /disks/{dev}/bus":        classA,
-	"POST /networks":               classB, // bridge validated on the node
-	"PATCH /networks/{mac}":        classB,
-	"DELETE /networks/{mac}":       classA,
+	"GET /":                                classA,
+	"PATCH /":                              classB, // no local path validation
+	"DELETE /":                             classB, // volumes deleted through libvirt
+	"POST /start":                          classA,
+	"POST /shutdown":                       classA,
+	"POST /forceoff":                       classA,
+	"POST /reboot":                         classA,
+	"POST /suspend":                        classA,
+	"POST /resume":                         classA,
+	"POST /migrate":                        classB, // client-orchestrated (Pool.MigrateDomain)
+	"POST /move":                           classL, // Incus cluster members only
+	"PUT /managed":                         classA, // local state keyed by (node,hv,id)
+	"POST /disks":                          classB, // pools of the node; no local media/zvol
+	"PUT /disks/{dev}":                     classL, // media source swap resolves paths locally
+	"DELETE /disks/{dev}":                  classA,
+	"POST /disks/{dev}/detach-config-only": classA,
+	"POST /disks/{dev}/resize":             classB, // stopped resize through the pool volume
+	"POST /disks/{dev}/bus":                classA,
+	"POST /networks":                       classB, // bridge validated on the node
+	"PATCH /networks/{mac}":                classB,
+	"DELETE /networks/{mac}":               classA,
+	"POST /networks/{mac}/detach-config-only": classA,
 	"PUT /meta":                    classA,
 	"POST /cover":                  classL, // covers live in the local data dir
 	"DELETE /cover":                classL,
@@ -229,10 +262,10 @@ var vmRouteClasses = map[string]routeClass{
 	"POST /power/{action}":         classA,
 	"POST /reset-password":         classA,
 	"POST /guest/fstrim":           classA,
-	"POST /guest/exec":             classL, // shells out to the LOCAL virsh binary
+	"POST /guest/exec":             classL, // guest execution is restricted to the local backend
 	"POST /guest/freeze":           classA,
 	"GET /guest/freeze-status":     classA,
-	"POST /guest/sync-time":        classL, // same: local virsh qemu-agent-command
+	"POST /guest/sync-time":        classL, // local virsh qemu-agent-command
 	"GET /export":                  classL,
 	// Console family: VNC/SPICE through an SSH direct-tcpip forward to the
 	// node, serial through the node's libvirt stream, files with the node host.
@@ -254,6 +287,9 @@ var vmRouteClasses = map[string]routeClass{
 	"GET /disks":                         classA,
 	"GET /disks/{dev}/probe":             classL,
 	"GET /networks":                      classA,
+	"GET /proxies":                       classL, // Incus instances only
+	"POST /proxies":                      classL,
+	"DELETE /proxies/{name}":             classL,
 	"GET /vlan-support":                  classL,
 	"GET /meta":                          classA,
 	"GET /metrics":                       classL,

@@ -49,6 +49,27 @@ func normalizeAttachDiskRequest(req *models.AttachDiskRequest) error {
 	if req.Bus != "" && !validDiskBuses[req.Bus] {
 		return fmt.Errorf("invalid bus %q (expected virtio, sata, scsi or ide)", req.Bus)
 	}
+	if req.Path != "" {
+		cleanPath, err := compute.ValidateContainerMountPath(req.Path)
+		if err != nil {
+			return err
+		}
+		req.Path = cleanPath
+	}
+	if req.Shift {
+		if req.ZVol != "" {
+			return errors.New("shift cannot be used with ZFS volumes")
+		}
+		if req.Pool != "" {
+			return errors.New("shift cannot be used with storage pool volumes")
+		}
+		if req.Device == "cdrom" {
+			return errors.New("shift cannot be used with cdrom devices")
+		}
+		if strings.TrimSpace(req.Source) == "" {
+			return errors.New("shift requires a bind-mount source path")
+		}
+	}
 	return nil
 }
 
@@ -135,35 +156,66 @@ func (h *Handler) CreateDisk(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if req.Source != "" {
-		if err := h.validateDiskSourceForCaller(r, req.Source); err != nil {
-			jsonErr(w, http.StatusForbidden, err.Error())
-			return
-		}
-		// A disk image may be attached to at most one VM at a time.
-		// Sharing one image between two VMs means two independent write
-		// streams into the same qcow2/raw file — silent, inescapable
-		// data corruption. Refuse unless the only existing attachment is
-		// this same VM (idempotent re-attach).
-		if err := h.checkSourceNotAttachedElsewhere(id, req.Source, req.Force); err != nil {
-			jsonErr(w, http.StatusConflict, err.Error())
-			return
-		}
-		// Refuse to attach a disk image that already contains data unless
-		// the operator explicitly forces it. A disk that already holds a
-		// guest OS or another VM's data will not behave like a blank disk
-		// — the resulting VM silently fails to boot, or its filesystem is
-		// clobbered. Only .img/.qcow2 style images are inspected; ISOs
-		// (cdrom) are never blocked.
-		if req.Device == "disk" && !req.Force {
-			if probe, perr := diskprobe.Basic(r.Context(), req.Source); perr == nil && probe.HasData {
-				detail := fmt.Sprintf("disk image %s already contains data (format %s, %d bytes allocated)",
-					filepath.Base(req.Source), probe.Format, probe.Allocated)
-				if probe.BackingFile != "" {
-					detail += fmt.Sprintf(", backed by %s", filepath.Base(probe.BackingFile))
-				}
-				jsonErr(w, http.StatusConflict,
-					detail+"; pass force=true to attach it anyway")
+		if req.Shift {
+			_, role, _ := audit.FromRequest(r)
+			if role != models.RoleAdmin {
+				jsonErr(w, http.StatusForbidden, "container bind mounts with shift are restricted to administrators")
 				return
+			}
+			if err := h.validateSharedFolderPath(req.Source); err != nil {
+				jsonErr(w, http.StatusForbidden, err.Error())
+				return
+			}
+		} else {
+			source, err := h.resolveDiskSourceFile(req.Source)
+			if err != nil {
+				jsonErr(w, http.StatusForbidden, err.Error())
+				return
+			}
+			// Shared (unowned) ISO media is read-only and may be attached
+			// to any VM. Everything else must be a volume the caller owns
+			// or may use (F9): the pool ACL alone is not ownership.
+			optical := func() bool { return req.Device == "cdrom" }
+			req.Source = source
+			req.SharedMediaOnly = optical() && h.sharedISOVolume(r, source)
+			if !req.SharedMediaOnly {
+				if optical() {
+					if err := h.authorizeDiskSource(r, source, optical); err != nil {
+						diskSourceAuthorizationError(w, err)
+						return
+					}
+				} else if _, role, _ := audit.FromRequest(r); role != models.RoleAdmin {
+					if !h.authorizeWritableDiskSource(w, r, source) {
+						return
+					}
+				}
+			}
+			// A disk image may be attached to at most one VM at a time.
+			// Sharing one image between two VMs means two independent write
+			// streams into the same qcow2/raw file — silent, inescapable
+			// data corruption. Refuse unless the only existing attachment is
+			// this same VM (idempotent re-attach).
+			if err := h.checkSourceNotAttachedElsewhere(id, req.Source, req.Force); err != nil {
+				jsonErr(w, http.StatusConflict, err.Error())
+				return
+			}
+			// Refuse to attach a disk image that already contains data unless
+			// the operator explicitly forces it. A disk that already holds a
+			// guest OS or another VM's data will not behave like a blank disk
+			// — the resulting VM silently fails to boot, or its filesystem is
+			// clobbered. Only .img/.qcow2 style images are inspected; ISOs
+			// (cdrom) are never blocked.
+			if req.Device == "disk" && !req.Force {
+				if probe, perr := diskprobe.Basic(r.Context(), req.Source); perr == nil && probe.HasData {
+					detail := fmt.Sprintf("disk image %s already contains data (format %s, %d bytes allocated)",
+						filepath.Base(req.Source), probe.Format, probe.Allocated)
+					if probe.BackingFile != "" {
+						detail += fmt.Sprintf(", backed by %s", filepath.Base(probe.BackingFile))
+					}
+					jsonErr(w, http.StatusConflict,
+						detail+"; pass force=true to attach it anyway")
+					return
+				}
 			}
 		}
 	}
@@ -198,6 +250,14 @@ func (h *Handler) CreateDisk(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := h.compute.AttachDisk(id, req); err != nil {
+		if errors.Is(err, compute.ErrNotImplemented) {
+			jsonErr(w, http.StatusNotImplemented, err.Error())
+			return
+		}
+		if errors.Is(err, compute.ErrInvalidInput) {
+			jsonErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		if strings.Contains(err.Error(), "resolve cdrom media") || strings.Contains(err.Error(), "media file") || strings.Contains(err.Error(), "ambiguous media") {
 			jsonErr(w, http.StatusBadRequest, err.Error())
 			return
@@ -207,6 +267,49 @@ func (h *Handler) CreateDisk(w http.ResponseWriter, r *http.Request) {
 	}
 	h.audit.Log(auditFor(r, "vm.disk_attach", id, map[string]interface{}{"bus": req.Bus, "device": req.Device, "zvol": req.ZVol}))
 	jsonResp(w, http.StatusOK, map[string]string{"status": "attached"})
+}
+
+// authorizeWritableDiskSource binds the ownership checks to the exact
+// volume the backend exposes for this pool and name. An ancestor pool does
+// not own files in a subdirectory, and a registry entry alone does not prove
+// which file a pool+name resolves to. The attachment collision stays in
+// checkSourceNotAttachedElsewhere so this guard cannot diverge from it.
+func (h *Handler) authorizeWritableDiskSource(w http.ResponseWriter, r *http.Request, path string) bool {
+	pool, name, err := h.diskSourceVolume(path)
+	if err != nil {
+		jsonErr(w, http.StatusBadGateway, "could not verify disk ownership")
+		return false
+	}
+	if pool == "" || !h.poolVisibleTo(r, pool) {
+		jsonErr(w, http.StatusForbidden, "source path is not a volume in a storage pool available to this user")
+		return false
+	}
+	allowed, err := h.requireVolumeAccess(r, pool, name)
+	if err != nil {
+		jsonErr(w, http.StatusBadGateway, "could not verify disk ownership")
+		return false
+	}
+	if !allowed {
+		jsonErr(w, http.StatusForbidden, "access denied: this disk belongs to another user")
+		return false
+	}
+	vol, err := h.compute.GetStorageVolume(pool, name)
+	if errors.Is(err, compute.ErrNotImplemented) {
+		return true // backend keeps no volume registry to compare against
+	}
+	if err != nil && !errors.Is(err, compute.ErrVolumeNotFound) {
+		jsonErr(w, http.StatusBadGateway, "could not verify disk ownership")
+		return false
+	}
+	volumePath := filepath.Clean(vol.Path)
+	if real, rerr := h.evalSymlinks(volumePath); rerr == nil {
+		volumePath = real
+	}
+	if err != nil || !filepath.IsAbs(vol.Path) || volumePath != path {
+		jsonErr(w, http.StatusForbidden, "source path does not match a known storage volume")
+		return false
+	}
+	return true
 }
 
 // ProbeDisk inspects a VM disk's underlying file, reporting its format,
@@ -262,19 +365,59 @@ func (h *Handler) ProbeDisk(w http.ResponseWriter, r *http.Request) {
 	jsonResp(w, http.StatusOK, res)
 }
 
+func writeDetachError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, compute.ErrNotImplemented):
+		jsonErr(w, http.StatusNotImplemented, err.Error())
+	case isNotFoundError(err):
+		jsonErr(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, compute.ErrDeviceStillAttached):
+		jsonErrCode(w, http.StatusConflict, "device_still_attached", err.Error())
+	default:
+		jsonErr(w, http.StatusInternalServerError, err.Error())
+	}
+}
+
+func decodeConfirmDetach(r *http.Request) bool {
+	var req struct {
+		Confirm bool `json:"confirm"`
+	}
+	return decodeBody(r, &req) == nil && req.Confirm
+}
+
+const configOnlyDetachWarning = "the device was removed from persistent configuration only and may remain attached to the running VM until it is rebooted"
+const configOnlyDetachAuditWarning = "persistent config only; live device may remain attached"
+
 func (h *Handler) DeleteDisk(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	dev := chi.URLParam(r, "dev")
 	if err := h.compute.DetachDisk(id, dev); err != nil {
-		if isNotFoundError(err) {
-			jsonErr(w, http.StatusNotFound, err.Error())
-			return
-		}
-		jsonErr(w, http.StatusInternalServerError, err.Error())
+		writeDetachError(w, err)
 		return
 	}
 	h.audit.Log(auditFor(r, "vm.disk_detach", id, map[string]interface{}{"dev": dev}))
 	jsonResp(w, http.StatusOK, map[string]string{"status": "detached"})
+}
+
+func (h *Handler) DeleteDiskConfigOnly(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	dev := chi.URLParam(r, "dev")
+	if !decodeConfirmDetach(r) {
+		jsonErr(w, http.StatusBadRequest, "confirm=true is required to remove a device from persistent configuration only")
+		return
+	}
+	if err := h.compute.DetachDiskConfigOnly(id, dev); err != nil {
+		writeDetachError(w, err)
+		return
+	}
+	h.audit.Log(auditFor(r, "vm.disk_detach_config_only", id, map[string]interface{}{
+		"dev":     dev,
+		"warning": configOnlyDetachAuditWarning,
+	}))
+	jsonResp(w, http.StatusOK, map[string]string{
+		"status":  "detached_config_only",
+		"warning": configOnlyDetachWarning,
+	})
 }
 
 func (h *Handler) UpdateDisk(w http.ResponseWriter, r *http.Request) {
@@ -288,21 +431,78 @@ func (h *Handler) UpdateDisk(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	if err := h.validateDiskSourceForCaller(r, req.Source); err != nil {
+	// Resolve symlinks and confine the source to known storage first: the
+	// validated path is what the backend is told to use.
+	source, err := h.resolveDiskSourceFile(req.Source)
+	if err != nil {
 		jsonErr(w, http.StatusForbidden, err.Error())
 		return
 	}
+	// A shared (unowned) ISO may only replace media in an optical drive.
+	// An unknown target is left to the backend, which refuses mediaOnly
+	// unless the XML slot is a read-only CD-ROM.
+	optical := func() bool {
+		vm, err := h.compute.GetDomain(id)
+		if err != nil {
+			return false
+		}
+		for _, disk := range vm.Disks {
+			if disk.Target == dev {
+				return disk.Device == "cdrom"
+			}
+		}
+		return true
+	}
+	isOptical := source != "" && optical()
+	sharedMedia := isOptical && h.sharedISOVolume(r, source)
+	if !sharedMedia {
+		if err := h.authorizeDiskSource(r, source, func() bool { return isOptical }); err != nil {
+			diskSourceAuthorizationError(w, err)
+			return
+		}
+	}
 	// Same attachment guard as CreateDisk: swapping a disk's source must
-	// not let the caller grab an image that belongs to another VM.
-	if err := h.checkSourceNotAttachedElsewhere(id, req.Source, req.Force); err != nil {
+	// not let the caller grab an image that belongs to another VM. Volume
+	// access is checked above, before this guard.
+	if err := h.checkSourceNotAttachedElsewhere(id, source, req.Force); err != nil {
 		jsonErr(w, http.StatusConflict, err.Error())
 		return
 	}
-	if err := h.compute.UpdateDiskSource(id, dev, req.Source); err != nil {
+	if err := h.compute.UpdateDiskSource(id, dev, source, sharedMedia); err != nil {
 		jsonErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	jsonResp(w, http.StatusOK, map[string]string{"status": "updated"})
+}
+
+// sharedISOVolume reports whether source is an unowned .iso the caller may
+// share between VMs: the only volume without an owner, and only readable as
+// read-only optical media. The resolved name (not a caller-supplied one)
+// decides, so a symlink to a disk is never treated as shared media.
+func (h *Handler) sharedISOVolume(r *http.Request, source string) bool {
+	if source == "" || !strings.EqualFold(filepath.Ext(source), ".iso") {
+		return false
+	}
+	pool, name, ok := h.resolveVolumeFromSource(source)
+	if !ok {
+		if pool, ok = h.poolNameOfPath(source); !ok {
+			return false
+		}
+		name = filepath.Base(source)
+	}
+	if !h.poolVisibleTo(r, pool) {
+		return false
+	}
+	purpose, found := h.lookupPoolPurpose(pool)
+	if !found || !compute.HasPurpose(purpose, compute.PoolPurposeISO) {
+		return false
+	}
+	if h.volumeOwners != nil {
+		if _, registered := h.volumeOwners.Get(pool, name); registered {
+			return false
+		}
+	}
+	return true
 }
 
 // ChangeDiskBus switches an existing disk/cdrom to a different bus.
@@ -494,13 +694,117 @@ func (h *Handler) DeleteNetIface(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.compute.DetachNetworkIface(id, mac); err != nil {
-		if isNotFoundError(err) {
-			jsonErr(w, http.StatusNotFound, err.Error())
-			return
-		}
-		jsonErr(w, http.StatusInternalServerError, err.Error())
+		writeDetachError(w, err)
 		return
 	}
 	h.audit.Log(auditFor(r, "vm.net_detach", id, map[string]interface{}{"mac": mac}))
+	jsonResp(w, http.StatusOK, map[string]string{"status": "detached"})
+}
+
+func (h *Handler) DeleteNetIfaceConfigOnly(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	mac, err := url.PathUnescape(chi.URLParam(r, "mac"))
+	if err != nil {
+		jsonErr(w, http.StatusBadRequest, "invalid mac encoding")
+		return
+	}
+	if !decodeConfirmDetach(r) {
+		jsonErr(w, http.StatusBadRequest, "confirm=true is required to remove a device from persistent configuration only")
+		return
+	}
+	if err := h.compute.DetachNetworkIfaceConfigOnly(id, mac); err != nil {
+		writeDetachError(w, err)
+		return
+	}
+	h.audit.Log(auditFor(r, "vm.nic_detach_config_only", id, map[string]interface{}{
+		"mac":     mac,
+		"warning": configOnlyDetachAuditWarning,
+	}))
+	jsonResp(w, http.StatusOK, map[string]string{
+		"status":  "detached_config_only",
+		"warning": configOnlyDetachWarning,
+	})
+}
+
+// Proxy device handlers (Incus instances)
+
+func (h *Handler) ListProxyDevices(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	op, release, err := h.operatorFor(r.URL.Query().Get("node"))
+	if err != nil {
+		jsonErr(w, http.StatusNotFound, err.Error())
+		return
+	}
+	defer release()
+	vm, err := op.GetDomain(id)
+	if err != nil {
+		jsonErr(w, http.StatusNotFound, err.Error())
+		return
+	}
+	proxies := vm.ProxyDevices
+	if proxies == nil {
+		proxies = []models.ProxyDevice{}
+	}
+	jsonResp(w, http.StatusOK, proxies)
+}
+
+func (h *Handler) CreateProxyDevice(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	var req models.AttachProxyRequest
+	if err := decodeBody(r, &req); err != nil {
+		jsonErr(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if err := compute.ValidateAttachProxyRequest(&req); err != nil {
+		jsonErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := h.compute.AttachProxyDevice(id, req); err != nil {
+		switch {
+		case errors.Is(err, compute.ErrNotImplemented):
+			jsonErr(w, http.StatusNotImplemented, err.Error())
+		case errors.Is(err, compute.ErrInvalidInput):
+			jsonErr(w, http.StatusBadRequest, err.Error())
+		case isNotFoundError(err):
+			jsonErr(w, http.StatusNotFound, err.Error())
+		case errors.Is(err, compute.ErrDeviceAlreadyExists):
+			jsonErr(w, http.StatusConflict, err.Error())
+		default:
+			jsonErr(w, http.StatusInternalServerError, err.Error())
+		}
+		return
+	}
+	h.audit.Log(auditFor(r, "vm.proxy_attach", id, map[string]interface{}{
+		"name":    req.Name,
+		"listen":  req.Listen,
+		"connect": req.Connect,
+		"nat":     req.NAT,
+	}))
+	jsonResp(w, http.StatusOK, map[string]string{"status": "attached"})
+}
+
+func (h *Handler) DeleteProxyDevice(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	name, err := url.PathUnescape(chi.URLParam(r, "name"))
+	if err != nil {
+		jsonErr(w, http.StatusBadRequest, "invalid device name encoding")
+		return
+	}
+	if strings.TrimSpace(name) == "" {
+		jsonErr(w, http.StatusBadRequest, "proxy device name is required")
+		return
+	}
+	if err := h.compute.DetachProxyDevice(id, name); err != nil {
+		switch {
+		case errors.Is(err, compute.ErrNotImplemented):
+			jsonErr(w, http.StatusNotImplemented, err.Error())
+		case errors.Is(err, compute.ErrInvalidInput):
+			jsonErr(w, http.StatusBadRequest, err.Error())
+		default:
+			writeDetachError(w, err)
+		}
+		return
+	}
+	h.audit.Log(auditFor(r, "vm.proxy_detach", id, map[string]interface{}{"name": name}))
 	jsonResp(w, http.StatusOK, map[string]string{"status": "detached"})
 }

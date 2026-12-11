@@ -3,6 +3,7 @@
   import {
     migrationTargets,
     canonicalNodeName,
+    vmNodeName,
     mergeSelfVms,
     missingHaWorkloads,
     foldHaMissing,
@@ -18,6 +19,7 @@
     remoteErrorText,
   } from '$lib/utils/remoteRoutes.js';
   import { mergePendingVms } from '$lib/utils/pendingVms.js';
+  import { getCloudInitPasswordErrorKey } from '$lib/utils/cloudInitValidation.js';
   import NodeHealthBanner from '$lib/components/NodeHealthBanner.svelte';
   import VmNodeCell from '$lib/components/vm-list/VmNodeCell.svelte';
   import SearchInput from '$lib/components/SearchInput.svelte';
@@ -168,7 +170,7 @@
   // A remote registry entry that points back at this server (is_self) is
   // this server: never a second chip, group or target.
   const remoteNodes = $derived(withoutSelfDuplicates(clusterNodes));
-  const nodeKey = (v) => canonicalNodeName(v?.node, clusterNodes, localNodeName);
+  const nodeKey = (v) => vmNodeName(v, clusterNodes, localNodeName);
   const availableNodes = $derived.by(() => {
     const set = new SvelteSet([localNodeName]);
     for (const n of remoteNodes) {
@@ -206,6 +208,15 @@
   let sshAccess = $state({});
   // v1.4 Fase 4: type filter (All · VMs · Containers), PLAN-LXD 5.1.
   let typeFilter = $state(readQuery('type') || 'all');
+
+  function clearFilters() {
+    search = '';
+    typeFilter = 'all';
+    stateFilter = 'all';
+    nodeFilter = 'all';
+    groupFilter = 'all';
+    showUnmanaged = true;
+  }
 
   // Sync filters → URL.
   $effect(() => {
@@ -299,6 +310,10 @@
   let importLxcName = $state('');
   let importLxcPool = $state('');
   let importLxcNetwork = $state('');
+  let importLxcNetMode = $state('keep');
+  let importLxcNetIp = $state('');
+  let importLxcNetGw = $state('');
+  let importLxcKeepMac = $state(false);
   let importingLxc = $state(false);
   let importErrorLxc = $state('');
   let importProgressLxc = $state(0);
@@ -312,6 +327,7 @@
   let instCI = $state(false);
   let instCIUser = $state('');
   let instCIPassword = $state('');
+  let instCISudoNoPassword = $state(false);
   let instCIKey = $state('');
   let instCIHostname = $state('');
   let instSaving = $state(false);
@@ -329,6 +345,7 @@
   let appNames = $state({}); // applianceId -> custom VM name
   let appCIUsers = $state({}); // applianceId -> cloud-init username
   let appCIPasswords = $state({}); // applianceId -> cloud-init password
+  let appCISudoNoPassword = $state({});
   let showAppPass = $state({}); // applianceId -> password visibility
   let appNets = $state({}); // applianceId -> network name
   // V13-DATA-02: per-appliance eligible-pool selection + the loaded list.
@@ -444,10 +461,15 @@ apt-get update -y
           await api.startVM(vm.id, vm.node, vmHv(vm));
           toast.success(t('vms.startedName', { name: vm.alias || vm.name }));
           break;
-        case 'shutdown':
-          await api.shutdownVM(vm.id, vm.node, vmHv(vm));
-          toast.success(t('vms.shutdownSent', { name: vm.alias || vm.name }));
+        case 'shutdown': {
+          const res = await api.shutdownVM(vm.id, vm.node, vmHv(vm));
+          if (res?.confirmed === false) {
+            toast.warning(t('vms.shutdownNotConfirmed', { name: vm.alias || vm.name }));
+          } else {
+            toast.success(t('vms.shutdownSent', { name: vm.alias || vm.name }));
+          }
           break;
+        }
         case 'forceoff':
           await api.forceOffVM(vm.id, vm.node, vmHv(vm));
           toast.success(t('vms.forceoffDone', { name: vm.alias || vm.name }));
@@ -683,6 +705,8 @@ apt-get update -y
     loadSshAccess();
     // Subscribe to VM state events for realtime updates
     const off = events.onVmState((e) => {
+      // An in-flight snapshot may predate this event; follow it with a fresh one.
+      if (listFlight) loadVMs({ silent: true });
       const idx = vms.findIndex((v) => v.id === e.vm_id);
       if (idx >= 0) {
         const prev = vms[idx];
@@ -731,11 +755,27 @@ apt-get update -y
   // an action keep the full list on screen and ask for the full list only
   // (no flicker of remote VMs). VMs just created from this browser are
   // merged in until a listing includes them (utils/pendingVms.js).
-  async function loadVMs({ localFirst = false, silent = false } = {}) {
-    if (!silent) {
-      loading = true;
-      error = '';
+  let listFlight = null;
+  let queuedList = null;
+  function loadVMs(options = {}) {
+    if (destroyed) return Promise.resolve();
+    if (listFlight) {
+      queuedList = { silent: (queuedList?.silent ?? true) && !!options.silent };
+      return listFlight;
     }
+    listFlight = (async () => {
+      do {
+        queuedList = null;
+        await loadVMSnapshot(options);
+        options = queuedList;
+      } while (options && !destroyed);
+    })().finally(() => (listFlight = null));
+    return listFlight;
+  }
+
+  async function loadVMSnapshot({ localFirst = false, silent = false } = {}) {
+    if (!silent) loading = true;
+    error = '';
     let fullArrived = false;
     if (localFirst) {
       api
@@ -763,7 +803,7 @@ apt-get update -y
       vms = mergePendingVms(list);
       applySelfMerge();
       // Fire-and-forget sparkline load; don't block the table render.
-      loadSparklines();
+      if (!silent) loadSparklines();
     } catch (e) {
       fullArrived = true;
       if (destroyed) return;
@@ -1120,6 +1160,7 @@ apt-get update -y
     instCI = false;
     instCIUser = '';
     instCIPassword = '';
+    instCISudoNoPassword = false;
     instCIKey = '';
     instCIHostname = '';
     instLinked = false;
@@ -1176,11 +1217,8 @@ apt-get update -y
       ) {
         return ciFail(t('vmCreate.ciUserReserved'));
       }
-      if (!instCIPassword) {
-        return ciFail(t('vmCreate.ciPasswordRequired'));
-      }
-      if (instCIPassword.length < 6) return ciFail(t('vmCreate.ciPasswordMin'));
-      if (instCIPassword.length > 12) return ciFail(t('vmCreate.ciPasswordMax'));
+      const passwordError = getCloudInitPasswordErrorKey(instCIPassword);
+      if (passwordError) return ciFail(t(passwordError));
     }
     instSaving = true;
     try {
@@ -1197,6 +1235,7 @@ apt-get update -y
         data.cloud_init = {
           user: instCIUser || undefined,
           password: instCIPassword || undefined,
+          sudo_no_password: instCISudoNoPassword,
           ssh_key: instCIKey || undefined,
           hostname: instCIHostname || undefined,
         };
@@ -1540,12 +1579,12 @@ apt-get update -y
             `"${user}" is a system group and would fail to provision; choose a different user name`
           );
         }
-        if (!pass) return ciFail(t('vmCreate.ciPasswordRequired'));
-        if (pass.length < 6) return ciFail(t('vmCreate.ciPasswordMin'));
-        if (pass.length > 12) return ciFail(t('vmCreate.ciPasswordMax'));
+        const passwordError = getCloudInitPasswordErrorKey(pass);
+        if (passwordError) return ciFail(t(passwordError));
         body.cloud_init = {
           user,
           password: pass,
+          sudo_no_password: appCISudoNoPassword[app.id] ?? false,
           hostname: vmName || app.id,
         };
       }
@@ -1567,7 +1606,7 @@ apt-get update -y
     } catch (e) {
       const msg = e.message || '';
       toast.error(msg);
-      if (/system group|password is required|at most 12/i.test(msg)) {
+      if (/system group|password is required|password must be at (?:least|most)/i.test(msg)) {
         appErrorTitle = 'Provisioning not possible';
         appErrorMessage = msg;
         showAppError = true;
@@ -1652,7 +1691,8 @@ apt-get update -y
       // can hold one. usableForDisks let container pools through, and
       // the dialog's own {#each pools} rendered the unfiltered list on
       // top of that, so even the ISO pool was offered.
-      importPools = vmDiskPools((await api.listPools()) || []);
+      const pools = await api.listPools();
+      importPools = vmDiskPools(pools || []);
       if (importPools.length > 0 && !importPools.find((p) => p.name === importPool)) {
         importPool = importPools[0].name;
       }
@@ -1798,7 +1838,9 @@ apt-get update -y
             message: pct >= 100 ? t('vms.processingOnServer') : t('vms.uploading'),
           });
         },
-        importLxcNetwork
+        importLxcNetwork,
+        { mode: importLxcNetMode, ip: importLxcNetIp, gw: importLxcNetGw },
+        importLxcKeepMac
       );
       finishTask(
         taskId,
@@ -1851,62 +1893,64 @@ apt-get update -y
       : `${vms.length} ${vms.length === 1 ? t('vms.machine') : t('vms.machines')}${vms.length > 0 ? ` · ${runningVms.length} ${t('common.running')} · ${totalVcpus} vCPU · ${totalRamGB} GB RAM` : ''}${remoteLoading ? ` · ${t('vms.loadingOtherNodes')}` : ''}`}
   >
     {#snippet actions()}
-      <!-- Gauge shape preference (rings vs bars). Per-browser, so the
-           same admin can pick a different density per device. -->
-      <button
-        type="button"
-        onclick={toggleGaugeStyle}
-        title={t('vms.gaugeToggle')}
-        aria-label={t('vms.gaugeToggle')}
-        class="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-border bg-card hover:bg-muted transition-colors"
-      >
-        <Icon name={gaugeStyle.mode === 'radial' ? 'gauge' : 'activity'} size={13} />
-        <span class="hidden sm:inline">
-          {gaugeStyle.mode === 'radial' ? t('vms.gaugeRadial') : t('vms.gaugeLinear')}
-        </span>
-      </button>
-
-      <!-- VM ordering: custom drag & drop, or a smart sort criterion -->
-      <div class="relative">
+      {#if vms.length > 0}
+        <!-- Gauge shape preference (rings vs bars). Per-browser, so the
+             same admin can pick a different density per device. -->
         <button
           type="button"
-          onclick={(e) => {
-            e.stopPropagation();
-            showSortMenu = !showSortMenu;
-          }}
-          class="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-border bg-card hover:bg-muted transition-colors"
+          onclick={toggleGaugeStyle}
+          title={t('vms.gaugeToggle')}
+          aria-label={t('vms.gaugeToggle')}
+          class="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-border bg-card hover:bg-muted transition-colors"
         >
-          <Icon
-            name={SORT_OPTIONS.find((o) => o.id === vmOrder.sortMode)?.icon || 'mousePointer'}
-            size={13}
-          />
-          {t(`vms.${SORT_OPTIONS.find((o) => o.id === vmOrder.sortMode)?.label}`) ||
-            vmOrder.sortMode}
-          <Icon name="chevronDown" size={12} class="text-muted-foreground" />
+          <Icon name={gaugeStyle.mode === 'radial' ? 'gauge' : 'activity'} size={13} />
+          <span class="hidden sm:inline">
+            {gaugeStyle.mode === 'radial' ? t('vms.gaugeRadial') : t('vms.gaugeLinear')}
+          </span>
         </button>
-        {#if showSortMenu}
-          <div
-            class="absolute right-0 top-full z-30 mt-1 w-52 rounded-lg border border-border bg-popover text-popover-foreground shadow-lg p-1"
+
+        <!-- VM ordering: custom drag & drop, or a smart sort criterion -->
+        <div class="relative">
+          <button
+            type="button"
+            onclick={(e) => {
+              e.stopPropagation();
+              showSortMenu = !showSortMenu;
+            }}
+            class="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-border bg-card hover:bg-muted transition-colors"
           >
-            {#each SORT_OPTIONS as opt (opt.id)}
-              <button
-                type="button"
-                onclick={() => {
-                  setSortMode(opt.id);
-                  showSortMenu = false;
-                }}
-                class="w-full text-left text-xs px-2.5 py-1.5 rounded flex items-center gap-2 hover:bg-muted {vmOrder.sortMode ===
-                opt.id
-                  ? 'text-accent font-semibold'
-                  : ''}"
-              >
-                <Icon name={opt.icon} size={13} />
-                {t(`vms.${opt.label}`)}
-              </button>
-            {/each}
-          </div>
-        {/if}
-      </div>
+            <Icon
+              name={SORT_OPTIONS.find((o) => o.id === vmOrder.sortMode)?.icon || 'mousePointer'}
+              size={13}
+            />
+            {t(`vms.${SORT_OPTIONS.find((o) => o.id === vmOrder.sortMode)?.label}`) ||
+              vmOrder.sortMode}
+            <Icon name="chevronDown" size={12} class="text-muted-foreground" />
+          </button>
+          {#if showSortMenu}
+            <div
+              class="absolute right-0 top-full z-30 mt-1 w-52 rounded-lg border border-border bg-popover text-popover-foreground shadow-lg p-1"
+            >
+              {#each SORT_OPTIONS as opt (opt.id)}
+                <button
+                  type="button"
+                  onclick={() => {
+                    setSortMode(opt.id);
+                    showSortMenu = false;
+                  }}
+                  class="w-full text-left text-xs px-2.5 py-1.5 rounded flex items-center gap-2 hover:bg-muted {vmOrder.sortMode ===
+                  opt.id
+                    ? 'text-accent font-semibold'
+                    : ''}"
+                >
+                  <Icon name={opt.icon} size={13} />
+                  {t(`vms.${opt.label}`)}
+                </button>
+              {/each}
+            </div>
+          {/if}
+        </div>
+      {/if}
     {/snippet}
   </PageHeader>
 
@@ -1957,101 +2001,115 @@ apt-get update -y
   {/if}
 
   <!-- Toolbar: kept on its own row so it never overlaps the title/subtitle -->
-  <div class="flex flex-wrap items-center gap-2 mb-4">
-    <!-- View mode switcher: Cards Grid vs Compact Table -->
-    <div class="inline-flex items-center rounded-lg border border-border p-0.5 bg-muted/40">
-      <button
-        type="button"
-        onclick={() => setViewMode('grid')}
-        class="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md transition-colors {viewMode ===
-        'grid'
-          ? 'bg-card text-foreground shadow-xs border border-border'
-          : 'text-muted-foreground hover:text-foreground'}"
-        title={t('vms.viewGrid')}
-        aria-pressed={viewMode === 'grid'}
-      >
-        <LayoutGrid class="w-3.5 h-3.5" />
-        <span class="hidden sm:inline">{t('vms.viewGrid')}</span>
-      </button>
-      <button
-        type="button"
-        onclick={() => setViewMode('table')}
-        class="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md transition-colors {viewMode ===
-        'table'
-          ? 'bg-card text-foreground shadow-xs border border-border'
-          : 'text-muted-foreground hover:text-foreground'}"
-        title={t('vms.viewTable')}
-        aria-pressed={viewMode === 'table'}
-      >
-        <List class="w-3.5 h-3.5" />
-        <span class="hidden sm:inline">{t('vms.viewTable')}</span>
-      </button>
+  {#if vms.length > 0 || auth.canMutate() || auth.isAdmin()}
+    <div class="flex flex-wrap items-center gap-2 mb-4">
+      {#if vms.length > 0}
+        <!-- View mode switcher: Cards Grid vs Compact Table -->
+        <div class="inline-flex items-center rounded-lg border border-border p-0.5 bg-muted/40">
+          <button
+            type="button"
+            onclick={() => setViewMode('grid')}
+            class="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md transition-colors {viewMode ===
+            'grid'
+              ? 'bg-card text-foreground shadow-xs border border-border'
+              : 'text-muted-foreground hover:text-foreground'}"
+            title={t('vms.viewGrid')}
+            aria-pressed={viewMode === 'grid'}
+          >
+            <LayoutGrid class="w-3.5 h-3.5" />
+            <span class="hidden sm:inline">{t('vms.viewGrid')}</span>
+          </button>
+          <button
+            type="button"
+            onclick={() => setViewMode('table')}
+            class="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md transition-colors {viewMode ===
+            'table'
+              ? 'bg-card text-foreground shadow-xs border border-border'
+              : 'text-muted-foreground hover:text-foreground'}"
+            title={t('vms.viewTable')}
+            aria-pressed={viewMode === 'table'}
+          >
+            <List class="w-3.5 h-3.5" />
+            <span class="hidden sm:inline">{t('vms.viewTable')}</span>
+          </button>
+        </div>
+
+        {#if auth.canMutate()}
+          <button
+            type="button"
+            onclick={() => {
+              selectMode = !selectMode;
+              if (!selectMode) selectedKeys = new SvelteSet();
+            }}
+            class="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border transition-colors {selectMode
+              ? 'border-accent bg-accent/15 text-accent shadow-xs'
+              : 'border-border text-muted-foreground hover:text-foreground hover:bg-muted'}"
+            aria-pressed={selectMode}
+            title={t('vms.selectModeTitle')}
+          >
+            <svg
+              class="w-3.5 h-3.5"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              viewBox="0 0 24 24"
+              aria-hidden="true"
+            >
+              <rect x="3" y="3" width="18" height="18" rx="2" />
+              {#if selectMode}
+                <polyline
+                  points="9 12 11 14 15 10"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              {/if}
+            </svg>
+            {t('vms.selectMode')}
+          </button>
+        {/if}
+        <SearchInput
+          bind:value={search}
+          placeholder={t('vms.searchPlaceholder')}
+          class="w-full sm:w-64"
+        />
+      {/if}
+
+      {#if auth.isAdmin()}
+        <Button variant="outline" onclick={openManageGroups}>{t('vms.manageGroups')}</Button>
+      {/if}
+      {#if auth.canMutate()}
+        <Button variant="outline" onclick={openInstantiate}>
+          <CopyPlus class="w-3.5 h-3.5 mr-1.5" />
+          {t('vms.fromTemplate')}
+        </Button>
+        <!-- With no instances the empty state already offers create, import
+             and community apps; repeating them here made a first run show the
+             same six buttons twice. -->
+        {#if vms.length > 0}
+          <Button variant="outline" onclick={openImport}>
+            <FileUp class="w-3.5 h-3.5 mr-1.5" />
+            {t('vms.importVm')}
+          </Button>
+          <Button variant="outline" onclick={openImportLxc}>
+            <Container class="w-3.5 h-3.5 mr-1.5" />
+            {t('vms.importLxc')}
+          </Button>
+          <Button variant="outline" onclick={openAppliances}>
+            <Download class="w-3.5 h-3.5 mr-1.5" />
+            {t('vms.communityApps')}
+          </Button>
+          <Button onclick={() => navigate('/vms/new')}>
+            <Plus class="w-3.5 h-3.5 mr-1.5" />
+            {t('vms.create')}
+          </Button>
+        {/if}
+      {/if}
     </div>
-
-    {#if auth.canMutate()}
-      <button
-        type="button"
-        onclick={() => {
-          selectMode = !selectMode;
-          if (!selectMode) selectedKeys = new SvelteSet();
-        }}
-        class="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border transition-colors {selectMode
-          ? 'border-accent bg-accent/15 text-accent shadow-xs'
-          : 'border-border text-muted-foreground hover:text-foreground hover:bg-muted'}"
-        aria-pressed={selectMode}
-        title={t('vms.selectModeTitle')}
-      >
-        <svg
-          class="w-3.5 h-3.5"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="2"
-          viewBox="0 0 24 24"
-        >
-          <rect x="3" y="3" width="18" height="18" rx="2" />
-          {#if selectMode}
-            <polyline points="9 12 11 14 15 10" stroke-linecap="round" stroke-linejoin="round" />
-          {/if}
-        </svg>
-        {t('vms.selectMode')}
-      </button>
-    {/if}
-    <SearchInput
-      bind:value={search}
-      placeholder={t('vms.searchPlaceholder')}
-      class="w-full sm:w-64"
-    />
-
-    {#if auth.isAdmin()}
-      <Button variant="outline" onclick={openManageGroups}>{t('vms.manageGroups')}</Button>
-    {/if}
-    {#if auth.canMutate()}
-      <Button variant="outline" onclick={openImport}>
-        <FileUp class="w-3.5 h-3.5 mr-1.5" />
-        {t('vms.importVm')}
-      </Button>
-      <Button variant="outline" onclick={openImportLxc}>
-        <Container class="w-3.5 h-3.5 mr-1.5" />
-        {t('vms.importLxc')}
-      </Button>
-      <Button variant="outline" onclick={openInstantiate}>
-        <CopyPlus class="w-3.5 h-3.5 mr-1.5" />
-        {t('vms.fromTemplate')}
-      </Button>
-      <Button variant="outline" onclick={openAppliances}>
-        <Download class="w-3.5 h-3.5 mr-1.5" />
-        {t('vms.communityApps')}
-      </Button>
-      <Button onclick={() => navigate('/vms/new')}>
-        <Plus class="w-3.5 h-3.5 mr-1.5" />
-        {t('vms.create')}
-      </Button>
-    {/if}
-  </div>
+  {/if}
 
   <BulkActionBar
     count={selectedKeys.size}
-    visible={selectMode}
+    visible={selectMode && vms.length > 0}
     visibleCount={filteredVms.length}
     allSelected={allVisibleSelected}
     onSelectAll={selectAllVisible}
@@ -2108,134 +2166,144 @@ apt-get update -y
   />
 
   <!-- Filter bar: Instance Type, State, Clustering Nodes & Groups -->
-  <div class="flex items-center gap-1.5 flex-wrap mb-4">
-    {#each [{ v: 'all', l: t('vms.allTypes'), c: '' }, { v: 'vm', l: t('vms.typeVms'), c: '' }, { v: 'container', l: t('vms.typeContainers'), c: 'text-warning' }] as f (f.v)}
-      <button
-        onclick={() => (typeFilter = typeFilter === f.v ? 'all' : f.v)}
-        class="text-xs px-2.5 py-1 rounded-full border transition-colors {typeFilter === f.v
-          ? 'border-accent bg-accent/15 text-accent font-medium'
-          : 'border-border text-muted-foreground hover:text-foreground'}"
-      >
-        <span class="inline-flex items-center gap-1">
-          {#if f.v === 'vm'}
-            <Cpu class="w-3 h-3" />
-          {:else if f.v === 'container'}
-            <Container class="w-3 h-3 {f.c}" />
-          {/if}
-          {f.l}
-          <span class="text-[10px] font-normal"
-            >({f.v === 'all'
-              ? vms.length
-              : f.v === 'container'
-                ? vms.filter((v) => isContainer(v)).length
-                : vms.filter((v) => v.type === 'vm').length})</span
-          >
-        </span>
-      </button>
-    {/each}
-
-    <span class="text-xs text-muted-foreground/50 mx-0.5" aria-hidden="true">|</span>
-
-    <button
-      onclick={() => (stateFilter = 'all')}
-      class="text-xs px-2.5 py-1 rounded-full border transition-colors {stateFilter === 'all'
-        ? 'border-foreground text-foreground bg-muted font-medium'
-        : 'border-border text-muted-foreground hover:text-foreground hover:border-border-hover'}"
-    >
-      {t('vms.allStates')} <span class="text-[10px] font-normal">({vms.length})</span>
-    </button>
-    {#each [{ v: 'running', c: 'bg-status-running', l: 'running' }, { v: 'shutoff', c: 'bg-status-shutoff', l: 'shutoff' }, { v: 'paused', c: 'bg-status-paused', l: 'paused' }, { v: 'crashed', c: 'bg-status-crashed', l: 'crashed' }] as s (s.v)}
-      {@const count = vms.filter((v) => v.state === s.v).length}
-      {#if count > 0 || stateFilter === s.v}
-        <button
-          onclick={() => (stateFilter = stateFilter === s.v ? 'all' : s.v)}
-          class="text-xs px-2.5 py-1 rounded-full border transition-colors {stateFilter === s.v
-            ? 'border-foreground text-foreground bg-muted font-medium'
-            : 'border-border text-muted-foreground hover:text-foreground'}"
-        >
-          <span class="inline-block w-1.5 h-1.5 rounded-full mr-1.5 {s.c}"></span>
-          {s.l}
-          <span class="text-[10px] font-normal">({count})</span>
-        </button>
-      {/if}
-    {/each}
-
-    {#if availableNodes.length > 1}
-      <span class="text-xs text-muted-foreground/50 mx-0.5" aria-hidden="true">|</span>
-      <div role="group" aria-label={t('nodeSelf.nodeFilterAria')} class="contents">
-        <button
-          onclick={() => (nodeFilter = 'all')}
-          aria-pressed={nodeFilter === 'all'}
-          class="text-xs px-2.5 py-1 rounded-full border transition-colors {nodeFilter === 'all'
-            ? 'border-accent bg-accent/15 text-accent font-medium'
-            : 'border-border text-muted-foreground hover:text-foreground hover:border-border-hover'}"
-        >
-          <Server class="w-3 h-3 inline mr-1" />
-          {t('vms.allNodes')}
-        </button>
-        {#each availableNodes as nodeName (nodeName)}
-          {@const count = vms.filter((v) => nodeKey(v) === nodeName).length}
+  {#if vms.length > 0}
+    <div class="flex items-center gap-x-3 gap-y-2 flex-wrap mb-4">
+      <div class="flex items-center gap-1.5 flex-wrap">
+        {#each [{ v: 'all', l: t('vms.allTypes'), c: '' }, { v: 'vm', l: t('vms.typeVms'), c: '' }, { v: 'container', l: t('vms.typeContainers'), c: 'text-warning' }] as f (f.v)}
           <button
-            onclick={() => (nodeFilter = nodeFilterKey === nodeName ? 'all' : nodeName)}
-            aria-pressed={nodeFilterKey === nodeName}
-            class="text-xs px-2.5 py-1 rounded-full border transition-colors {nodeFilterKey ===
-            nodeName
+            onclick={() => (typeFilter = typeFilter === f.v ? 'all' : f.v)}
+            class="text-xs px-2.5 py-1 rounded-full border transition-colors {typeFilter === f.v
               ? 'border-accent bg-accent/15 text-accent font-medium'
-              : 'border-border text-muted-foreground hover:text-foreground hover:border-border-hover'}"
+              : 'border-border text-muted-foreground hover:text-foreground'}"
           >
-            <Server class="w-3 h-3 inline mr-1 text-muted-foreground" />
-            {nodeDisplay(nodeName)}
-            {#if healthIssues.some((i) => i.name === nodeName)}
-              <!-- The banner already announces the issue; keeping it out of
-                   the chip's accessible name avoids "(Some nodes need
-                   attention)" inside the filter label (8.29 defect 5). -->
-              <span
-                class="inline-block w-1.5 h-1.5 rounded-full bg-warning ml-0.5"
-                title={t('remote.health.title')}
-                aria-hidden="true"
-              ></span>
-            {/if}
-            <span class="text-[10px] font-normal">({count})</span>
+            <span class="inline-flex items-center gap-1">
+              {#if f.v === 'vm'}
+                <Cpu class="w-3 h-3" />
+              {:else if f.v === 'container'}
+                <Container class="w-3 h-3 {f.c}" />
+              {/if}
+              {f.l}
+              <span class="text-[11px] font-normal"
+                >({f.v === 'all'
+                  ? vms.length
+                  : f.v === 'container'
+                    ? vms.filter((v) => isContainer(v)).length
+                    : vms.filter((v) => v.type === 'vm').length})</span
+              >
+            </span>
           </button>
         {/each}
       </div>
-    {/if}
 
-    {#if availableNodes.length > 1 || vms.some((v) => v.managed === false)}
-      <span class="text-xs text-muted-foreground/50 mx-0.5" aria-hidden="true">|</span>
-      <label class="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
-        <input type="checkbox" bind:checked={showUnmanaged} data-testid="show-unmanaged" />
-        {t('remote.list.showUnmanaged')}
-      </label>
-      {#if availableNodes.length > 1}
-        <label class="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
-          <input type="checkbox" bind:checked={groupByNode} data-testid="group-by-node" />
-          {t('remote.list.groupByNode')}
-        </label>
-      {/if}
-    {/if}
-
-    {#if visibleGroups.length > 0}
-      <span class="text-xs text-muted-foreground/50 mx-0.5" aria-hidden="true">|</span>
-      {#each visibleGroups as g (g)}
+      <div class="flex items-center gap-1.5 flex-wrap">
         <button
-          onclick={() => (groupFilter = groupFilter === g.name ? 'all' : g.name)}
-          class="text-xs px-2.5 py-1 rounded-full border transition-colors {groupFilter === g.name
-            ? 'border-foreground text-foreground font-medium'
-            : 'border-border text-muted-foreground hover:text-foreground'}"
-          style={groupFilter === g.name
-            ? `background-color: ${g.color}25; border-color: ${g.color};`
-            : ''}
+          onclick={() => (stateFilter = 'all')}
+          class="text-xs px-2.5 py-1 rounded-full border transition-colors {stateFilter === 'all'
+            ? 'border-foreground text-foreground bg-muted font-medium'
+            : 'border-border text-muted-foreground hover:text-foreground hover:border-border-hover'}"
         >
-          <span
-            class="inline-block w-1.5 h-1.5 rounded-full mr-1.5"
-            style="background-color: {g.color}"
-          ></span>
-          {g.name} <span class="text-[10px] font-normal">({g.member_count})</span>
+          {t('vms.allStates')} <span class="text-[11px] font-normal">({vms.length})</span>
         </button>
-      {/each}
-    {/if}
-  </div>
+        {#each [{ v: 'running', c: 'bg-status-running', l: 'running' }, { v: 'shutoff', c: 'bg-status-shutoff', l: 'shutoff' }, { v: 'paused', c: 'bg-status-paused', l: 'paused' }, { v: 'crashed', c: 'bg-status-crashed', l: 'crashed' }] as s (s.v)}
+          {@const count = vms.filter((v) => v.state === s.v).length}
+          {#if count > 0 || stateFilter === s.v}
+            <button
+              onclick={() => (stateFilter = stateFilter === s.v ? 'all' : s.v)}
+              class="text-xs px-2.5 py-1 rounded-full border transition-colors {stateFilter === s.v
+                ? 'border-foreground text-foreground bg-muted font-medium'
+                : 'border-border text-muted-foreground hover:text-foreground'}"
+            >
+              <span class="inline-block w-1.5 h-1.5 rounded-full mr-1.5 {s.c}"></span>
+              {s.l}
+              <span class="text-[11px] font-normal">({count})</span>
+            </button>
+          {/if}
+        {/each}
+      </div>
+
+      {#if availableNodes.length > 1}
+        <div
+          role="group"
+          aria-label={t('nodeSelf.nodeFilterAria')}
+          class="flex items-center gap-1.5 flex-wrap"
+        >
+          <button
+            onclick={() => (nodeFilter = 'all')}
+            aria-pressed={nodeFilter === 'all'}
+            class="text-xs px-2.5 py-1 rounded-full border transition-colors {nodeFilter === 'all'
+              ? 'border-accent bg-accent/15 text-accent font-medium'
+              : 'border-border text-muted-foreground hover:text-foreground hover:border-border-hover'}"
+          >
+            <Server class="w-3 h-3 inline mr-1" />
+            {t('vms.allNodes')}
+          </button>
+          {#each availableNodes as nodeName (nodeName)}
+            {@const count = vms.filter((v) => nodeKey(v) === nodeName).length}
+            <button
+              onclick={() => (nodeFilter = nodeFilterKey === nodeName ? 'all' : nodeName)}
+              aria-pressed={nodeFilterKey === nodeName}
+              class="text-xs px-2.5 py-1 rounded-full border transition-colors {nodeFilterKey ===
+              nodeName
+                ? 'border-accent bg-accent/15 text-accent font-medium'
+                : 'border-border text-muted-foreground hover:text-foreground hover:border-border-hover'}"
+            >
+              <Server class="w-3 h-3 inline mr-1 text-muted-foreground" />
+              {nodeDisplay(nodeName)}
+              {#if healthIssues.some((i) => i.name === nodeName)}
+                <!-- The banner already announces the issue; keeping it out of
+                     the chip's accessible name avoids "(Some nodes need
+                     attention)" inside the filter label (8.29 defect 5). -->
+                <span
+                  class="inline-block w-1.5 h-1.5 rounded-full bg-warning ml-0.5"
+                  title={t('remote.health.title')}
+                  aria-hidden="true"
+                ></span>
+              {/if}
+              <span class="text-[11px] font-normal">({count})</span>
+            </button>
+          {/each}
+        </div>
+      {/if}
+
+      {#if availableNodes.length > 1 || vms.some((v) => v.managed === false)}
+        <div class="flex items-center gap-2 flex-wrap">
+          <label class="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
+            <input type="checkbox" bind:checked={showUnmanaged} data-testid="show-unmanaged" />
+            {t('remote.list.showUnmanaged')}
+          </label>
+          {#if availableNodes.length > 1}
+            <label class="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
+              <input type="checkbox" bind:checked={groupByNode} data-testid="group-by-node" />
+              {t('remote.list.groupByNode')}
+            </label>
+          {/if}
+        </div>
+      {/if}
+
+      {#if visibleGroups.length > 0}
+        <div class="flex items-center gap-1.5 flex-wrap">
+          {#each visibleGroups as g (g)}
+            <button
+              onclick={() => (groupFilter = groupFilter === g.name ? 'all' : g.name)}
+              class="text-xs px-2.5 py-1 rounded-full border transition-colors {groupFilter ===
+              g.name
+                ? 'border-foreground text-foreground font-medium'
+                : 'border-border text-muted-foreground hover:text-foreground'}"
+              style={groupFilter === g.name
+                ? `background-color: ${g.color}25; border-color: ${g.color};`
+                : ''}
+            >
+              <span
+                class="inline-block w-1.5 h-1.5 rounded-full mr-1.5"
+                style="background-color: {g.color}"
+              ></span>
+              {g.name} <span class="text-[11px] font-normal">({g.member_count})</span>
+            </button>
+          {/each}
+        </div>
+      {/if}
+    </div>
+  {/if}
 
   {#if error}
     <Alert variant="error">{error}</Alert>
@@ -2294,7 +2362,7 @@ apt-get update -y
   {/if}
   {#if loading}
     <div class="flex items-center justify-center py-24"><Spinner size="lg" /></div>
-  {:else if filteredVms.length === 0}
+  {:else if vms.length === 0}
     <Card class="p-0">
       <EmptyState icon="server" title={t('vms.emptyDesc')}>
         {#snippet action()}
@@ -2315,7 +2383,21 @@ apt-get update -y
               <Container class="w-3.5 h-3.5 mr-1.5" />
               {t('vms.importLxc')}
             </Button>
+            {#if auth.isAdmin()}
+              <Button variant="outline" onclick={() => navigate('/migration')}>
+                <Server class="w-3.5 h-3.5 mr-1.5" />
+                {t('vms.migrateFromProxmox')}
+              </Button>
+            {/if}
           </div>
+        {/snippet}
+      </EmptyState>
+    </Card>
+  {:else if filteredVms.length === 0}
+    <Card class="p-0">
+      <EmptyState icon="searchX" title={t('vms.noFilterMatches')}>
+        {#snippet action()}
+          <Button variant="outline" onclick={clearFilters}>{t('vms.clearFilters')}</Button>
         {/snippet}
       </EmptyState>
     </Card>
@@ -2448,7 +2530,7 @@ apt-get update -y
                           {/if}
                           {#if haManaged(vm)}
                             <span
-                              class="shrink-0 rounded border border-warning/40 bg-warning-subtle px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-warning"
+                              class="shrink-0 rounded border border-warning/40 bg-warning-subtle px-1.5 py-0.5 text-[11px] font-semibold uppercase tracking-wider text-warning"
                               title={t('vms.pacemakerManaged')}
                             >
                               {t('vms.pacemakerBadge')}
@@ -2467,7 +2549,7 @@ apt-get update -y
                           {/if}
                           {#if vm.template}
                             <span
-                              class="px-1 py-0.2 rounded text-[9px] font-semibold uppercase tracking-wider bg-warning-subtle text-warning border border-warning/30"
+                              class="px-1 py-0.2 rounded text-[11px] font-semibold uppercase tracking-wider bg-warning-subtle text-warning border border-warning/30"
                             >
                               {t('vms.templateBadge')}
                             </span>
@@ -2494,7 +2576,7 @@ apt-get update -y
                   </td>
                   <td class="px-3 py-2.5 whitespace-nowrap">
                     <span
-                      class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] uppercase tracking-wider font-medium {computeTypeBadgeClass(
+                      class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[11px] uppercase tracking-wider font-medium {computeTypeBadgeClass(
                         vm.type
                       )}"
                     >
@@ -2516,7 +2598,7 @@ apt-get update -y
                       >
                         {#if copiedIp === primaryIp}
                           <Check class="w-2.5 h-2.5 text-success" />
-                          <span class="text-success text-[10px]">{t('vms.ipCopied')}</span>
+                          <span class="text-success text-[11px]">{t('vms.ipCopied')}</span>
                         {:else}
                           <span class="tnum">{primaryIp}</span>
                           <Copy class="w-2.5 h-2.5 opacity-60" />
@@ -2542,7 +2624,7 @@ apt-get update -y
                           class="h-1.5 w-full bg-muted rounded-full overflow-hidden flex gap-0.5"
                         >
                           <div
-                            class="h-full bg-accent rounded-full transition-all duration-300"
+                            class="h-full bg-accent rounded-full transition duration-300"
                             style="width: {Math.min(100, Math.max(0, cpuNow))}%"
                           ></div>
                         </div>
@@ -2579,7 +2661,12 @@ apt-get update -y
                             toggleMenu(vm.id);
                           }}
                         >
-                          <svg class="w-4 h-4" fill="currentColor" viewBox="0 0 24 24">
+                          <svg
+                            class="w-4 h-4"
+                            fill="currentColor"
+                            viewBox="0 0 24 24"
+                            aria-hidden="true"
+                          >
                             <circle cx="5" cy="12" r="1.6" />
                             <circle cx="12" cy="12" r="1.6" />
                             <circle cx="19" cy="12" r="1.6" />
@@ -2812,13 +2899,14 @@ apt-get update -y
                 <button
                   type="button"
                   title={pinned ? t('vms.unpin') : t('vms.pin')}
+                  aria-label={pinned ? t('vms.unpin') : t('vms.pin')}
                   onclick={(e) => {
                     e.stopPropagation();
                     togglePin(vm.id);
                   }}
-                  class="absolute bottom-2 left-2 w-6 h-6 rounded-full flex items-center justify-center backdrop-blur transition-all {pinned
+                  class="absolute bottom-2 left-2 w-6 h-6 rounded-full flex items-center justify-center backdrop-blur transition {pinned
                     ? 'bg-accent text-white opacity-100'
-                    : 'bg-black/40 text-white/80 opacity-0 group-hover:opacity-100 hover:bg-black/60'}"
+                    : 'bg-black/50 text-white/85 opacity-80 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-black/70'}"
                 >
                   <Icon name="pin" size={12} />
                 </button>
@@ -2828,7 +2916,7 @@ apt-get update -y
               <div
                 class="absolute top-2 {selectMode
                   ? 'right-9'
-                  : 'right-2'} inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] uppercase tracking-wider font-medium {computeTypeBadgeClass(
+                  : 'right-2'} inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[11px] uppercase tracking-wider font-medium {computeTypeBadgeClass(
                   vm.type
                 )}"
                 title={isContainer(vm) ? 'Incus container' : 'KVM virtual machine'}
@@ -2853,6 +2941,7 @@ apt-get update -y
                       stroke="currentColor"
                       stroke-width="3"
                       viewBox="0 0 24 24"
+                      aria-hidden="true"
                       ><polyline
                         points="5 12 10 17 19 7"
                         stroke-linecap="round"
@@ -2871,7 +2960,7 @@ apt-get update -y
                   </div>
                   {#if haManaged(vm)}
                     <span
-                      class="shrink-0 rounded border border-warning/40 bg-warning-subtle px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-warning"
+                      class="shrink-0 rounded border border-warning/40 bg-warning-subtle px-1.5 py-0.5 text-[11px] font-semibold uppercase tracking-wider text-warning"
                       title={t('vms.pacemakerManaged')}
                     >
                       {t('vms.pacemakerBadge')}
@@ -2888,7 +2977,7 @@ apt-get update -y
                   {#if vm.template}
                     <span
                       title={t('vms.templateBadgeTitle')}
-                      class="shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9px] font-semibold uppercase tracking-wider border border-warning/40 bg-warning-subtle text-warning"
+                      class="shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-semibold uppercase tracking-wider border border-warning/40 bg-warning-subtle text-warning"
                     >
                       <Icon name="layers" size={9} />
                       {t('vms.templateBadge')}
@@ -2928,7 +3017,12 @@ apt-get update -y
                         toggleMenu(vm.id);
                       }}
                     >
-                      <svg class="w-4 h-4" fill="currentColor" viewBox="0 0 24 24">
+                      <svg
+                        class="w-4 h-4"
+                        fill="currentColor"
+                        viewBox="0 0 24 24"
+                        aria-hidden="true"
+                      >
                         <circle cx="5" cy="12" r="1.6" />
                         <circle cx="12" cy="12" r="1.6" />
                         <circle cx="19" cy="12" r="1.6" />
@@ -3308,6 +3402,10 @@ apt-get update -y
     importLxcName = payload.name;
     importLxcPool = payload.pool;
     importLxcNetwork = payload.network;
+    importLxcNetMode = payload.netMode || 'keep';
+    importLxcNetIp = payload.netIp || '';
+    importLxcNetGw = payload.netGw || '';
+    importLxcKeepMac = Boolean(payload.keepMac);
     await doImportLxc();
   }}
 />
@@ -3329,6 +3427,7 @@ apt-get update -y
     instCI = payload.ci;
     instCIUser = payload.ciUser;
     instCIPassword = payload.ciPassword;
+    instCISudoNoPassword = payload.ciSudoNoPassword;
     instCIKey = payload.ciKey;
     instCIHostname = payload.ciHostname;
     await doInstantiate();
@@ -3451,6 +3550,7 @@ apt-get update -y
                                 <Input
                                   id={'apppass-' + app.id}
                                   type={showAppPass[app.id] ? 'text' : 'password'}
+                                  minlength="6"
                                   class="w-full pr-10"
                                   placeholder={t('vmCreate.cloudInitPasswordPlaceholder')}
                                   bind:value={appCIPasswords[app.id]}
@@ -3473,6 +3573,16 @@ apt-get update -y
                               </div>
                             </div>
                           </div>
+                          <label class="flex items-center gap-2 text-xs mt-2">
+                            <input
+                              type="checkbox"
+                              checked={appCISudoNoPassword[app.id] ?? false}
+                              onchange={(e) =>
+                                (appCISudoNoPassword[app.id] = e.currentTarget.checked)}
+                              class="w-4 h-4 rounded border-border"
+                            />
+                            {t('vmCreate.cloudInitSudoNoPassword')}
+                          </label>
                           <p class="text-[10px] text-muted-foreground mt-1">
                             Used to log in on the serial console. QEMU guest agent is installed
                             automatically for password resets from WebKVM.

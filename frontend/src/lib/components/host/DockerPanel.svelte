@@ -107,7 +107,7 @@
       confirmLabel: t('host.dockerPrune'),
       variant: 'default',
       onConfirm: async () => {
-        const result = await api.pruneDockerImages();
+        await api.pruneDockerImages();
         toast.success(t('host.dockerImagesPruned'));
       },
     });
@@ -124,185 +124,194 @@
       <span>{t('host.dockerNotAvailable')}</span>
     </div>
   {:else}
-  <!-- Docker Summary -->
-  <div class="flex items-center gap-4 px-3 py-2 bg-muted/30 rounded-lg text-xs flex-wrap">
-    <span class="text-muted-foreground">
-      Docker <span class="font-mono">{docker?.version || '—'}</span>
-    </span>
-    {#if docker?.compose_available}
-      <span class="text-success flex items-center gap-1">
-        <Icon name="check" size={12} />
-        Compose
+    <!-- Docker Summary -->
+    <div class="flex items-center gap-4 px-3 py-2 bg-muted/30 rounded-lg text-xs flex-wrap">
+      <span class="text-muted-foreground">
+        Docker <span class="font-mono">{docker?.version || '—'}</span>
       </span>
-    {/if}
-    <span class="text-muted-foreground">
-      {docker?.containers?.filter(c => c.state === 'running').length || 0} / {docker?.containers?.length || 0} {t('host.containersRunning')}
-    </span>
-  </div>
+      {#if docker?.compose_available}
+        <span class="text-success flex items-center gap-1">
+          <Icon name="check" size={12} />
+          Compose
+        </span>
+      {/if}
+      <span class="text-muted-foreground">
+        {docker?.containers?.filter((c) => c.state === 'running').length || 0} / {docker?.containers
+          ?.length || 0}
+        {t('host.containersRunning')}
+      </span>
+    </div>
 
-  <!-- Tab Switcher -->
-  <div class="flex items-center gap-2 border-b border-border">
-    <button
-      onclick={() => activeTab = 'containers'}
-      class="px-3 py-2 text-sm font-medium transition-colors border-b-2 {activeTab === 'containers'
-        ? 'border-accent text-accent'
-        : 'border-transparent text-muted-foreground hover:text-foreground'}"
-    >
-      {t('host.containers')} ({docker?.containers?.length || 0})
-    </button>
-    <button
-      onclick={() => activeTab = 'images'}
-      class="px-3 py-2 text-sm font-medium transition-colors border-b-2 {activeTab === 'images'
-        ? 'border-accent text-accent'
-        : 'border-transparent text-muted-foreground hover:text-foreground'}"
-    >
-      {t('host.images')} ({docker?.images_count || 0})
-    </button>
-    {#if activeTab === 'images' && isAdmin}
-      <div class="ml-auto">
-        <Button variant="outline" size="sm" onclick={pruneImages}>
-          <Icon name="trash" size={14} class="mr-1" />
-          {t('host.dockerPrune')}
-        </Button>
-      </div>
-    {/if}
-  </div>
+    <!-- Tab Switcher -->
+    <div class="flex items-center gap-2 border-b border-border">
+      <button
+        onclick={() => (activeTab = 'containers')}
+        class="px-3 py-2 text-sm font-medium transition-colors border-b-2 {activeTab ===
+        'containers'
+          ? 'border-accent text-accent'
+          : 'border-transparent text-muted-foreground hover:text-foreground'}"
+      >
+        {t('host.containers')} ({docker?.containers?.length || 0})
+      </button>
+      <button
+        onclick={() => (activeTab = 'images')}
+        class="px-3 py-2 text-sm font-medium transition-colors border-b-2 {activeTab === 'images'
+          ? 'border-accent text-accent'
+          : 'border-transparent text-muted-foreground hover:text-foreground'}"
+      >
+        {t('host.images')} ({docker?.images_count || 0})
+      </button>
+      {#if activeTab === 'images' && isAdmin}
+        <div class="ml-auto">
+          <Button variant="outline" size="sm" onclick={pruneImages}>
+            <Icon name="trash" size={14} class="mr-1" />
+            {t('host.dockerPrune')}
+          </Button>
+        </div>
+      {/if}
+    </div>
 
-  <!-- Containers Tab -->
-  {#if activeTab === 'containers'}
-    <div class="space-y-2">
-      {#each docker?.containers || [] as container (container.id)}
-        <div class="flex items-center gap-3 p-3 border border-border rounded-lg hover:bg-muted/30 transition-colors">
-          <span class="w-2 h-2 rounded-full {getStateColor(container.state)} shrink-0"></span>
-          <div class="flex-1 min-w-0">
-            <div class="flex items-center gap-2">
-              <span class="text-sm font-medium truncate">{container.name}</span>
-              <span class="text-xs text-muted-foreground px-1.5 py-0.5 rounded bg-muted">
-                {getStateText(container.state)}
-              </span>
-            </div>
-            <div class="text-xs text-muted-foreground truncate">
-              {container.image}
-              {#if container.status}
-                · {container.status}
-              {/if}
-            </div>
-          </div>
-          {#if container.state === 'running'}
-            <div class="text-right text-xs shrink-0 mr-2">
-              <div class="font-mono tnum">
-                <span class={container.cpu_percent > 50 ? 'text-destructive' : ''}>
-                  {container.cpu_percent?.toFixed(1) || '0.0'}% CPU
+    <!-- Containers Tab -->
+    {#if activeTab === 'containers'}
+      <div class="space-y-2">
+        {#each docker?.containers || [] as container (container.id)}
+          <div
+            class="flex items-center gap-3 p-3 border border-border rounded-lg hover:bg-muted/30 transition-colors"
+          >
+            <span class="w-2 h-2 rounded-full {getStateColor(container.state)} shrink-0"></span>
+            <div class="flex-1 min-w-0">
+              <div class="flex items-center gap-2">
+                <span class="text-sm font-medium truncate">{container.name}</span>
+                <span class="text-xs text-muted-foreground px-1.5 py-0.5 rounded bg-muted">
+                  {getStateText(container.state)}
                 </span>
               </div>
-              {#if container.memory_usage}
-                <div class="text-muted-foreground">{container.memory_usage}</div>
-              {/if}
+              <div class="text-xs text-muted-foreground truncate">
+                {container.image}
+                {#if container.status}
+                  · {container.status}
+                {/if}
+              </div>
             </div>
-          {/if}
-          {#if isAdmin}
-            <div class="flex items-center gap-1 shrink-0">
-              {#if container.state === 'running'}
+            {#if container.state === 'running'}
+              <div class="text-right text-xs shrink-0 mr-2">
+                <div class="font-mono tnum">
+                  <span class={container.cpu_percent > 50 ? 'text-destructive' : ''}>
+                    {container.cpu_percent?.toFixed(1) || '0.0'}% CPU
+                  </span>
+                </div>
+                {#if container.memory_usage}
+                  <div class="text-muted-foreground">{container.memory_usage}</div>
+                {/if}
+              </div>
+            {/if}
+            {#if isAdmin}
+              <div class="flex items-center gap-1 shrink-0">
+                {#if container.state === 'running'}
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onclick={() => containerAction(container.id, 'stop')}
+                    title={t('host.dockerStop')}
+                  >
+                    <Icon name="square" size={14} />
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onclick={() => containerAction(container.id, 'restart')}
+                    title={t('host.dockerRestart')}
+                  >
+                    <Icon name="refresh" size={14} />
+                  </Button>
+                {:else}
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onclick={() => containerAction(container.id, 'start')}
+                    title={t('host.dockerStart')}
+                  >
+                    <Icon name="play" size={14} />
+                  </Button>
+                {/if}
                 <Button
                   variant="ghost"
                   size="sm"
-                  onclick={() => containerAction(container.id, 'stop')}
-                  title={t('host.dockerStop')}
+                  onclick={() => deleteContainer(container.id)}
+                  title={t('common.delete')}
+                  class="text-destructive hover:text-destructive"
                 >
-                  <Icon name="square" size={14} />
+                  <Icon name="trash" size={14} />
                 </Button>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onclick={() => containerAction(container.id, 'restart')}
-                  title={t('host.dockerRestart')}
-                >
-                  <Icon name="refresh" size={14} />
-                </Button>
-              {:else}
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onclick={() => containerAction(container.id, 'start')}
-                  title={t('host.dockerStart')}
-                >
-                  <Icon name="play" size={14} />
-                </Button>
-              {/if}
+              </div>
+            {/if}
+          </div>
+        {:else}
+          <p class="text-sm text-muted-foreground text-center py-4">
+            {t('host.noContainers')}
+          </p>
+        {/each}
+      </div>
+    {:else if activeTab === 'images'}
+      <!-- Images Tab -->
+      <div class="space-y-2">
+        {#each docker?.images || [] as image (image.id)}
+          <div
+            class="flex items-center gap-3 p-3 border border-border rounded-lg hover:bg-muted/30 transition-colors"
+          >
+            <Icon name="package" size={16} class="text-muted-foreground shrink-0" />
+            <div class="flex-1 min-w-0">
+              <div class="flex items-center gap-2">
+                <span class="text-sm font-medium truncate">
+                  {image.repository !== '<none>' ? image.repository : image.id.slice(0, 12)}
+                </span>
+                {#if image.tag && image.tag !== '<none>'}
+                  <span
+                    class="text-xs text-muted-foreground px-1.5 py-0.5 rounded bg-muted font-mono"
+                  >
+                    {image.tag}
+                  </span>
+                {/if}
+              </div>
+              <div class="text-xs text-muted-foreground">
+                {fmtBytes(image.size)} · {image.created_since}
+              </div>
+            </div>
+            {#if isAdmin}
               <Button
                 variant="ghost"
                 size="sm"
-                onclick={() => deleteContainer(container.id)}
+                onclick={() => deleteImage(image.id)}
                 title={t('common.delete')}
-                class="text-destructive hover:text-destructive"
+                class="text-destructive hover:text-destructive shrink-0"
               >
                 <Icon name="trash" size={14} />
               </Button>
-            </div>
-          {/if}
-        </div>
-      {:else}
-        <p class="text-sm text-muted-foreground text-center py-4">
-          {t('host.noContainers')}
-        </p>
-      {/each}
-    </div>
-  {:else if activeTab === 'images'}
-    <!-- Images Tab -->
-    <div class="space-y-2">
-      {#each docker?.images || [] as image (image.id)}
-        <div class="flex items-center gap-3 p-3 border border-border rounded-lg hover:bg-muted/30 transition-colors">
-          <Icon name="package" size={16} class="text-muted-foreground shrink-0" />
-          <div class="flex-1 min-w-0">
-            <div class="flex items-center gap-2">
-              <span class="text-sm font-medium truncate">
-                {image.repository !== '<none>' ? image.repository : image.id.slice(0, 12)}
-              </span>
-              {#if image.tag && image.tag !== '<none>'}
-                <span class="text-xs text-muted-foreground px-1.5 py-0.5 rounded bg-muted font-mono">
-                  {image.tag}
-                </span>
-              {/if}
-            </div>
-            <div class="text-xs text-muted-foreground">
-              {fmtBytes(image.size)} · {image.created_since}
-            </div>
+            {/if}
           </div>
-          {#if isAdmin}
-            <Button
-              variant="ghost"
-              size="sm"
-              onclick={() => deleteImage(image.id)}
-              title={t('common.delete')}
-              class="text-destructive hover:text-destructive shrink-0"
-            >
-              <Icon name="trash" size={14} />
-            </Button>
-          {/if}
-        </div>
-      {:else}
-        <p class="text-sm text-muted-foreground text-center py-4">
-          {t('host.noImages')}
-        </p>
-      {/each}
-    </div>
-  {/if}
+        {:else}
+          <p class="text-sm text-muted-foreground text-center py-4">
+            {t('host.noImages')}
+          </p>
+        {/each}
+      </div>
+    {/if}
 
-  <!-- Stats Summary -->
-  <div class="grid grid-cols-3 gap-3 pt-3 border-t border-border">
-    <div class="text-center">
-      <div class="text-lg font-semibold tnum">{docker?.images_count || 0}</div>
-      <div class="text-xs text-muted-foreground">{t('host.images')}</div>
+    <!-- Stats Summary -->
+    <div class="grid grid-cols-3 gap-3 pt-3 border-t border-border">
+      <div class="text-center">
+        <div class="text-lg font-semibold tnum">{docker?.images_count || 0}</div>
+        <div class="text-xs text-muted-foreground">{t('host.images')}</div>
+      </div>
+      <div class="text-center">
+        <div class="text-lg font-semibold tnum">{docker?.volumes_count || 0}</div>
+        <div class="text-xs text-muted-foreground">{t('host.volumes')}</div>
+      </div>
+      <div class="text-center">
+        <div class="text-lg font-semibold tnum">{docker?.networks_count || 0}</div>
+        <div class="text-xs text-muted-foreground">{t('host.networks')}</div>
+      </div>
     </div>
-    <div class="text-center">
-      <div class="text-lg font-semibold tnum">{docker?.volumes_count || 0}</div>
-      <div class="text-xs text-muted-foreground">{t('host.volumes')}</div>
-    </div>
-    <div class="text-center">
-      <div class="text-lg font-semibold tnum">{docker?.networks_count || 0}</div>
-      <div class="text-xs text-muted-foreground">{t('host.networks')}</div>
-    </div>
-  </div>
   {/if}
 </div>
 

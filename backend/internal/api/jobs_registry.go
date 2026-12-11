@@ -259,6 +259,24 @@ func (r *jobRegistry) updateFull(id string, progress float64, status, text strin
 	}
 }
 
+// setResult stores the partial result of a job that is about to fail, so a
+// polling client can still see what the backend reported before the error.
+func (r *jobRegistry) setResult(id string, res any) {
+	var snap models.DownloadJob
+	found := false
+	r.mu.Lock()
+	if j, ok := r.jobs[id]; ok {
+		j.Result = res
+		j.UpdatedAt = time.Now().Unix()
+		snap = *j
+		found = true
+	}
+	r.mu.Unlock()
+	if found {
+		r.publish(snap)
+	}
+}
+
 // addLog appends a progress line to a running job's log ring. Used by
 // background loops (e.g. evacuation) that publish outside update().
 func (r *jobRegistry) addLog(id, text string) {

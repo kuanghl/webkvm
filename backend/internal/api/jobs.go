@@ -36,6 +36,7 @@ func (r *jobRegistry) submitJob(owner, name string, fn func() (any, error)) *mod
 	initial := *job
 	go func() {
 		defer safego.Recover("job:" + name)
+		defer r.failJobOnPanic(job.ID)
 		result, err := fn()
 		if err != nil {
 			slog.Warn("job_failed", "job", job.ID, "name", name, "err", err)
@@ -83,6 +84,7 @@ func (r *jobRegistry) submitJobWithPool(owner, name, pool string, fn func(progre
 	initial := *job
 	go func() {
 		defer safego.Recover("job:" + name)
+		defer r.failJobOnPanic(job.ID)
 		progress := func(pct float64, stage string) {
 			r.mu.Lock()
 			var snap models.DownloadJob
@@ -125,4 +127,11 @@ func (r *jobRegistry) submitJobWithPool(owner, name, pool string, fn func(progre
 		r.notifyDone(owner, name, "done", "")
 	}()
 	return &initial
+}
+
+func (r *jobRegistry) failJobOnPanic(id string) {
+	if v := recover(); v != nil {
+		r.updateError(id, "internal_error", fmt.Sprintf("job panicked: %v", v))
+		panic(v)
+	}
 }

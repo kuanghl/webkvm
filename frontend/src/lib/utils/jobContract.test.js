@@ -1,10 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import {
-  JOB_STATUS,
-  isTerminalStatus,
-  jobFileCount,
-  parseTransferRow,
-} from './jobContract.js';
+import { JOB_STATUS, isTerminalStatus, jobFileCount, parseTransferRow } from './jobContract.js';
 
 describe('isTerminalStatus', () => {
   it('recognises finished statuses', () => {

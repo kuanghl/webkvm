@@ -12,9 +12,11 @@ package backupstore
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sort"
+	"strings"
 	"time"
 
 	"webkvm/internal/safego"
@@ -121,6 +123,10 @@ func ApplyRetention(store *Store, tgt Target) (int, error) {
 	if !tgt.Retention.Enabled() {
 		return 0, nil
 	}
+	if store == nil {
+		return 0, fmt.Errorf("retention requires the backup catalog")
+	}
+	defer store.LockTarget(tgt.ID)()
 	files, err := ListBackupsOnTarget(tgt)
 	if err != nil {
 		return 0, err
@@ -146,144 +152,183 @@ func ApplyRetention(store *Store, tgt Target) (int, error) {
 		runs = append(runs, rr)
 	}
 
-	// Evaluate the policy per group: fleet runs (scheduled / whole-target
-	// "Backup now") together, and each VM's ad-hoc single-VM runs on
-	// their own. Otherwise clicking "Backup now" on one VM KeepLast times
-	// pruned every other VM's backups. A run with no matching job record
-	// (legacy, or its job evicted from the capped jobs log) stays in the
-	// fleet group, exactly as before, so the fleet group is always a
-	// subset of the old single group and no fleet run is pruned earlier
-	// than it used to be.
-	scopes := runScopes(store, tgt.ID)
+	// Only known runs compete for retention slots, separately for the
+	// fleet and for each VM. Unknown runs are kept, along with any chain
+	// dependencies, since their scope cannot be inferred from storage.
+	scopes := store.targetRunScopes(tgt.ID)
+	latestStatus := map[string]string{}
+	for _, job := range store.ListJobs(0) {
+		if job.TargetID != tgt.ID || (job.Mode != "full" && job.Mode != "incremental" && job.RunSuffix == "") {
+			continue
+		}
+		names := append([]string{job.Filename}, job.Filenames...)
+		for _, file := range job.Files {
+			names = append(names, file.Filename)
+		}
+		if isRunSuffix(job.RunSuffix) {
+			names = append(names, "webkvm-h-"+job.RunSuffix+"-config.tar.zst")
+		}
+		for _, name := range names {
+			suffix := runSuffixFromFilename(name)
+			if scope, ok := scopes[suffix]; !ok || scope != job.ScopeVMID {
+				continue
+			}
+			if _, seen := latestStatus[suffix]; !seen {
+				latestStatus[suffix] = job.Status
+			}
+		}
+	}
 	groups := map[string][]retentionRun{}
+	keep := map[string]bool{}
 	for _, rr := range runs {
-		groups[scopes[rr.Suffix]] = append(groups[scopes[rr.Suffix]], rr)
+		scope, known := scopes[rr.Suffix]
+		if !known {
+			keep[rr.Suffix] = true
+			continue
+		}
+		if latestStatus[rr.Suffix] == "error" {
+			continue
+		}
+		groups[scope] = append(groups[scope], rr)
+	}
+	if len(keep) > 0 {
+		slog.Warn("backup_retention_unknown_scope_kept", "target", tgt.ID, "runs", len(keep))
 	}
 	now := time.Now().UTC()
-	keep := map[string]bool{}
 	for _, g := range groups {
 		for suf := range decideRetention(tgt.Retention, now, g) {
 			keep[suf] = true
 		}
 	}
-	// Load incremental chains to protect them from partial pruning.
-	// A chain is a linked list of qcow2 files; deleting only the base
-	// leaves every increment with a dangling backing_file. Policy: if
-	// ANY run of a chain is marked for deletion, the ENTIRE chain is
-	// kept (conservative). Only when ALL runs of a chain are marked
-	// for deletion is the whole chain removed atomically.
-	cs := NewChainStore(store.dataDir, tgt.ID)
-	chains, cerr := cs.Load()
-	if cerr != nil {
-		slog.Warn("backup_retention_chain_load_failed", "target", tgt.ID, "err", cerr)
-		chains = nil
-	}
-	// Map: run suffix -> chain VMID (for runs that belong to a chain).
-	chainRuns := map[string]string{} // suffix -> vmID
-	for _, c := range chains {
-		for _, e := range c.Entries {
-			var fileCandidates []string
-			if e.BackupFile != "" {
-				fileCandidates = append(fileCandidates, e.BackupFile)
-			}
-			for _, df := range e.DiskFiles {
-				if df != "" {
-					fileCandidates = append(fileCandidates, df)
-				}
-			}
-			matched := false
-			for _, fn := range fileCandidates {
-				if suf := runSuffixFromFilename(fn); suf != "" {
-					chainRuns[suf] = c.VMID
-					matched = true
-				}
-			}
-			if !matched && e.JobID != "" {
-				if j, ok := store.GetJob(e.JobID); ok {
-					for _, fn := range append([]string{j.Filename}, j.Filenames...) {
-						if suf := runSuffixFromFilename(fn); suf != "" {
-							chainRuns[suf] = c.VMID
-						}
-					}
-				}
+	var catalog *ChainStore
+	var chainRuns map[string]map[string]bool
+	var keptChains map[string]bool
+	if tgt.Type != TargetPBS {
+		catalog = NewChainStore(store.dataDir, tgt.ID)
+		chainRuns, err = store.backupChainRuns(catalog)
+		if err != nil {
+			return 0, fmt.Errorf("retention needs a readable chain catalog: %w", err)
+		}
+		indexed := make(map[string]bool)
+		for _, runs := range chainRuns {
+			for suffix := range runs {
+				indexed[suffix] = true
 			}
 		}
-	}
-	// Determine which chains have ALL their runs marked for deletion.
-	chainAllDelete := map[string]bool{} // vmID -> all runs marked
-	chainHasKeep := map[string]bool{}   // vmID -> at least one run kept
-	for suf, vmID := range chainRuns {
-		if keep[suf] {
-			chainHasKeep[vmID] = true
-		} else if !chainAllDelete[vmID] && !chainHasKeep[vmID] {
-			// Mark this chain as having at least one run to delete.
-			chainAllDelete[vmID] = true
+		for _, file := range files {
+			// shortcut: unknown incremental dependencies stop pruning; revisit when every chain is indexed.
+			if suffix := runSuffixFromFilename(file.Filename); suffix != "" &&
+				strings.HasSuffix(file.Filename, ".qcow2") && !indexed[suffix] {
+				return 0, fmt.Errorf("retention cannot verify dependencies for incremental archive %s", file.Filename)
+			}
 		}
-	}
-	// Refine: a chain is only fully deletable if NONE of its runs are kept.
-	for vmID := range chainHasKeep {
-		delete(chainAllDelete, vmID)
+		keptChains = protectChainRuns(keep, chainRuns)
 	}
 
 	removed := 0
-	var firstErr error
+	var deleted []string
+	var deleteErr error
 	for _, rr := range runs {
 		if keep[rr.Suffix] {
 			continue
 		}
-		// If this run belongs to a chain that is not fully marked for
-		// deletion, skip it to preserve chain integrity.
-		if vmID, ok := chainRuns[rr.Suffix]; ok {
-			if !chainAllDelete[vmID] {
-				slog.Info("backup_retention_chain_protected",
-					"target", tgt.ID, "run", rr.Suffix, "vm", vmID,
-					"hint", "chain has kept runs; skipping partial prune")
-				continue
-			}
-			// Chain is fully marked: delete all its files atomically.
-			// (DeleteBackupRun on each suffix handles the files; the
-			// chain record itself is pruned below.)
-		}
-		if _, derr := DeleteBackupRun(tgt, rr.Suffix); derr != nil {
-			// Isolated failure: log, keep going, retry next cycle.
-			slog.Warn("backup_retention_delete_failed", "target", tgt.ID, "run", rr.Suffix, "err", derr)
-			if firstErr == nil {
-				firstErr = derr
-			}
+		n, derr := DeleteBackupRun(tgt, rr.Suffix)
+		if derr != nil {
+			deleteErr = errors.Join(deleteErr, fmt.Errorf("delete backup run %s: %w", rr.Suffix, derr))
 			continue
 		}
-		removed++
+		if n > 0 {
+			deleted = append(deleted, rr.Suffix)
+			removed++
+		}
 	}
-
-	// Prune chain records for fully-deleted chains.
-	for vmID := range chainAllDelete {
-		if _, derr := cs.DeleteChain(vmID); derr != nil {
-			slog.Warn("backup_retention_chain_delete_failed", "target", tgt.ID, "vm", vmID, "err", derr)
+	// A failed run can belong to several chains. Keep the catalog intact on
+	// partial failure so the next pass can still identify every dependency.
+	if deleteErr != nil {
+		return removed, errors.Join(deleteErr, store.forgetRunScopes(tgt.ID, deleted))
+	}
+	for vmID := range chainRuns {
+		if !keptChains[vmID] {
+			if _, err := catalog.DeleteChain(vmID); err != nil {
+				deleteErr = errors.Join(deleteErr, fmt.Errorf("delete backup chain %s: %w", vmID, err))
+			}
 		}
 	}
 
-	return removed, firstErr
+	return removed, errors.Join(deleteErr, store.forgetRunScopes(tgt.ID, deleted))
 }
 
-// runScopes maps run suffix -> VM ID for the target's ad-hoc single-VM
-// runs (Job.ScopeVMID), from the job log. Runs absent from the map are
-// fleet runs. A nil store yields an empty map (all runs are fleet).
-func runScopes(store *Store, targetID string) map[string]string {
-	out := map[string]string{}
-	if store == nil {
-		return out
+func (s *Store) backupChainRuns(catalog *ChainStore) (map[string]map[string]bool, error) {
+	chains, err := catalog.Load()
+	if err != nil {
+		return nil, err
 	}
-	for _, j := range store.ListJobs(0) {
-		if j.TargetID != targetID || j.ScopeVMID == "" {
-			continue
+	byVM := make(map[string]map[string]bool)
+	for _, chain := range chains {
+		if chain.VMID == "" || byVM[chain.VMID] != nil {
+			return nil, fmt.Errorf("invalid or duplicate VM in chain catalog: %q", chain.VMID)
 		}
-		for _, fn := range append([]string{j.Filename}, j.Filenames...) {
-			if suf := runSuffixFromFilename(fn); suf != "" {
-				out[suf] = j.ScopeVMID
+		runs := make(map[string]bool)
+		for _, entry := range chain.Entries {
+			matched := false
+			addRun := func(filename string) {
+				if suffix := runSuffixFromFilename(filename); suffix != "" {
+					runs[suffix] = true
+					matched = true
+				}
+			}
+			addRun(entry.BackupFile)
+			for _, filename := range entry.DiskFiles {
+				addRun(filename)
+			}
+			if !matched && entry.JobID != "" {
+				if job, ok := s.GetJob(entry.JobID); ok {
+					addRun(job.Filename)
+					for _, filename := range job.Filenames {
+						addRun(filename)
+					}
+				}
+			}
+			if !matched {
+				return nil, fmt.Errorf("no backup run for VM %q checkpoint %q", chain.VMID, entry.Name)
+			}
+		}
+		if len(runs) > 0 {
+			byVM[chain.VMID] = runs
+		}
+	}
+	return byVM, nil
+}
+
+// Keeping one run protects every chain it belongs to, which may in turn
+// protect runs shared with other chains.
+func protectChainRuns(keep map[string]bool, chainRuns map[string]map[string]bool) map[string]bool {
+	byRun := make(map[string][]string)
+	for vmID, runs := range chainRuns {
+		for suffix := range runs {
+			byRun[suffix] = append(byRun[suffix], vmID)
+		}
+	}
+	queue := make([]string, 0, len(keep))
+	for suffix := range keep {
+		queue = append(queue, suffix)
+	}
+	keptChains := make(map[string]bool)
+	for i := 0; i < len(queue); i++ {
+		for _, vmID := range byRun[queue[i]] {
+			if keptChains[vmID] {
+				continue
+			}
+			keptChains[vmID] = true
+			for suffix := range chainRuns[vmID] {
+				if !keep[suffix] {
+					keep[suffix] = true
+					queue = append(queue, suffix)
+				}
 			}
 		}
 	}
-	return out
+	return keptChains
 }
 
 // sweepRetention visits every target with a retention policy once. A
@@ -309,6 +354,7 @@ func sweepRetention(store *Store, logger *slog.Logger) (int, error) {
 				}
 			}()
 			removed, err := ApplyRetention(store, tgt)
+			totalRemoved += removed
 			if err != nil {
 				logger.Warn("backup_retention_target_failed", "target", tgt.ID, "err", err)
 				if firstErr == nil {
@@ -319,7 +365,6 @@ func sweepRetention(store *Store, logger *slog.Logger) (int, error) {
 			if removed > 0 {
 				logger.Info("backup_retention_pruned", "target", tgt.ID, "removed_runs", removed)
 			}
-			totalRemoved += removed
 		}()
 	}
 	return totalRemoved, firstErr

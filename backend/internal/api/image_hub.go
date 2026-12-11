@@ -10,9 +10,11 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"golang.org/x/sys/unix"
 
 	"webkvm/internal/appliances"
 	"webkvm/internal/compute"
+	"webkvm/internal/fsutil"
 	"webkvm/internal/models"
 )
 
@@ -121,6 +123,47 @@ type baseImageLocation struct {
 	Pool string // empty for the legacy DataDir/base-images folder
 }
 
+func cachedBaseImageIn(dir, name string) bool {
+	path, err := fsutil.ResolveInRoots(filepath.Join(dir, name), []string{dir})
+	if err != nil {
+		return false
+	}
+	st, err := os.Stat(path)
+	return err == nil && st.Mode().IsRegular() && st.Size() > 1024*1024
+}
+
+func cachedBaseImageIsQCow2(path string) bool {
+	dir, err := filepath.EvalSymlinks(filepath.Dir(path))
+	if err != nil {
+		return false
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	resolved, err := fsutil.ResolveInRoots(filepath.Join(dir, filepath.Base(path)), []string{dir})
+	if err != nil {
+		return false
+	}
+	name, err := filepath.Rel(dir, resolved)
+	if err != nil {
+		return false
+	}
+	f, err := root.OpenFile(name, os.O_RDONLY|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() {
+		return false
+	}
+	var magic [4]byte
+	_, err = f.ReadAt(magic[:], 0)
+	return err == nil && magic == [4]byte{'Q', 'F', 'I', 0xfb}
+}
+
 // findAllCachedBaseImages returns EVERY copy of a base image, most
 // preferred pool first, plus the legacy folder.
 //
@@ -145,20 +188,15 @@ func (h *Handler) findAllCachedBaseImages(id string) []baseImageLocation {
 		if err != nil {
 			continue
 		}
-		cand := filepath.Join(dir, name)
-		if rel, rerr := filepath.Rel(dir, cand); rerr != nil || strings.HasPrefix(rel, "..") || rel == ".." {
-			continue
-		}
-		if st, err := os.Stat(cand); err == nil && !st.IsDir() && st.Size() > 1024*1024 {
-			out = append(out, baseImageLocation{Path: cand, Pool: p.Name})
+		if cachedBaseImageIn(dir, name) {
+			out = append(out, baseImageLocation{Path: filepath.Join(dir, name), Pool: p.Name})
 		}
 	}
 	// Legacy folder, written by builds before the pool was selectable.
-	legacy := filepath.Join(h.baseImagesDir(), id+".qcow2")
-	if rel, rerr := filepath.Rel(h.baseImagesDir(), legacy); rerr == nil && !strings.HasPrefix(rel, "..") && rel != ".." {
-		if st, err := os.Stat(legacy); err == nil && !st.IsDir() && st.Size() > 1024*1024 {
-			out = append(out, baseImageLocation{Path: legacy})
-		}
+	legacy := h.baseImagesDir()
+	realLegacy, err := filepath.EvalSymlinks(legacy)
+	if err == nil && fsutil.InRoots(realLegacy, []string{h.cfg.DataDir}) && cachedBaseImageIn(realLegacy, id+".qcow2") {
+		out = append(out, baseImageLocation{Path: filepath.Join(legacy, id+".qcow2")})
 	}
 	return out
 }
@@ -372,6 +410,10 @@ func (h *Handler) PullBaseCloudImage(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if !h.poolVisibleTo(r, poolName) {
+		jsonErr(w, http.StatusForbidden, fmt.Sprintf("pool %q is not available to this user", poolName))
+		return
+	}
 
 	// An image already on disk must not be downloaded a second time
 	// into a different pool. The download wrote wherever it was told
@@ -437,8 +479,15 @@ func (h *Handler) PullBaseCloudImage(w http.ResponseWriter, r *http.Request) {
 
 		h.jobsRegistry().update(jobID, 5, "downloading", "Starting download of "+app.Name+" from official mirror...")
 		destPath := filepath.Join(poolDir, baseImageName(app.ID))
-		tmpDest := destPath + ".tmp"
-		_ = os.Remove(tmpDest)
+		// Keep unvalidated bytes out of the pool's volume listing and stage
+		// on the same filesystem as the final path for atomic publication.
+		stage, err := os.MkdirTemp(poolDir, ".base-image-")
+		if err != nil {
+			h.jobsRegistry().update(jobID, 99, "error", "stage base image: "+err.Error())
+			return
+		}
+		defer os.RemoveAll(stage)
+		tmpDest := filepath.Join(stage, "image.download")
 
 		// Uses the shared DNS-rebind-safe helper: this path previously went
 		// straight through http.DefaultClient, bypassing every SSRF guard the
@@ -485,11 +534,10 @@ func (h *Handler) PullBaseCloudImage(w http.ResponseWriter, r *http.Request) {
 			tmpDest = decompressed
 		}
 
-		// Ensure proper qcow2 format
-		qcow2Dest := tmpDest + ".qcow2"
-		if convertToQcow2(tmpDest, qcow2Dest) {
-			_ = os.Remove(tmpDest)
-			tmpDest = qcow2Dest
+		tmpDest, _, err = prepareCatalogDisk(tmpDest, app.Format)
+		if err != nil {
+			h.jobsRegistry().update(jobID, 99, "error", "prepare base image: "+err.Error())
+			return
 		}
 
 		if err := os.Rename(tmpDest, destPath); err != nil {

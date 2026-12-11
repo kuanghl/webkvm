@@ -369,7 +369,7 @@
     <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4">
       {#each filtered as item (item.id)}
         <div
-          class="group rounded-xl border bg-card overflow-hidden flex flex-col transition-all hover:shadow-md {item.is_system
+          class="group rounded-xl border bg-card overflow-hidden flex flex-col transition hover:shadow-md {item.is_system
             ? 'border-warning/30'
             : 'border-border'}"
         >
@@ -407,8 +407,9 @@
             </p>
           </div>
 
-          <!-- Actions -->
-          <div class="border-t border-border/60 p-1.5 flex items-center gap-1">
+          <!-- Actions. flex-wrap: five 44 px touch targets do not fit in a
+               phone-width card and used to spill into the next card. -->
+          <div class="border-t border-border/60 p-1.5 flex flex-wrap items-center gap-1">
             <button
               type="button"
               title={t('media.setAvatar')}

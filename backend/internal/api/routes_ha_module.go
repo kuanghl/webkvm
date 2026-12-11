@@ -15,6 +15,7 @@ func registerHAPluginRoutes(r chi.Router, h *Handler, deps RouterDeps) {
 		r.Post("/install", h.InstallHAModule)
 		r.Post("/verify", h.VerifyHAModule)
 		r.Post("/enable", h.EnableHAModule)
+		r.Put("/disable", h.DisableHAModule)
 		r.Post("/disable", h.DisableHAModule)
 		r.Post("/uninstall", h.UninstallHAModule)
 		// Cluster formation: needs the packages, not the cluster_ha flag.
@@ -23,6 +24,9 @@ func registerHAPluginRoutes(r chi.Router, h *Handler, deps RouterDeps) {
 			r.Post("/plan", h.PlanHACluster)
 			r.Post("/setup", h.SetupHACluster)
 			r.Get("/status", h.GetHAClusterStatus)
+			r.Post("/auth", h.AuthHAClusterHosts)
+			r.Post("/nodes", h.AddHAClusterNode)
+			r.Delete("/nodes/{name}", h.RemoveHAClusterNode)
 		})
 	})
 }

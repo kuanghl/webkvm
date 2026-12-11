@@ -49,7 +49,11 @@
   <!-- Search and Controls -->
   <div class="flex items-center gap-3">
     <div class="flex-1 relative">
-      <Icon name="search" size={14} class="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
+      <Icon
+        name="search"
+        size={14}
+        class="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground"
+      />
       <input
         type="text"
         placeholder={t('host.searchProcesses')}
@@ -58,7 +62,8 @@
       />
     </div>
     <span class="text-xs text-muted-foreground">
-      {filteredProcesses.length} / {processes.length} {t('host.processes')}
+      {filteredProcesses.length} / {processes.length}
+      {t('host.processes')}
     </span>
   </div>
 
@@ -67,26 +72,38 @@
     <table class="w-full text-xs">
       <thead class="bg-muted/50">
         <tr class="text-left text-muted-foreground border-b border-border">
-          <th class="px-3 py-2 font-medium cursor-pointer hover:text-foreground" onclick={() => toggleSort('pid')}>
+          <th
+            class="px-3 py-2 font-medium cursor-pointer hover:text-foreground"
+            onclick={() => toggleSort('pid')}
+          >
             <div class="flex items-center gap-1">
               PID
               <Icon name={getSortIcon('pid')} size={10} />
             </div>
           </th>
           <th class="px-3 py-2 font-medium">{t('host.user')}</th>
-          <th class="px-3 py-2 font-medium cursor-pointer hover:text-foreground" onclick={() => toggleSort('cpu_percent')}>
+          <th
+            class="px-3 py-2 font-medium cursor-pointer hover:text-foreground"
+            onclick={() => toggleSort('cpu_percent')}
+          >
             <div class="flex items-center gap-1">
               CPU%
               <Icon name={getSortIcon('cpu_percent')} size={10} />
             </div>
           </th>
-          <th class="px-3 py-2 font-medium cursor-pointer hover:text-foreground" onclick={() => toggleSort('memory_percent')}>
+          <th
+            class="px-3 py-2 font-medium cursor-pointer hover:text-foreground"
+            onclick={() => toggleSort('memory_percent')}
+          >
             <div class="flex items-center gap-1">
               MEM%
               <Icon name={getSortIcon('memory_percent')} size={10} />
             </div>
           </th>
-          <th class="px-3 py-2 font-medium cursor-pointer hover:text-foreground" onclick={() => toggleSort('rss_bytes')}>
+          <th
+            class="px-3 py-2 font-medium cursor-pointer hover:text-foreground"
+            onclick={() => toggleSort('rss_bytes')}
+          >
             <div class="flex items-center gap-1">
               RSS
               <Icon name={getSortIcon('rss_bytes')} size={10} />
@@ -101,12 +118,24 @@
             <td class="px-3 py-1.5">{proc.pid}</td>
             <td class="px-3 py-1.5">{proc.user}</td>
             <td class="px-3 py-1.5 tnum">
-              <span class={proc.cpu_percent > 50 ? 'text-destructive' : proc.cpu_percent > 20 ? 'text-warning' : ''}>
+              <span
+                class={proc.cpu_percent > 50
+                  ? 'text-destructive'
+                  : proc.cpu_percent > 20
+                    ? 'text-warning'
+                    : ''}
+              >
                 {proc.cpu_percent.toFixed(1)}
               </span>
             </td>
             <td class="px-3 py-1.5 tnum">
-              <span class={proc.memory_percent > 50 ? 'text-destructive' : proc.memory_percent > 20 ? 'text-warning' : ''}>
+              <span
+                class={proc.memory_percent > 50
+                  ? 'text-destructive'
+                  : proc.memory_percent > 20
+                    ? 'text-warning'
+                    : ''}
+              >
                 {proc.memory_percent.toFixed(1)}
               </span>
             </td>

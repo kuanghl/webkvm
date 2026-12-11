@@ -141,7 +141,6 @@
 
   <!-- Hypervisor platform -->
   <Card class="p-5 mb-4">
-
     <h2 class="text-sm font-semibold mb-3">{t('status.platformTitle')}</h2>
     <dl class="text-sm space-y-1.5">
       <div class="flex justify-between gap-2">
@@ -268,9 +267,7 @@
           <div class="flex items-center justify-between text-sm mb-1">
             <span class="font-medium">{p.name}</span>
             <span class="text-muted-foreground text-xs tnum"
-              >{fmtBytes(p.used_bytes)} / {fmtBytes(p.total_bytes)} ({p.used_pct.toFixed(
-                1
-              )}%)</span
+              >{fmtBytes(p.used_bytes)} / {fmtBytes(p.total_bytes)} ({p.used_pct.toFixed(1)}%)</span
             >
           </div>
           <div class="h-2 bg-muted rounded-full overflow-hidden">

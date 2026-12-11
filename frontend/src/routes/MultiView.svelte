@@ -561,7 +561,7 @@
             size="xs"
             variant="outline"
             onclick={() => sendCtrlAltDel(focusedVm)}
-            title="Ctrl+Alt+Del"
+            title={t('multiview.ctrlAltDelTitle')}
           >
             <Icon name="keyboard" size={13} class="mr-1 text-warning" />
             <span class="hidden sm:inline">Ctrl+Alt+Del</span>
@@ -647,7 +647,7 @@
         <div class="flex items-center gap-2 min-w-0">
           <button
             onclick={() => (showVmSelectorModal = true)}
-            class="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-accent text-accent-foreground font-semibold hover:bg-accent-hover transition-colors shrink-0 text-xs"
+            class="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-primary-strong text-primary-foreground font-semibold hover:bg-accent-hover transition-colors shrink-0 text-xs"
           >
             <Icon name="monitor" size={14} />
             <span>{t('multiview.title')} ({selectedVmIds.length})</span>
@@ -658,6 +658,8 @@
             <button
               class="flex items-center gap-1 px-2 py-1 rounded-lg bg-muted text-foreground hover:bg-muted/80 border border-border transition-colors text-xs"
               onclick={() => (showBroadcastMenu = !showBroadcastMenu)}
+              aria-label={t('multiview.broadcast')}
+              aria-expanded={showBroadcastMenu}
             >
               <Icon name="zap" size={13} class="text-warning" />
               <span class="hidden md:inline">{t('multiview.broadcast')}</span>
@@ -709,6 +711,10 @@
               onclick={toggleTimer}
               class="hover:text-accent ml-0.5"
               title={timerActive ? t('multiview.timerPauseTitle') : t('multiview.timerStartTitle')}
+              aria-label={timerActive
+                ? t('multiview.timerPauseTitle')
+                : t('multiview.timerStartTitle')}
+              aria-pressed={timerActive}
             >
               <Icon name={timerActive ? 'pause' : 'play'} size={12} />
             </button>
@@ -720,6 +726,7 @@
               ? 'bg-warning/15 border-warning/30 text-warning'
               : 'bg-background border-border text-foreground'}"
             title={viewOnlyMode ? t('multiview.viewOnlyOnTitle') : t('multiview.viewOnlyOffTitle')}
+            aria-pressed={viewOnlyMode}
           >
             <Icon name={viewOnlyMode ? 'eye' : 'mousePointer'} size={13} />
             <span>{viewOnlyMode ? t('multiview.viewOnly') : t('multiview.interactive')}</span>
@@ -735,30 +742,38 @@
             <button
               onclick={() => setColumns(1)}
               class="px-1.5 py-0.5 rounded {columns === 1
-                ? 'bg-accent text-accent-foreground font-bold'
+                ? 'bg-primary-strong text-primary-foreground font-bold'
                 : 'text-muted-foreground hover:text-foreground'}"
-              title="1 Col">1</button
+              title={t('multiview.colOneTitle')}
+              aria-label={t('multiview.colOneTitle')}
+              aria-pressed={columns === 1}>1</button
             >
             <button
               onclick={() => setColumns(2)}
               class="px-1.5 py-0.5 rounded {columns === 2
-                ? 'bg-accent text-accent-foreground font-bold'
+                ? 'bg-primary-strong text-primary-foreground font-bold'
                 : 'text-muted-foreground hover:text-foreground'}"
-              title="2 Cols (Defecto - 2 pantallas)">2</button
+              title={t('multiview.colTwoDefaultTitle')}
+              aria-label={t('multiview.colTwoDefaultTitle')}
+              aria-pressed={columns === 2}>2</button
             >
             <button
               onclick={() => setColumns(3)}
               class="px-1.5 py-0.5 rounded {columns === 3
-                ? 'bg-accent text-accent-foreground font-bold'
+                ? 'bg-primary-strong text-primary-foreground font-bold'
                 : 'text-muted-foreground hover:text-foreground'}"
-              title="3 Cols">3</button
+              title={t('multiview.colThreeTitle')}
+              aria-label={t('multiview.colThreeTitle')}
+              aria-pressed={columns === 3}>3</button
             >
             <button
               onclick={() => setColumns(4)}
               class="px-1.5 py-0.5 rounded {columns === 4
-                ? 'bg-accent text-accent-foreground font-bold'
+                ? 'bg-primary-strong text-primary-foreground font-bold'
                 : 'text-muted-foreground hover:text-foreground'}"
-              title="4 Cols">4</button
+              title={t('multiview.colFourTitle')}
+              aria-label={t('multiview.colFourTitle')}
+              aria-pressed={columns === 4}>4</button
             >
           </div>
 
@@ -776,6 +791,7 @@
               oninput={saveTileHeight}
               class="w-20 sm:w-24 h-1.5 bg-muted rounded-lg accent-accent cursor-pointer"
               title={t('multiview.heightTooltip')}
+              aria-label={t('multiview.heightTooltip')}
             />
             <span class="font-mono text-[10px] text-foreground font-bold">{tileHeight}px</span>
           </div>
@@ -787,23 +803,29 @@
             <button
               onclick={() => setDensity('none')}
               class="px-1.5 py-0.5 rounded {density === 'none'
-                ? 'bg-accent text-accent-foreground font-bold'
+                ? 'bg-primary-strong text-primary-foreground font-bold'
                 : 'text-muted-foreground hover:text-foreground'}"
-              title={t('multiview.densityNone')}>0px</button
+              title={t('multiview.densityNone')}
+              aria-label={t('multiview.densityNone')}
+              aria-pressed={density === 'none'}>0px</button
             >
             <button
               onclick={() => setDensity('compact')}
               class="px-1.5 py-0.5 rounded {density === 'compact'
-                ? 'bg-accent text-accent-foreground font-bold'
+                ? 'bg-primary-strong text-primary-foreground font-bold'
                 : 'text-muted-foreground hover:text-foreground'}"
-              title={t('multiview.densityCompact')}>4px</button
+              title={t('multiview.densityCompact')}
+              aria-label={t('multiview.densityCompact')}
+              aria-pressed={density === 'compact'}>4px</button
             >
             <button
               onclick={() => setDensity('normal')}
               class="px-1.5 py-0.5 rounded {density === 'normal'
-                ? 'bg-accent text-accent-foreground font-bold'
+                ? 'bg-primary-strong text-primary-foreground font-bold'
                 : 'text-muted-foreground hover:text-foreground'}"
-              title={t('multiview.densityNormal')}>10px</button
+              title={t('multiview.densityNormal')}
+              aria-label={t('multiview.densityNormal')}
+              aria-pressed={density === 'normal'}>10px</button
             >
           </div>
 
@@ -812,6 +834,8 @@
             onclick={toggleFullscreen}
             class="p-1 rounded-lg bg-muted text-foreground hover:bg-muted/80 border border-border"
             title={t('multiview.fullscreenTitle')}
+            aria-label={t('multiview.fullscreenTitle')}
+            aria-pressed={isFullscreen}
           >
             <Icon name={isFullscreen ? 'minimize' : 'maximize'} size={14} />
           </button>
@@ -821,6 +845,7 @@
             onclick={toggleHeaderCompact}
             class="p-1 rounded-lg hover:bg-muted text-muted-foreground hover:text-foreground"
             title={t('multiview.expandToolbar')}
+            aria-label={t('multiview.expandToolbar')}
           >
             <Icon name="chevronDown" size={14} />
           </button>
@@ -859,7 +884,7 @@
           <!-- Actions -->
           <div class="flex items-center flex-wrap gap-2">
             <button
-              class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-accent hover:bg-accent-hover text-accent-foreground text-xs font-semibold shadow-sm transition-all active:scale-95"
+              class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-primary-strong hover:brightness-110 text-primary-foreground text-xs font-semibold shadow-sm transition active:scale-95"
               onclick={() => (showVmSelectorModal = true)}
             >
               <Icon name="server" size={14} />
@@ -869,8 +894,10 @@
             <!-- Broadcast -->
             <div class="relative">
               <button
-                class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-muted hover:bg-muted/80 text-foreground text-xs font-medium border border-border transition-all"
+                class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-muted hover:bg-muted/80 text-foreground text-xs font-medium border border-border transition"
                 onclick={() => (showBroadcastMenu = !showBroadcastMenu)}
+                aria-label={t('multiview.broadcast')}
+                aria-expanded={showBroadcastMenu}
               >
                 <Icon name="zap" size={14} class="text-warning" />
                 <span>{t('multiview.broadcast')}</span>
@@ -906,9 +933,10 @@
 
             <!-- Fullscreen & Collapse Toolbar -->
             <button
-              class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-muted hover:bg-muted/80 text-foreground text-xs font-medium border border-border transition-all"
+              class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-muted hover:bg-muted/80 text-foreground text-xs font-medium border border-border transition"
               onclick={toggleFullscreen}
               title={t('multiview.fullscreenTitle')}
+              aria-pressed={isFullscreen}
             >
               <Icon name={isFullscreen ? 'minimize' : 'maximize'} size={14} />
               <span>{isFullscreen ? t('multiview.exitFullscreen') : t('multiview.videoWall')}</span>
@@ -918,6 +946,7 @@
               class="p-1.5 rounded-xl text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
               onclick={toggleHeaderCompact}
               title={t('multiview.compactToolbar')}
+              aria-label={t('multiview.compactToolbar')}
             >
               <Icon name="chevronUp" size={16} />
             </button>
@@ -939,21 +968,40 @@
               <span class="font-bold {timerActive ? 'text-warning' : 'text-foreground'}"
                 >{formatTimer(timerSeconds)}</span
               >
-              <button class="p-0.5 hover:text-accent" onclick={toggleTimer}>
+              <button
+                class="p-0.5 hover:text-accent"
+                onclick={toggleTimer}
+                title={timerActive
+                  ? t('multiview.timerPauseTitle')
+                  : t('multiview.timerStartTitle')}
+                aria-label={timerActive
+                  ? t('multiview.timerPauseTitle')
+                  : t('multiview.timerStartTitle')}
+                aria-pressed={timerActive}
+              >
                 <Icon name={timerActive ? 'pause' : 'play'} size={12} />
               </button>
               {#if timerSeconds > 0}
-                <button class="p-0.5 hover:text-destructive" onclick={resetTimer}>
+                <button
+                  class="p-0.5 hover:text-destructive"
+                  onclick={resetTimer}
+                  title={t('multiview.timerResetTitle')}
+                  aria-label={t('multiview.timerResetTitle')}
+                >
                   <Icon name="rotateCcw" size={12} />
                 </button>
               {/if}
             </div>
 
             <button
-              class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border font-medium transition-all {viewOnlyMode
+              class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border font-medium transition {viewOnlyMode
                 ? 'bg-warning/15 border-warning/40 text-warning'
                 : 'bg-background border-border text-foreground'}"
               onclick={() => (viewOnlyMode = !viewOnlyMode)}
+              title={viewOnlyMode
+                ? t('multiview.viewOnlyOnTitle')
+                : t('multiview.viewOnlyOffTitle')}
+              aria-pressed={viewOnlyMode}
             >
               <Icon name={viewOnlyMode ? 'eye' : 'mousePointer'} size={14} />
               <span>{viewOnlyMode ? t('multiview.viewOnly') : t('multiview.interactive')}</span>
@@ -969,27 +1017,38 @@
                 <button
                   onclick={() => setColumns(1)}
                   class="px-2.5 py-0.5 rounded-lg {columns === 1
-                    ? 'bg-accent text-accent-foreground font-bold'
-                    : 'text-muted-foreground hover:text-foreground'}">1</button
+                    ? 'bg-primary-strong text-primary-foreground font-bold'
+                    : 'text-muted-foreground hover:text-foreground'}"
+                  title={t('multiview.colOneTitle')}
+                  aria-label={t('multiview.colOneTitle')}
+                  aria-pressed={columns === 1}>1</button
                 >
                 <button
                   onclick={() => setColumns(2)}
                   class="px-2.5 py-0.5 rounded-lg {columns === 2
-                    ? 'bg-accent text-accent-foreground font-bold'
+                    ? 'bg-primary-strong text-primary-foreground font-bold'
                     : 'text-muted-foreground hover:text-foreground'}"
-                  >{t('multiview.twoDefault')}</button
+                  title={t('multiview.colTwoDefaultTitle')}
+                  aria-label={t('multiview.colTwoDefaultTitle')}
+                  aria-pressed={columns === 2}>{t('multiview.twoDefault')}</button
                 >
                 <button
                   onclick={() => setColumns(3)}
                   class="px-2.5 py-0.5 rounded-lg {columns === 3
-                    ? 'bg-accent text-accent-foreground font-bold'
-                    : 'text-muted-foreground hover:text-foreground'}">3</button
+                    ? 'bg-primary-strong text-primary-foreground font-bold'
+                    : 'text-muted-foreground hover:text-foreground'}"
+                  title={t('multiview.colThreeTitle')}
+                  aria-label={t('multiview.colThreeTitle')}
+                  aria-pressed={columns === 3}>3</button
                 >
                 <button
                   onclick={() => setColumns(4)}
                   class="px-2.5 py-0.5 rounded-lg {columns === 4
-                    ? 'bg-accent text-accent-foreground font-bold'
-                    : 'text-muted-foreground hover:text-foreground'}">4</button
+                    ? 'bg-primary-strong text-primary-foreground font-bold'
+                    : 'text-muted-foreground hover:text-foreground'}"
+                  title={t('multiview.colFourTitle')}
+                  aria-label={t('multiview.colFourTitle')}
+                  aria-pressed={columns === 4}>4</button
                 >
               </div>
             </div>
@@ -1008,6 +1067,7 @@
                 oninput={saveTileHeight}
                 class="w-28 sm:w-36 h-1.5 bg-muted rounded-lg accent-accent cursor-pointer"
                 title={t('multiview.heightTooltip')}
+                aria-label={t('multiview.heightTooltip')}
               />
               <span class="font-mono text-foreground font-bold min-w-[40px] text-right"
                 >{tileHeight}px</span
@@ -1019,8 +1079,11 @@
                     saveTileHeight();
                   }}
                   class="px-1.5 py-0.5 rounded text-[10px] {tileHeight === 360
-                    ? 'bg-accent text-accent-foreground font-bold'
-                    : 'text-muted-foreground hover:text-foreground'}">S</button
+                    ? 'bg-primary-strong text-primary-foreground font-bold'
+                    : 'text-muted-foreground hover:text-foreground'}"
+                  title={t('multiview.heightPresetTitle', { height: 360 })}
+                  aria-label={t('multiview.heightPresetTitle', { height: 360 })}
+                  aria-pressed={tileHeight === 360}>S</button
                 >
                 <button
                   onclick={() => {
@@ -1028,8 +1091,11 @@
                     saveTileHeight();
                   }}
                   class="px-1.5 py-0.5 rounded text-[10px] {tileHeight === 480
-                    ? 'bg-accent text-accent-foreground font-bold'
-                    : 'text-muted-foreground hover:text-foreground'}">M (480px)</button
+                    ? 'bg-primary-strong text-primary-foreground font-bold'
+                    : 'text-muted-foreground hover:text-foreground'}"
+                  title={t('multiview.heightPresetTitle', { height: 480 })}
+                  aria-label={t('multiview.heightPresetTitle', { height: 480 })}
+                  aria-pressed={tileHeight === 480}>M (480px)</button
                 >
                 <button
                   onclick={() => {
@@ -1037,8 +1103,11 @@
                     saveTileHeight();
                   }}
                   class="px-1.5 py-0.5 rounded text-[10px] {tileHeight === 620
-                    ? 'bg-accent text-accent-foreground font-bold'
-                    : 'text-muted-foreground hover:text-foreground'}">L (620px)</button
+                    ? 'bg-primary-strong text-primary-foreground font-bold'
+                    : 'text-muted-foreground hover:text-foreground'}"
+                  title={t('multiview.heightPresetTitle', { height: 620 })}
+                  aria-label={t('multiview.heightPresetTitle', { height: 620 })}
+                  aria-pressed={tileHeight === 620}>L (620px)</button
                 >
               </div>
             </div>
@@ -1050,23 +1119,23 @@
                 <button
                   onclick={() => setDensity('none')}
                   class="px-2 py-0.5 rounded-lg {density === 'none'
-                    ? 'bg-accent text-accent-foreground font-bold'
+                    ? 'bg-primary-strong text-primary-foreground font-bold'
                     : 'text-muted-foreground hover:text-foreground'}"
-                  >{t('multiview.densityNone')}</button
+                  aria-pressed={density === 'none'}>{t('multiview.densityNone')}</button
                 >
                 <button
                   onclick={() => setDensity('compact')}
                   class="px-2 py-0.5 rounded-lg {density === 'compact'
-                    ? 'bg-accent text-accent-foreground font-bold'
+                    ? 'bg-primary-strong text-primary-foreground font-bold'
                     : 'text-muted-foreground hover:text-foreground'}"
-                  >{t('multiview.densityCompact')}</button
+                  aria-pressed={density === 'compact'}>{t('multiview.densityCompact')}</button
                 >
                 <button
                   onclick={() => setDensity('normal')}
                   class="px-2 py-0.5 rounded-lg {density === 'normal'
-                    ? 'bg-accent text-accent-foreground font-bold'
+                    ? 'bg-primary-strong text-primary-foreground font-bold'
                     : 'text-muted-foreground hover:text-foreground'}"
-                  >{t('multiview.densityNormal')}</button
+                  aria-pressed={density === 'normal'}>{t('multiview.densityNormal')}</button
                 >
               </div>
             </div>
@@ -1131,7 +1200,7 @@
     <div class="flex-1 min-h-0 min-w-0" style={gridStyle}>
       {#each activeVms as vm, index (vm.id)}
         <div
-          class="group flex flex-col rounded-xl overflow-hidden border border-border bg-card shadow-sm transition-all w-full min-w-0 {focusedVmId ===
+          class="group flex flex-col rounded-xl overflow-hidden border border-border bg-card shadow-sm transition w-full min-w-0 {focusedVmId ===
           vm.id
             ? 'border-accent ring-2 ring-accent/40 flex-1 h-full min-h-0'
             : 'hover:border-border-hover'}"
@@ -1141,7 +1210,7 @@
         >
           <!-- Compact Tile Header (30px) -->
           <div
-            class="h-7 px-2 flex items-center justify-between bg-card border-b border-border select-none shrink-0 gap-1.5"
+            class="h-7 px-2 flex items-center justify-between bg-muted/40 border-b border-border select-none shrink-0 gap-1.5"
           >
             <!-- Left: Status indicator & Name -->
             <div class="flex items-center gap-1.5 min-w-0 pr-1">
@@ -1177,6 +1246,9 @@
                 title={focusedVmId === vm.id
                   ? t('multiview.restoreTile')
                   : t('multiview.maximizeStation')}
+                aria-label={focusedVmId === vm.id
+                  ? t('multiview.restoreTile')
+                  : t('multiview.maximizeStation')}
                 onclick={() => (focusedVmId = focusedVmId === vm.id ? null : vm.id)}
               >
                 <Icon name={focusedVmId === vm.id ? 'minimize' : 'maximize'} size={13} />
@@ -1184,6 +1256,7 @@
               <button
                 class="p-1 rounded text-muted-foreground hover:text-accent hover:bg-muted transition-colors"
                 title={t('multiview.popoutTitle')}
+                aria-label={t('multiview.popoutTitle')}
                 onclick={() => popoutConsole(vm)}
               >
                 <Icon name="externalLink" size={13} />
@@ -1191,6 +1264,7 @@
               <button
                 class="p-1 rounded text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
                 title={t('multiview.reconnectTitle')}
+                aria-label={t('multiview.reconnectTitle')}
                 onclick={() => reloadTile(vm.id)}
               >
                 <Icon name="refresh" size={13} />
@@ -1198,6 +1272,7 @@
               <button
                 class="p-1 rounded text-muted-foreground hover:text-warning hover:bg-muted transition-colors"
                 title={t('multiview.ctrlAltDelTitle')}
+                aria-label={t('multiview.ctrlAltDelTitle')}
                 onclick={() => sendCtrlAltDel(vm)}
               >
                 <Icon name="keyboard" size={13} />
@@ -1207,6 +1282,9 @@
                 title={vm.state === 'running'
                   ? t('multiview.powerOffTitle')
                   : t('multiview.powerOnStationTitle')}
+                aria-label={vm.state === 'running'
+                  ? t('multiview.powerOffTitle')
+                  : t('multiview.powerOnStationTitle')}
                 onclick={() => toggleVmPower(vm)}
               >
                 <Icon name="power" size={13} />
@@ -1214,6 +1292,7 @@
               <button
                 class="p-1 rounded text-muted-foreground hover:text-destructive hover:bg-muted transition-colors"
                 title={t('multiview.removeTitle')}
+                aria-label={t('multiview.removeTitle')}
                 onclick={() => toggleVmSelection(vm.id)}
               >
                 <Icon name="x" size={13} />
@@ -1353,7 +1432,7 @@
             <button
               class="px-2.5 py-0.5 text-xs rounded-lg font-medium transition-colors {selectorGroupFilter ===
               'all'
-                ? 'bg-accent text-accent-foreground'
+                ? 'bg-primary-strong text-primary-foreground'
                 : 'bg-muted text-muted-foreground hover:text-foreground'}"
               onclick={() => (selectorGroupFilter = 'all')}
             >
@@ -1363,7 +1442,7 @@
               <button
                 class="px-2.5 py-0.5 text-xs rounded-lg font-medium transition-colors {selectorGroupFilter ===
                 group
-                  ? 'bg-accent text-accent-foreground'
+                  ? 'bg-primary-strong text-primary-foreground'
                   : 'bg-muted text-muted-foreground hover:text-foreground'}"
                 onclick={() => (selectorGroupFilter = group)}
               >
@@ -1405,7 +1484,7 @@
         -->
       {#each filteredSelectorVms as vm, idx (vm.id)}
         <label
-          class="group relative flex items-center gap-3 p-3 rounded-xl border cursor-pointer transition-all {selectedVmIds.includes(
+          class="group relative flex items-center gap-3 p-3 rounded-xl border cursor-pointer transition {selectedVmIds.includes(
             vm.id
           )
             ? 'bg-accent/10 border-accent/60 shadow-sm ring-1 ring-accent/30'

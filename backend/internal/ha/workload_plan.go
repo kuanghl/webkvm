@@ -74,6 +74,26 @@ func LockKey(key string) (unlock func(), ok bool) {
 	return mu.Unlock, true
 }
 
+// AnyOperationRunning reports whether a CIB write or per-workload HA operation
+// is currently executing in this process.
+func AnyOperationRunning() bool {
+	if !pcsGlobal.TryLock() {
+		return true
+	}
+	pcsGlobal.Unlock()
+	busy := false
+	keyLocks.Range(func(_, v any) bool {
+		mu := v.(*sync.Mutex)
+		if !mu.TryLock() {
+			busy = true
+			return false
+		}
+		mu.Unlock()
+		return true
+	})
+	return busy
+}
+
 var (
 	drbdResourceRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,47}$`)
 	drbdDeviceRE   = regexp.MustCompile(`^/dev/drbd(/by-res/[A-Za-z0-9][A-Za-z0-9_.-]{0,47}/[0-9]+|[0-9]+)$`)
@@ -955,6 +975,9 @@ type MoveOptions struct {
 	Timeout      time.Duration
 	PollInterval time.Duration
 	CPGroup      string
+	// IdentityBlocked lists nodes whose pcsd identity is not approved. Set by
+	// the API layer from PCSDIdentityStates; nil disables the check.
+	IdentityBlocked map[string]bool
 }
 
 // MoveWorkload moves a workload with `pcs resource move`, waits until it is
@@ -980,6 +1003,13 @@ func MoveWorkload(ctx context.Context, runner sysutil.CommandRunner, key Workloa
 	}
 	if w.State == WorkloadStarted && w.Node == node {
 		return w, nil // already there: pcs would answer "Requested item already exists"
+	}
+	// Council P1(b): refuse only a NEW placement onto a node whose pcsd identity
+	// is not approved. Recovery and evacuation of workloads already placed are
+	// never refused here; the caller decides the state.
+	if opts.IdentityBlocked != nil && opts.IdentityBlocked[node] {
+		return w, opErr(CodePCSPinMissing,
+			"node %s has no approved pcsd identity; approve it before placing %s there", node, key)
 	}
 	top := w.TopResource()
 	if out, err := runPCS(ctx, runner, 60*time.Second, "resource", "move", top, node); err != nil {

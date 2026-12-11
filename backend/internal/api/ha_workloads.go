@@ -40,6 +40,13 @@ type workloadFacts interface {
 // 503 facts_unavailable instead of guessing.
 var newWorkloadFacts func(h *Handler) workloadFacts
 
+// nodeIdentityApproved reports whether a move target may receive a placement.
+// Tests of move mechanics replace it through haTestHandler; the identity
+// refusal itself is tested with the real check (ha_workloads_identity_test.go).
+var nodeIdentityApproved = func(h *Handler, node string, states map[string]string) bool {
+	return states[node] == ha.IdentityApproved
+}
+
 // workloadTuning lets tests shorten the waits.
 var workloadTuning = struct {
 	StartTimeout, StopTimeout, MoveTimeout, Poll time.Duration
@@ -530,6 +537,9 @@ func (h *Handler) enableWorkload(r *http.Request, key ha.WorkloadKey, req enable
 
 // EnableHAWorkload POST /workloads/{kind}/{name}/enable.
 func (h *Handler) EnableHAWorkload(w http.ResponseWriter, r *http.Request) {
+	if h.refuseIfProxmoxManaged(w, r.Context()) {
+		return
+	}
 	key, bad := keyFromRequest(r)
 	if bad != nil {
 		writeAPIErr(w, bad)
@@ -616,6 +626,9 @@ func (h *Handler) disableWorkload(r *http.Request, key ha.WorkloadKey, mode, con
 
 // DisableHAWorkload DELETE /workloads/{kind}/{name}?mode=&confirm=&allow_keep_running=&accept_unrestorable=.
 func (h *Handler) DisableHAWorkload(w http.ResponseWriter, r *http.Request) {
+	if h.refuseIfProxmoxManaged(w, r.Context()) {
+		return
+	}
 	key, bad := keyFromRequest(r)
 	if bad != nil {
 		writeAPIErr(w, bad)
@@ -632,6 +645,9 @@ func (h *Handler) DisableHAWorkload(w http.ResponseWriter, r *http.Request) {
 
 // PlaceHAWorkload PUT /workloads/{kind}/{name}/placement.
 func (h *Handler) PlaceHAWorkload(w http.ResponseWriter, r *http.Request) {
+	if h.refuseIfProxmoxManaged(w, r.Context()) {
+		return
+	}
 	key, bad := keyFromRequest(r)
 	if bad != nil {
 		writeAPIErr(w, bad)
@@ -673,6 +689,9 @@ func (h *Handler) PlaceHAWorkload(w http.ResponseWriter, r *http.Request) {
 
 // MoveHAWorkload POST /workloads/{kind}/{name}/move.
 func (h *Handler) MoveHAWorkload(w http.ResponseWriter, r *http.Request) {
+	if h.refuseIfProxmoxManaged(w, r.Context()) {
+		return
+	}
 	key, bad := keyFromRequest(r)
 	if bad != nil {
 		writeAPIErr(w, bad)
@@ -683,6 +702,15 @@ func (h *Handler) MoveHAWorkload(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := decodeBody(r, &req); err != nil || !ha.PacemakerNodeRE.MatchString(req.Node) {
 		jsonErrCode(w, http.StatusBadRequest, "invalid_node_name", "node must be a Pacemaker node name")
+		return
+	}
+	// Council P1(b) + C1: a new placement onto a node without an approved pcsd
+	// identity is refused before any pcs or pacemaker command runs.
+	idState := ha.PCSDIdentityStates(h.clusterEnv(), []string{req.Node})
+	if !nodeIdentityApproved(h, req.Node, idState) {
+		h.auditWorkload(r, "ha_workload.move", key, map[string]any{"node": req.Node, "result": "error", "code": ha.CodePCSPinMissing})
+		jsonErrCode(w, http.StatusConflict, ha.CodePCSPinMissing,
+			"node "+req.Node+" has no approved pcsd identity; approve it before placing the workload there")
 		return
 	}
 	wl, err := ha.MoveWorkload(r.Context(), sysutil.DefaultRunner, key, req.Node, ha.MoveOptions{
@@ -703,6 +731,9 @@ func (h *Handler) MoveHAWorkload(w http.ResponseWriter, r *http.Request) {
 
 // ClearHAWorkloadFailcount POST /workloads/{kind}/{name}/clear-failcount.
 func (h *Handler) ClearHAWorkloadFailcount(w http.ResponseWriter, r *http.Request) {
+	if h.refuseIfProxmoxManaged(w, r.Context()) {
+		return
+	}
 	key, bad := keyFromRequest(r)
 	if bad != nil {
 		writeAPIErr(w, bad)
@@ -742,6 +773,9 @@ const maxBulkItems = 50
 // BulkHAWorkloads POST /workloads/bulk. Items run sequentially; one failure
 // never stops the rest.
 func (h *Handler) BulkHAWorkloads(w http.ResponseWriter, r *http.Request) {
+	if h.refuseIfProxmoxManaged(w, r.Context()) {
+		return
+	}
 	var req bulkRequest
 	if err := decodeBody(r, &req); err != nil || (req.Action != "enable" && req.Action != "disable") ||
 		len(req.Items) == 0 || len(req.Items) > maxBulkItems {

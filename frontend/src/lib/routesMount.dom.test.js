@@ -53,7 +53,8 @@ vi.mock('$lib/stores/auth.svelte.js', () => {
       listHostZpools: () => Promise.resolve([]),
       listHostZVols: () => Promise.resolve([]),
       listHostRaid: () => Promise.resolve([]),
-      listHostInterfaces: () => Promise.resolve([]),
+      listHostInterfaces: () =>
+        Promise.resolve([{ name: 'enp1s0', state: 'up', master: 'br0', type: 'ethernet' }]),
       listHostUSBDevices: () => Promise.resolve([]),
       listHostPCIDevices: () => Promise.resolve([]),
       getHostPCIPreflight: () => Promise.resolve({ supported: true }),
@@ -184,6 +185,7 @@ describe('Frontend: all 23 routes mount without unhandled errors', () => {
     { name: 'Storage', loader: () => import('../routes/Storage.svelte') },
     { name: 'Media', loader: () => import('../routes/Media.svelte') },
     { name: 'Networks', loader: () => import('../routes/Networks.svelte') },
+    { name: 'Migration', loader: () => import('../routes/Migration.svelte') },
     { name: 'Users', loader: () => import('../routes/Users.svelte') },
     { name: 'Nodes', loader: () => import('../routes/Nodes.svelte') },
     { name: 'Snapshots', loader: () => import('../routes/Snapshots.svelte') },
@@ -220,6 +222,17 @@ describe('Frontend: all 23 routes mount without unhandled errors', () => {
       app = null;
     }, 30000);
   }
+
+  it('shows an operational bridge uplink as up alongside the take-down action', async () => {
+    localStorage.setItem('webkvm.locale', 'en');
+    const mod = await import('../routes/Networks.svelte');
+    app = mount(mod.default, { target });
+    await settle();
+
+    expect(target.textContent).toContain('enp1s0');
+    expect(target.textContent).toContain('Link state: Up');
+    expect(target.querySelector('button[title="Take Down"]')?.textContent.trim()).toBe('Take Down');
+  });
 
   it('tests libvirt before allowing a node to be saved', async () => {
     localStorage.setItem('webkvm.locale', 'en');

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -49,12 +50,44 @@ func writeMountUnit(unitName, unitContent string) error {
 		return fmt.Errorf("daemon-reload: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
 	if out, err := runHost("systemctl", "enable", "--now", unitName); err != nil {
+		// systemctl only reports "Job failed". The reason (bad credentials,
+		// unreachable host, unsupported SMB version) is in the unit's journal.
+		detail := mountFailureDetail(unitName)
 		_, _ = runHost("systemctl", "disable", unitName) //nolint:errcheck
 		os.Remove(unitPath)
 		_, _ = runHost("systemctl", "daemon-reload") //nolint:errcheck
-		return fmt.Errorf("mount failed: %v (%s)", err, strings.TrimSpace(string(out)))
+		msg := fmt.Sprintf("mount failed: %v (%s)", err, strings.TrimSpace(string(out)))
+		if detail != "" {
+			msg += ": " + detail
+		}
+		return fmt.Errorf("%s", msg)
 	}
 	return nil
+}
+
+// mountErrorLine matches the lines mount.cifs and mount.nfs write when a
+// mount is refused. Systemd bookkeeping lines are excluded on purpose.
+var mountErrorLine = regexp.MustCompile(`(?i)mount error|permission denied|no route to host|connection refused|connection timed out|name or service not known|no such file|invalid argument|protocol|unable to|could not`)
+
+// mountFailureDetail returns the mount.cifs/mount.nfs error lines from the
+// unit's journal, joined on one line, or "" if the journal has none.
+func mountFailureDetail(unitName string) string {
+	out, err := runHostOutput("journalctl", "-u", unitName, "--no-pager", "-o", "cat", "-n", "50")
+	if err != nil {
+		return ""
+	}
+	return filterMountErrors(string(out))
+}
+
+func filterMountErrors(journal string) string {
+	var keep []string
+	for _, line := range strings.Split(journal, "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" && mountErrorLine.MatchString(line) {
+			keep = append(keep, line)
+		}
+	}
+	return strings.Join(keep, "; ")
 }
 
 func validateNoControlChars(values ...string) error {

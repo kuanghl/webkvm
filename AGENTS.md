@@ -1,7 +1,7 @@
 # WebKVM — Contexto para desarrollo (AGENTS)
 
 > Documento vivo para agentes y humanos. Actualizar al cerrar cada fase.
-> Última actualización: 2026-11-28. Rama `feature/ssh-machines` con `main` upstream mergeada (`v0.1.13`): F15–F15.5 commiteados (`8bbcb7a`, retiro de F15.6 en `a3a3f56`) + HA clusters (`nodeDispatch`/`remote_routes`/`cluster.go`), lista federada de VMs (`localFirst` + `pendingVms`), `hostScheduler`, CLI `firewall`/`ha_deps`, bind `0.0.0.0` por defecto; upstream `v0.1.13` añade OIDC SSO, web push y node drain/eviction; deuda de la review de acoplamiento (C1–C11 y C13) pagada y commiteada, con la review de 5 dimensiones cerrada en `22cc1e0` (ver §6).
+> Última actualización: 2026-12-11. Rama `feature/ssh-machines` con `main` upstream mergeada (`v0.1.19`): F15–F15.5 commiteados (`8bbcb7a`, retiro de F15.6 en `a3a3f56`) + HA clusters (`nodeDispatch`/`remote_routes`/`cluster.go`), lista federada de VMs (`localFirst` + `pendingVms`), `hostScheduler`, CLI `firewall`/`ha_deps`, bind `0.0.0.0` por defecto; upstream `v0.1.13` añade OIDC SSO, web push y node drain/eviction; deuda de la review de acoplamiento (C1–C11 y C13) pagada y commiteada, con la review de 5 dimensiones cerrada en `22cc1e0` (ver §6).
 
 ## 1. Qué es
 

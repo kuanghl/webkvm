@@ -1,6 +1,7 @@
 <script>
   import { SvelteSet } from 'svelte/reactivity';
   import EmptyState from '$lib/components/EmptyState.svelte';
+  import Alert from '$lib/components/Alert.svelte';
   import ProgressBar from '$lib/components/ProgressBar.svelte';
   import Icon from '$lib/components/Icon.svelte';
   import { Button, buttonVariants } from '$lib/components/ui/button';
@@ -15,7 +16,7 @@
   import { api } from '$lib/stores/auth.svelte.js';
   import { navigate } from '$lib/router.svelte.js';
   import { t } from '$lib/i18n.svelte.js';
-  import { hasPurpose, movablePools } from '$lib/purpose.js';
+  import { hasPurpose, isIncusPool, movablePools } from '$lib/purpose.js';
 
   let {
     pools = [],
@@ -26,8 +27,10 @@
 
   let volumes = $state([]);
   let loadingVolumes = $state(false);
+  let volumeError = $state('');
   let diskSearch = $state('');
   let showCreateVol = $state(false);
+  let requestId = 0;
 
   // Upload Disk State
   let uploadDiskFiles = $state(null);
@@ -47,21 +50,37 @@
   let moveVolName = $state('');
   let moveVolSrcPool = $state('');
 
-  const kvmPools = $derived(pools.filter((p) => hasPurpose(p, 'disk')));
+  const kvmPools = $derived(
+    pools.filter((p) => !isIncusPool(p) && (hasPurpose(p, 'disk') || p.name === selectedDiskPool))
+  );
 
   $effect(() => {
     if (selectedDiskPool) {
       loadVolumes(selectedDiskPool);
+    } else {
+      volumes = [];
+      volumeError = '';
     }
+    return () => {
+      requestId += 1;
+    };
   });
 
   async function loadVolumes(pool) {
     if (!pool) return;
+    const req = ++requestId;
     loadingVolumes = true;
+    volumeError = '';
     try {
-      volumes = (await api.listVolumes(pool).catch(() => [])) || [];
+      const res = await api.listVolumes(pool);
+      if (req === requestId) volumes = res || [];
+    } catch (e) {
+      if (req === requestId) {
+        volumes = [];
+        volumeError = e?.message || String(e);
+      }
     } finally {
-      loadingVolumes = false;
+      if (req === requestId) loadingVolumes = false;
     }
   }
 
@@ -281,6 +300,21 @@
 
   {#if loadingVolumes}
     <div class="flex justify-center py-12"><Spinner size="lg" /></div>
+  {:else if volumeError}
+    <Alert variant="error">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <span>{volumeError}</span>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          onclick={() => loadVolumes(selectedDiskPool)}
+        >
+          <Icon name="refresh" size={13} class="mr-1" />
+          {t('common.retry')}
+        </Button>
+      </div>
+    </Alert>
   {:else if volumeTree.length === 0}
     <EmptyState compact icon="disk" title={t('storage.noVolumesInPool')} />
   {:else}

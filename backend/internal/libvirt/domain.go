@@ -2,12 +2,14 @@ package libvirt
 
 import (
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"webkvm/internal/models"
@@ -70,14 +72,6 @@ func (c *Connector) GetDomainXML(id string) (string, error) {
 	return dom.GetXMLDesc(0)
 }
 
-// undefineRollback removes a partially created domain, including the NVRAM
-// file libvirt writes for UEFI guests; a plain Undefine leaves that behind.
-func undefineRollback(dom *libvirt.Domain) {
-	if err := dom.UndefineFlags(libvirt.DOMAIN_UNDEFINE_NVRAM); err != nil {
-		_ = dom.Undefine()
-	}
-}
-
 // diskTargets returns the primary disk target and the optical targets that
 // must not collide with it on the SATA bus.
 func diskTargets(diskBus string) (disk, iso, virtioISO string) {
@@ -87,13 +81,20 @@ func diskTargets(diskBus string) (disk, iso, virtioISO string) {
 	return "vda", "sda", "sdb"
 }
 
+// Remote creates can use separate connectors to the same host. Hold the
+// lock through domain definition so two requests cannot claim the same disk.
+var existingDiskCreateMu sync.Mutex
+
 func (c *Connector) CreateDomain(req models.CreateVMRequest) (models.VM, error) {
 	if err := c.ensureConnected(); err != nil {
 		return models.VM{}, err
 	}
 
 	usingExistingDisk := req.ExistingDiskPool != "" && req.ExistingDiskName != ""
-	usingBaseImage := req.BaseImagePath != ""
+	usingBaseImage := req.BaseImageName != ""
+	if req.BaseImageID != "" && !usingBaseImage {
+		return models.VM{}, fmt.Errorf("cached base image was not resolved")
+	}
 	if usingExistingDisk && usingBaseImage {
 		return models.VM{}, fmt.Errorf("choose either an existing disk or a cached base image")
 	}
@@ -112,7 +113,13 @@ func (c *Connector) CreateDomain(req models.CreateVMRequest) (models.VM, error) 
 		poolName = c.DiskPoolName()
 	}
 
-	poolPath, err := c.GetPoolPath(poolName)
+	var poolPath string
+	var err error
+	if usingBaseImage {
+		poolPath, err = c.activeDiskPoolPath(poolName, false)
+	} else {
+		poolPath, err = c.GetPoolPath(poolName)
+	}
 	if err != nil {
 		return models.VM{}, fmt.Errorf("get pool path: %w", err)
 	}
@@ -129,9 +136,11 @@ func (c *Connector) CreateDomain(req models.CreateVMRequest) (models.VM, error) 
 		diskExt = ".img"
 	}
 	diskName := req.Name + diskExt
-	diskFullPath := poolPath + "/" + diskName
+	diskFullPath := filepath.Join(poolPath, diskName)
 
 	if usingExistingDisk {
+		existingDiskCreateMu.Lock()
+		defer existingDiskCreateMu.Unlock()
 		vol, err := c.GetStorageVolume(req.ExistingDiskPool, req.ExistingDiskName)
 		if err != nil {
 			return models.VM{}, fmt.Errorf("get existing disk: %w", err)
@@ -139,6 +148,13 @@ func (c *Connector) CreateDomain(req models.CreateVMRequest) (models.VM, error) 
 		diskFullPath = vol.Path
 		if diskFullPath == "" {
 			return models.VM{}, fmt.Errorf("existing disk has no source path")
+		}
+		used, err := c.diskSourcesInUse()
+		if err != nil {
+			return models.VM{}, fmt.Errorf("cannot verify whether the existing disk is in use: %w", err)
+		}
+		if used.contains(vol) {
+			return models.VM{}, ErrExistingDiskInUse
 		}
 		diskFormat = vol.Format
 		if diskFormat == "" {
@@ -230,7 +246,13 @@ func (c *Connector) CreateDomain(req models.CreateVMRequest) (models.VM, error) 
 			return models.VM{}, fmt.Errorf("resolve ISO: %w", err)
 		}
 		req.ISO = resolvedISO
-		if strings.HasSuffix(strings.ToLower(req.ISO), ".img") {
+		rawDisk := strings.EqualFold(filepath.Ext(req.ISO), ".img")
+		if req.AuthorizeInstallMedia != nil {
+			if err := req.AuthorizeInstallMedia(req.ISO, !rawDisk); err != nil {
+				return models.VM{}, err
+			}
+		}
+		if rawDisk {
 			// A .img is a raw disk image (Raspberry Pi/ZimaOS/cloud-image
 			// style appliances), not optical media — it has no El Torito
 			// boot catalog for the firmware to find, so attaching it as
@@ -258,6 +280,11 @@ func (c *Connector) CreateDomain(req models.CreateVMRequest) (models.VM, error) 
 			return models.VM{}, fmt.Errorf("resolve virtio ISO: %w", err)
 		}
 		req.VirtIOISO = resolvedVirtIO
+		if req.AuthorizeInstallMedia != nil {
+			if err := req.AuthorizeInstallMedia(req.VirtIOISO, true); err != nil {
+				return models.VM{}, err
+			}
+		}
 		virtioISOXML = fmt.Sprintf(`<disk type='file' device='cdrom'>
       <driver name='qemu' type='raw'/>
       <source file='%s'/>
@@ -361,7 +388,7 @@ func (c *Connector) CreateDomain(req models.CreateVMRequest) (models.VM, error) 
 	}
 
 	graphicsXML := ""
-	gType := resolveGraphicsType(req.GraphicsType)
+	gType, graphicsFallback := resolveGraphicsType(req.GraphicsType, c.spiceUnavailable())
 	switch gType {
 	case "vnc":
 		graphicsXML = `<graphics type='vnc' port='-1' autoport='yes' listen='127.0.0.1'>
@@ -430,45 +457,120 @@ func (c *Connector) CreateDomain(req models.CreateVMRequest) (models.VM, error) 
 	}
 	xmlConfig := buildDomainXML(req.Name, uuidStr, title, memoryXML, req.VCPUs, iothreadsXML, cputuneXML, osXML, featuresXML, cpuXML, controllerXML, diskDriverAttrs, diskFullPath, targetDev, diskBus, isoXML, virtioISOXML, ifaceXML, serialXML, graphicsXML, videoXML, devicesExtra)
 
+	if existing, err := c.conn.LookupDomainByName(req.Name); err == nil {
+		existing.Free()
+		return models.VM{}, fmt.Errorf("domain %q already exists", req.Name)
+	} else if !isNoDomainErr(err) {
+		return models.VM{}, fmt.Errorf("check domain name: %w", err)
+	}
+
+	// Prepare the root disk before defining the VM so a provisioning failure
+	// can only leave request-owned storage to clean up.
+	// Clear grants for the previous disk before publishing a new one.
+	// An existing file must keep its ownership, even if creation collides.
+	if req.BeforeCreateDisk != nil && (usingBaseImage || (!usingExistingDisk && req.DiskGB > 0)) {
+		if diskName != filepath.Base(diskName) || strings.ContainsAny(diskName, `/\`) || diskName == "." || diskName == ".." {
+			return models.VM{}, fmt.Errorf("invalid disk name %q", diskName)
+		}
+		diskFullPath = filepath.Join(poolPath, diskName)
+		if _, err := os.Lstat(diskFullPath); err == nil {
+			return models.VM{}, fmt.Errorf("disk %q already exists", diskName)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return models.VM{}, fmt.Errorf("check new disk path: %w", err)
+		}
+		if err := req.BeforeCreateDisk(poolName, diskName); err != nil {
+			return models.VM{}, fmt.Errorf("clear previous disk ownership: %w", err)
+		}
+	}
+	var rollbackDisk func() error
+	if usingBaseImage {
+		baseRoot, err := c.cachedBaseRoot(req)
+		if err != nil {
+			return models.VM{}, fmt.Errorf("resolve cached base image root: %w", err)
+		}
+		backingPath, backing, err := openCachedBase(baseRoot, req.BaseImageName)
+		if err != nil {
+			return models.VM{}, fmt.Errorf("open cached base image: %w", err)
+		}
+		defer backing.Close()
+		pool, err := os.OpenRoot(poolPath)
+		if err != nil {
+			return models.VM{}, fmt.Errorf("open disk pool: %w", err)
+		}
+		defer pool.Close()
+		sizeBytes := uint64(req.DiskGB) * 1024 * 1024 * 1024
+		disk, err := c.prepareBaseImageDisk(pool, poolName, diskName, backingPath, backing, sizeBytes)
+		if err != nil {
+			return models.VM{}, err
+		}
+		defer disk.Close()
+		rollbackDisk = func() error {
+			if err := removePublishedDisk(pool, diskName, disk); err != nil {
+				return err
+			}
+			return c.RefreshPool(poolName)
+		}
+		if !diskPathMatches(backingPath, backing) || !diskPathMatches(diskFullPath, disk) {
+			return models.VM{}, errors.Join(fmt.Errorf("cached base image or disk pool changed during provisioning"), rollbackDisk())
+		}
+	} else if !usingExistingDisk && req.DiskGB > 0 {
+		vol, err := c.createDiskInPool(poolName, diskName, req.DiskGB*1024, diskFormat)
+		if err != nil {
+			return models.VM{}, fmt.Errorf("create disk: %w", err)
+		}
+		defer vol.Free()
+		rollbackDisk = func() error { return vol.Delete(0) }
+	}
+
 	dom, err := c.defineDomain(xmlConfig, TrustedDomain)
 	if err != nil {
-		return models.VM{}, fmt.Errorf("define domain: %w", err)
+		// A failed RPC can mean the reply was lost after libvirt defined
+		// the VM. Only a definitive miss for our UUID permits cleanup.
+		var lookupErr error
+		dom, lookupErr = c.conn.LookupDomainByUUIDString(uuidStr)
+		if lookupErr != nil {
+			defineErr := fmt.Errorf("define domain: %w", err)
+			if rollbackDisk != nil && isNoDomainErr(lookupErr) {
+				if cleanupErr := rollbackDisk(); cleanupErr != nil {
+					return models.VM{}, errors.Join(defineErr, fmt.Errorf("clean up newly created disk: %w", cleanupErr))
+				}
+			}
+			return models.VM{}, defineErr
+		}
 	}
 	defer dom.Free()
 
-	// Fase 5: apply the create-time autostart flag (libvirtd autostart).
+	var warnings []string
+	if graphicsFallback {
+		warnings = append(warnings, "SPICE is unavailable on the target host. The VM uses VNC")
+	}
 	if req.Autostart != nil {
 		if err := dom.SetAutostart(*req.Autostart); err != nil {
-			undefineRollback(dom)
-			return models.VM{}, fmt.Errorf("set autostart: %w", err)
+			warnings = append(warnings, "VM created, but its autostart setting could not be applied")
 		}
 	}
-
-	if usingBaseImage {
-		sizeBytes := uint64(req.DiskGB) * 1024 * 1024 * 1024
-		if err := createBaseImageOverlay(req.BaseImagePath, diskFullPath, sizeBytes); err != nil {
-			undefineRollback(dom)
-			return models.VM{}, fmt.Errorf("create disk from cached base image: %w", err)
-		}
-		if err := c.RefreshPool(poolName); err != nil {
-			_ = os.Remove(diskFullPath)
-			undefineRollback(dom)
-			return models.VM{}, fmt.Errorf("refresh disk pool after base image clone: %w", err)
-		}
-	} else if !usingExistingDisk && req.DiskGB > 0 {
-		if err := c.createDiskInPool(poolName, diskName, req.DiskGB*1024, diskFormat); err != nil {
-			undefineRollback(dom)
-			return models.VM{}, fmt.Errorf("create disk: %w", err)
-		}
+	vm, err := c.domainToVM(dom)
+	if err != nil {
+		vm = models.VM{ID: uuidStr, Name: req.Name, Type: "vm", Hypervisor: "kvm", State: models.VMStateUnknown}
+		warnings = append(warnings, "VM created, but its details could not be read")
 	}
-
-	return c.domainToVM(dom)
+	vm.CreateWarning = strings.Join(warnings, ". ")
+	return vm, nil
 }
 
 func (c *Connector) UpdateDomain(id string, req models.UpdateVMRequest) (models.VM, error) {
 	dom, err := c.lookupDomain(id)
 	if err != nil {
 		return models.VM{}, err
+	}
+	var gType string
+	if req.GraphicsType != nil {
+		var graphicsFallback bool
+		gType, graphicsFallback = resolveGraphicsType(*req.GraphicsType, c.spiceUnavailable())
+		if graphicsFallback {
+			dom.Free()
+			return models.VM{}, ErrSPICEUnavailable
+		}
 	}
 
 	// Renaming requires the domain to be inactive: patching the <name>
@@ -813,7 +915,6 @@ func (c *Connector) UpdateDomain(id string, req models.UpdateVMRequest) (models.
 		}
 	}
 	if req.GraphicsType != nil {
-		gType := resolveGraphicsType(*req.GraphicsType)
 		// Remove existing VNC/SPICE graphics & spicevmc channels. Only the
 		// console devices: an egl-headless renderer belongs to 3D accel and
 		// must survive a console-type change.
@@ -929,7 +1030,8 @@ func (c *Connector) domainToVM(dom *libvirt.Domain) (models.VM, error) {
 	}
 
 	xmlDesc, err := dom.GetXMLDesc(libvirt.DOMAIN_XML_INACTIVE)
-	if err != nil {
+	hasConfigXML := err == nil
+	if !hasConfigXML {
 		xmlDesc, _ = dom.GetXMLDesc(0)
 	}
 
@@ -1153,9 +1255,13 @@ func (c *Connector) domainToVM(dom *libvirt.Domain) (models.VM, error) {
 		meta := dxml.Metadata.Meta
 		vm.Alias = meta.Alias
 		vm.Cover = meta.Cover
-		vm.Groups = meta.Groups
-		vm.Tags = meta.Tags
-		vm.OwnerID = meta.Owner
+		// ACLs use persistent metadata. Live XML can retain permissions
+		// that were removed from the config while the guest was running.
+		if hasConfigXML {
+			vm.Groups = meta.Groups
+			vm.Tags = meta.Tags
+			vm.OwnerID = meta.Owner
+		}
 		vm.Template = meta.Template
 		vm.Shared = meta.Shared
 		if meta.CiUser != "" {
@@ -1284,63 +1390,74 @@ func (c *Connector) GetGraphicsInfo(id, preferredType string) (GraphicsInfo, err
 		return GraphicsInfo{}, fmt.Errorf("get xml: %w", err)
 	}
 
-	graphicsRe := regexp.MustCompile(`<graphics[^>]+>`)
-	matches := graphicsRe.FindAllString(xmlDesc, -1)
-	if len(matches) == 0 {
-		return GraphicsInfo{}, fmt.Errorf("no graphics device found")
-	}
-
-	var targetMatch string
-	for _, m := range matches {
-		if preferredType != "" && attrValue(m, "type") == preferredType {
-			targetMatch = m
-			break
-		}
-	}
-	if targetMatch == "" {
-		if preferredType != "" {
-			return GraphicsInfo{}, fmt.Errorf("graphics device of type %s not configured on VM", preferredType)
-		}
-		targetMatch = matches[0]
-	}
-
-	gType := attrValue(targetMatch, "type")
-	portStr := attrValue(targetMatch, "port")
-	host := attrValue(targetMatch, "listen")
-
-	port := 5900
-	if portStr != "" {
-		p, err := strconv.Atoi(portStr)
-		if err == nil && p > 0 {
-			port = p
-		}
-	}
-	if host == "" {
-		host = "127.0.0.1"
-	}
-
-	return GraphicsInfo{
-		Type: gType,
-		Port: port,
-		Host: host,
-	}, nil
+	return parseLocalGraphicsXML(xmlDesc, preferredType)
 }
 
-func (c *Connector) createDiskInPool(poolName, volName string, sizeMB int64, format string) error {
+func parseLocalGraphicsXML(xmlDesc, preferredType string) (GraphicsInfo, error) {
+	var domain struct {
+		XMLName  xml.Name `xml:"domain"`
+		ID       *int     `xml:"id,attr"`
+		Graphics []struct {
+			Type   string `xml:"type,attr"`
+			Port   string `xml:"port,attr"`
+			Host   string `xml:"listen,attr"`
+			Socket string `xml:"socket,attr"`
+			Listen []struct {
+				Type    string `xml:"type,attr"`
+				Address string `xml:"address,attr"`
+			} `xml:"listen"`
+		} `xml:"devices>graphics"`
+	}
+	if err := xml.Unmarshal([]byte(xmlDesc), &domain); err != nil {
+		return GraphicsInfo{}, fmt.Errorf("parse domain XML: %w", err)
+	}
+	// Libvirt omits the runtime ID from inactive XML. Check the same
+	// snapshot as the port, since an inactive definition can have a fixed port.
+	if domain.ID == nil || *domain.ID < 0 {
+		return GraphicsInfo{}, ErrGraphicsNotRunning
+	}
+	for _, g := range domain.Graphics {
+		if preferredType != "" && g.Type != preferredType {
+			continue
+		}
+		port, err := strconv.Atoi(g.Port)
+		if err != nil || port < 1 || port > 65535 || g.Socket != "" {
+			return GraphicsInfo{}, ErrGraphicsNotRunning
+		}
+		host := g.Host
+		for _, listen := range g.Listen {
+			switch listen.Type {
+			case "address", "network":
+				if host == "" {
+					host = listen.Address
+				}
+			default:
+				return GraphicsInfo{}, ErrGraphicsNotRunning
+			}
+		}
+		if host == "" {
+			host = "127.0.0.1"
+		}
+		return GraphicsInfo{Type: g.Type, Port: port, Host: host}, nil
+	}
+	return GraphicsInfo{}, fmt.Errorf("graphics device of type %s not configured on VM", preferredType)
+}
+
+func (c *Connector) createDiskInPool(poolName, volName string, sizeMB int64, format string) (*libvirt.StorageVol, error) {
 	// Defense in depth: volName ends up both in the volume XML below and
 	// as a backing file path, so reject anything outside the safe charset
 	// regardless of what upstream validation did.
 	if !nameRE.MatchString(volName) {
-		return fmt.Errorf("invalid volume name %q (allowed: A-Z a-z 0-9 . _ -)", volName)
+		return nil, fmt.Errorf("invalid volume name %q (allowed: A-Z a-z 0-9 . _ -)", volName)
 	}
 	switch format {
 	case "qcow2", "raw":
 	default:
-		return fmt.Errorf("unsupported volume format %q (allowed: qcow2, raw)", format)
+		return nil, fmt.Errorf("unsupported volume format %q (allowed: qcow2, raw)", format)
 	}
 	pool, err := c.conn.LookupStoragePoolByName(poolName)
 	if err != nil {
-		return fmt.Errorf("lookup pool: %w", err)
+		return nil, fmt.Errorf("lookup pool: %w", err)
 	}
 	defer pool.Free()
 
@@ -1356,8 +1473,7 @@ func (c *Connector) createDiskInPool(poolName, volName string, sizeMB int64, for
 	// causes modern libvirt/qemu-img to run `preallocation=falloc`, which immediately
 	// tries to allocate the entire virtual size with fallocate and fails with
 	// ENOSPC ("No space left on device") on drives without contiguous free space.
-	_, err = pool.StorageVolCreateXML(volXML, 0)
-	return err
+	return pool.StorageVolCreateXML(volXML, 0)
 }
 
 // volPoolAndSize resolves the storage pool name and capacity (in GB) for a

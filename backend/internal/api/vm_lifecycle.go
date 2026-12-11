@@ -1,17 +1,23 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
 	"webkvm/internal/compute"
+	"webkvm/internal/models"
+	"webkvm/internal/safego"
 )
+
+const shutdownConfirmTimeout = 30 * time.Second
 
 // humanizeStartError takes the raw libvirt error returned by
 // StartDomain and turns it into something an operator can act on.
@@ -54,7 +60,7 @@ func isNotFoundError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, compute.ErrNotFound) {
+	if errors.Is(err, compute.ErrNotFound) || errors.Is(err, compute.ErrDeviceNotFound) {
 		return true
 	}
 	s := strings.ToLower(err.Error())
@@ -72,6 +78,11 @@ func isNotFoundError(err error) bool {
 }
 
 func (h *Handler) vmActionErr(w http.ResponseWriter, err error, humanize func(error) string) {
+	var policyErr *startupPolicyError
+	if errors.As(err, &policyErr) {
+		jsonErr(w, http.StatusConflict, policyErr.Error())
+		return
+	}
 	if errors.Is(err, compute.ErrNotImplemented) {
 		jsonErr(w, http.StatusNotImplemented, err.Error())
 		return
@@ -112,13 +123,12 @@ func (h *Handler) StartVM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
-	if isLocalNode(node) {
-		if err := h.checkStartQuota(id); err != nil {
-			jsonErr(w, http.StatusConflict, err.Error())
-			return
-		}
+	if !h.isRemote() && h.isLocalTarget(node) {
+		err = h.workloadStarter.Start(id)
+	} else {
+		err = op.StartDomain(id)
 	}
-	if err := op.StartDomain(id); err != nil {
+	if err != nil {
 		h.vmActionErr(w, err, humanizeStartError)
 		return
 	}
@@ -135,6 +145,10 @@ func (h *Handler) StartVM(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) ShutdownVM(w http.ResponseWriter, r *http.Request) {
+	h.shutdownVM(w, r, shutdownConfirmTimeout)
+}
+
+func (h *Handler) shutdownVM(w http.ResponseWriter, r *http.Request, timeout time.Duration) {
 	if err := h.requirePermission(r, "control_power"); err != nil {
 		jsonErr(w, http.StatusForbidden, err.Error())
 		return
@@ -148,13 +162,60 @@ func (h *Handler) ShutdownVM(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusNotFound, err.Error())
 		return
 	}
-	defer release()
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
 	if err := op.ShutdownDomain(id); err != nil {
 		h.vmActionErr(w, err, nil)
 		return
 	}
-	h.audit.Log(auditFor(r, "vm.shutdown", id, nil))
-	jsonResp(w, http.StatusOK, map[string]string{"status": "shutdown"})
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
+	defer cancel()
+	confirmed := h.pollShutdown(ctx, op, id, release)
+	release = nil
+	select {
+	case stopped := <-confirmed:
+		if stopped && ctx.Err() == nil {
+			h.audit.Log(auditFor(r, "vm.shutdown", id, nil))
+			jsonResp(w, http.StatusOK, map[string]string{"status": "shutdown"})
+			return
+		}
+	case <-ctx.Done():
+	}
+	h.audit.Log(auditFor(r, "vm.shutdown", id, map[string]any{"confirmed": false}))
+	jsonResp(w, http.StatusAccepted, map[string]any{"status": "shutdown_requested", "confirmed": false})
+}
+
+func (h *Handler) pollShutdown(ctx context.Context, op domainOperator, id string, release func()) <-chan bool {
+	confirmed := make(chan bool, 1)
+	// GetDomain cannot take a context. Keep the operator alive until any
+	// in-flight read returns, even if the request has already stopped waiting.
+	go func() {
+		defer safego.Recover("vm_shutdown_confirmation")
+		defer close(confirmed)
+		defer release()
+		ticker := time.NewTicker(500 * time.Millisecond)
+		defer ticker.Stop()
+		for ctx.Err() == nil {
+			vm, err := op.GetDomain(id)
+			if err != nil {
+				h.logError("vm_shutdown_state_read_failed", err, id)
+				return
+			}
+			if vm.State == models.VMStateShutoff {
+				confirmed <- true
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+	return confirmed
 }
 
 func (h *Handler) ForceOffVM(w http.ResponseWriter, r *http.Request) {
@@ -253,13 +314,12 @@ func (h *Handler) ResumeVM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
-	if isLocalNode(node) {
-		if err := h.checkStartQuota(id); err != nil {
-			jsonErr(w, http.StatusConflict, err.Error())
-			return
-		}
+	if !h.isRemote() && h.isLocalTarget(node) {
+		err = h.workloadStarter.Resume(id)
+	} else {
+		err = op.ResumeDomain(id)
 	}
-	if err := op.ResumeDomain(id); err != nil {
+	if err != nil {
 		h.vmActionErr(w, err, nil)
 		return
 	}

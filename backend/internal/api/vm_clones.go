@@ -13,6 +13,10 @@ import (
 )
 
 func (h *Handler) CloneVM(w http.ResponseWriter, r *http.Request) {
+	if h.isRemote() {
+		jsonErr(w, http.StatusNotImplemented, "KVM cloning must be run on the WebKVM server managing the source disks")
+		return
+	}
 	id := chi.URLParam(r, "id")
 	var req models.CloneVMRequest
 	if err := decodeBody(r, &req); err != nil {
@@ -26,8 +30,8 @@ func (h *Handler) CloneVM(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	// The disk copy happens before libvirt rejects a duplicate name, so a
-	// taken target would be left without its disk. Fail before any I/O.
+	// Report existing names before queuing the job. The KVM backend also
+	// reserves the name while running the clone.
 	if exists, derr := h.compute.DomainExists(req.Name); derr != nil {
 		jsonErr(w, http.StatusServiceUnavailable, "cannot verify clone target: "+derr.Error())
 		return
@@ -55,15 +59,14 @@ func (h *Handler) CloneVM(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	// Quota: a clone counts against the source VM's owner (an admin
-	// cloning their own infra stays exempt). All checks stay synchronous
+	// Quota: a clone is charged to whoever asks for it (an admin stays
+	// exempt); charging the source owner let a user without quota clone
+	// a shared VM and dodge their own limits. All checks stay synchronous
 	// so a quota/ACL violation fails fast with 4xx; only the actual
 	// (slow) clone runs in the background job.
-	owner, role, _ := audit.FromRequest(r)
+	caller, role, _ := audit.FromRequest(r)
+	owner := caller
 	if role != models.RoleAdmin {
-		if o := h.ownerOf(id); o != "" {
-			owner = o
-		}
 		diskGB := vmTotalDiskGB(src)
 		if err := h.checkQuota(owner, 1, int64(src.VCPUs), src.RAMMB, diskGB); err != nil {
 			jsonErr(w, http.StatusConflict, err.Error())
@@ -85,7 +88,8 @@ func (h *Handler) CloneVM(w http.ResponseWriter, r *http.Request) {
 			jsonErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		u, uerr := h.userStore.Get(owner)
+		// Source access does not grant the owner's placement permissions.
+		u, uerr := h.userStore.Get(caller)
 		if uerr != nil {
 			jsonErr(w, http.StatusUnauthorized, "user not found")
 			return
@@ -136,6 +140,10 @@ func vmRootPool(vm models.VM) string {
 
 // BatchCloneVM initiates parallel or batch cloning of a source VM into N replicas.
 func (h *Handler) BatchCloneVM(w http.ResponseWriter, r *http.Request) {
+	if h.isRemote() {
+		jsonErr(w, http.StatusNotImplemented, "KVM cloning must be run on the WebKVM server managing the source disks")
+		return
+	}
 	id := chi.URLParam(r, "id")
 	var req struct {
 		BaseName string `json:"base_name"`
@@ -235,9 +243,7 @@ func (h *Handler) BatchCloneVM(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// The disks are cloned before libvirt rejects a duplicate name, so a
-	// taken target mid-batch would leave an orphaned copy behind. Check
-	// every generated name up front.
+	// Check every generated name before queuing a potentially partial batch.
 	for i := 0; i < req.Count; i++ {
 		instanceName := fmt.Sprintf("%s-%02d", req.BaseName, req.Start+i)
 		if err := validateVMName(instanceName); err != nil {

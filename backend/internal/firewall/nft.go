@@ -66,7 +66,10 @@ func managementCIDRs(extra []string) []string {
 			addrs, _ := ifi.Addrs()
 			for _, a := range addrs {
 				if n, ok := a.(*net.IPNet); ok && n.IP.To4() != nil {
-					add(n.String())
+					// Show the subnet, not the host address: the page said
+					// "192.168.1.4/24" where the allowed network is .0/24.
+					masked := net.IPNet{IP: n.IP.Mask(n.Mask), Mask: n.Mask}
+					add(masked.String())
 				}
 			}
 		}
@@ -76,6 +79,14 @@ func managementCIDRs(extra []string) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// EffectiveManagementCIDRs returns every subnet the always-on input rule
+// allows to reach SSH and the web port: the host's own interface subnets plus
+// server.trusted_cidrs. The firewall page needs this to show the real policy
+// instead of only the user-defined rules.
+func (m *Manager) EffectiveManagementCIDRs() []string {
+	return managementCIDRs(m.mgmtCIDRs)
 }
 
 // SetManagementCIDRs adds operator-supplied management networks (for example
@@ -118,6 +129,23 @@ func (m *Manager) SetJailBans(fn JailBans) {
 	m.jailMu.Unlock()
 }
 
+// SetJailWebBans is the scoped counterpart for jail_blacklist_web.
+func (m *Manager) SetJailWebBans(fn JailBans) {
+	m.jailMu.Lock()
+	m.jailWebBansFn = fn
+	m.jailMu.Unlock()
+}
+
+func (m *Manager) jailWebBans() []string {
+	m.jailMu.RLock()
+	fn := m.jailWebBansFn
+	m.jailMu.RUnlock()
+	if fn == nil {
+		return nil
+	}
+	return fn()
+}
+
 // jailBans snapshots the provider output. A nil provider means "no jail
 // wired" (unit tests, or a build without netguard): the set is rendered empty.
 func (m *Manager) jailBans() []string {
@@ -142,6 +170,15 @@ func (m *Manager) jailBans() []string {
 
 // AddJailBan installs a ban with its remaining lifetime.
 func (m *Manager) AddJailBan(ip string, ttl time.Duration) error {
+	return m.addJailBan("jail_blacklist", ip, ttl)
+}
+
+// AddJailWebBan only closes the panel port, never SSH or libvirt/Incus.
+func (m *Manager) AddJailWebBan(ip string, ttl time.Duration) error {
+	return m.addJailBan("jail_blacklist_web", ip, ttl)
+}
+
+func (m *Manager) addJailBan(set, ip string, ttl time.Duration) error {
 	parsed := net.ParseIP(ip)
 	if parsed == nil || parsed.To4() == nil {
 		return fmt.Errorf("invalid or unsupported IP address %q (must be IPv4)", ip)
@@ -153,9 +190,9 @@ func (m *Manager) AddJailBan(ip string, ttl time.Duration) error {
 	// The table and the set may not exist yet: the firewall can be applied
 	// after the first failed login. Both commands are no-ops when present.
 	_, _ = runHost("nft", "add", "table", "ip", "webkvm")
-	_, _ = runHost("nft", "add", "set", "ip", "webkvm", "jail_blacklist",
+	_, _ = runHost("nft", "add", "set", "ip", "webkvm", set,
 		"{ type ipv4_addr; flags timeout; }")
-	out, err := runHost("nft", "add", "element", "ip", "webkvm", "jail_blacklist",
+	out, err := runHost("nft", "add", "element", "ip", "webkvm", set,
 		fmt.Sprintf("{ %s timeout %ds }", parsed.String(), secs))
 	if err != nil {
 		return fmt.Errorf("nft add element: %w: %s", err, strings.TrimSpace(string(out)))
@@ -166,11 +203,20 @@ func (m *Manager) AddJailBan(ip string, ttl time.Duration) error {
 // RemoveJailBan lifts a ban. A missing table/set/element counts as success:
 // the goal (this IP is not blocked) already holds.
 func (m *Manager) RemoveJailBan(ip string) error {
+	return m.removeJailBan("jail_blacklist", ip)
+}
+
+// RemoveJailWebBan lifts only the web-scoped ban.
+func (m *Manager) RemoveJailWebBan(ip string) error {
+	return m.removeJailBan("jail_blacklist_web", ip)
+}
+
+func (m *Manager) removeJailBan(set, ip string) error {
 	parsed := net.ParseIP(ip)
 	if parsed == nil || parsed.To4() == nil {
 		return fmt.Errorf("invalid or unsupported IP address %q (must be IPv4)", ip)
 	}
-	out, err := runHost("nft", "delete", "element", "ip", "webkvm", "jail_blacklist",
+	out, err := runHost("nft", "delete", "element", "ip", "webkvm", set,
 		fmt.Sprintf("{ %s }", parsed.String()))
 	if err != nil {
 		msg := strings.ToLower(string(out))
@@ -244,8 +290,9 @@ type Manager struct {
 	// jailBansFn supplies the live netguard bans rendered into
 	// jail_blacklist. Guarded by jailMu because it is installed at startup
 	// while a Safe-Apply rollback timer may already be rendering.
-	jailBansFn JailBans
-	jailMu     sync.RWMutex
+	jailBansFn    JailBans
+	jailWebBansFn JailBans
+	jailMu        sync.RWMutex
 
 	// applyMu serializes safe-apply state transitions (stage/confirm/
 	// rollback) so a per-VM Apply() can never race a pending host
@@ -434,6 +481,16 @@ func (m *Manager) buildRulesetWith(host HostFirewall, all []VMFirewall) string {
 		fmt.Fprintf(&b, "\t\telements = { %s }\n", strings.Join(bans, ", "))
 	}
 	b.WriteString("\t}\n")
+	// Web-jail bans close only the panel. A failed web login must not take
+	// SSH (or libvirt/Incus) down with it: on a shared NAT that turns five
+	// bad passwords into a remote lockout of the administrator.
+	b.WriteString("\tset jail_blacklist_web {\n")
+	b.WriteString("\t\ttype ipv4_addr\n")
+	b.WriteString("\t\tflags timeout\n")
+	if bans := m.jailWebBans(); len(bans) > 0 {
+		fmt.Fprintf(&b, "\t\telements = { %s }\n", strings.Join(bans, ", "))
+	}
+	b.WriteString("\t}\n")
 	mgmt, enforceMgmt := m.managementPolicy()
 	if enforceMgmt && len(mgmt) > 0 {
 		b.WriteString("\tset mgmt {\n")
@@ -456,6 +513,7 @@ func (m *Manager) buildRulesetWith(host HostFirewall, all []VMFirewall) string {
 	b.WriteString("\t\ttype filter hook input priority filter; policy accept;\n")
 	b.WriteString("\t\tiifname \"lo\" accept\n")
 	b.WriteString("\t\tip saddr @jail_blacklist drop\n")
+	fmt.Fprintf(&b, "\t\tip saddr @jail_blacklist_web tcp dport %d drop\n", m.webPort)
 	for _, fw := range all {
 		for _, r := range fw.Rules {
 			if r.Disabled {

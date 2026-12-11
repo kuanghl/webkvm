@@ -22,32 +22,10 @@ func isLinuxBridge(name string) bool {
 	return err == nil
 }
 
-// virtualBridgePrefixes are the prefixes of bridges WebKVM treats as
-// virtual/NAT plumbing rather than PHYSICAL shared bridges: libvirt NAT
-// bridges (virbr0), container-daemon bridges (lxdbr0/lxcbr0) and Docker
-// bridges (docker0/br-*). The automatic/default choice requires a physical
-// bridge; an explicitly selected bridge may be a NAT one.
-var virtualBridgePrefixes = []string{"virbr", "lxdbr", "lxcbr", "incusbr", "docker", "br-"}
-
 // errNoPhysicalBridge is the fatal error when the host has no physical
 // Linux bridge. Mirrors compute.ErrNoPhysicalBridge (libvirt cannot import
 // compute without a cycle).
 var errNoPhysicalBridge = errors.New("no physical bridge found on host; please configure a Linux bridge (vmbr0 or br0) attached to your physical NIC")
-
-// isPhysicalBridge reports whether name is a Linux bridge AND is not one
-// of the virtual/NAT bridges above — i.e. a real, shared L2 bridge a
-// user wires to a physical NIC (vmbr0, br0, …).
-func isPhysicalBridge(name string) bool {
-	if !isLinuxBridge(name) {
-		return false
-	}
-	for _, p := range virtualBridgePrefixes {
-		if strings.HasPrefix(name, p) {
-			return false
-		}
-	}
-	return true
-}
 
 // IsManagedBridge reports whether the given Linux bridge name is the
 // host's primary/protected bridge. The API refuses to delete it (and
@@ -190,30 +168,6 @@ func isBondInterface(name string) bool {
 // isPhysicalOrBondInterface reports whether name is a physical NIC or a bonding interface.
 func isPhysicalOrBondInterface(name string) bool {
 	return isPhysicalInterface(name) || isBondInterface(name)
-}
-
-// listPhysicalInterfaces returns the names of the host's physical/
-// wireless NICs and bonding interfaces, sorted alphabetically, for use in error-message
-// hints. Mirrors the filtering in api.ListHostInterfaces; callers
-// that need richer per-interface detail (type, state, MAC, DHCP
-// status) should use that endpoint instead.
-func listPhysicalInterfaces() []string {
-	entries, err := os.ReadDir("/sys/class/net")
-	if err != nil {
-		return nil
-	}
-	out := []string{}
-	for _, e := range entries {
-		name := e.Name()
-		if name == "lo" || strings.HasPrefix(name, "vnet") || strings.HasPrefix(name, "virbr") {
-			continue
-		}
-		if isPhysicalOrBondInterface(name) {
-			out = append(out, name)
-		}
-	}
-	sort.Strings(out)
-	return out
 }
 
 // readBridgeSlaves lists the port names attached to a Linux bridge

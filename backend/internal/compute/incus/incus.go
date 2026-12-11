@@ -4,10 +4,13 @@ package incus
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -46,6 +49,14 @@ func DefaultSocketPath() string {
 }
 
 // IncusBackend is the compute.Backend adapter for the LXD daemon.
+// randomMAC returns a locally-administered unicast MAC for an imported copy.
+func randomMAC() string {
+	b := make([]byte, 6)
+	_, _ = rand.Read(b)
+	b[0] = (b[0] | 0x02) & 0xfe
+	return net.HardwareAddr(b).String()
+}
+
 type IncusBackend struct {
 	client incus.InstanceServer
 	// socketPath is the unix socket the client dials. Kept so the
@@ -55,6 +66,7 @@ type IncusBackend struct {
 	// allowedProfiles returns the profile names a non-admin may attach
 	// (setting incus.allowed_profiles). nil means only "default".
 	allowedProfiles func() []string
+	instanceAudit   *instanceAudit
 }
 
 // IncusBackendOption customizes the backend at construction time.
@@ -101,10 +113,14 @@ func NewIncusBackend(socketPath string, opts ...IncusBackendOption) (*IncusBacke
 	if socketPath == "" {
 		socketPath = DefaultSocketPath()
 	}
-	client, err := incus.ConnectIncusUnix(socketPath, &incus.ConnectionArgs{})
+	httpClient := &http.Client{Timeout: 5 * time.Second}
+	client, err := incus.ConnectIncusUnix(socketPath, &incus.ConnectionArgs{HTTPClient: httpClient})
 	if err != nil {
 		return nil, err
 	}
+	// The initial probe is bounded. Later requests include long-lived streams.
+	httpClient.Timeout = 0
+	blockSnapshotRedirects(httpClient)
 	return newIncusBackend(client, socketPath, opts...), nil
 }
 
@@ -114,7 +130,29 @@ func NewRemoteIncusBackend(ctx context.Context, endpoint string, credentials inc
 	if err != nil {
 		return nil, err
 	}
+	httpClient, err := client.GetHTTPClient()
+	if err != nil {
+		client.Disconnect()
+		return nil, err
+	}
+	blockSnapshotRedirects(httpClient)
 	return newIncusBackend(client, "", opts...), nil
+}
+
+// Incus forwards cluster snapshot requests server side. An HTTP redirect for
+// an individual snapshot must not change the resource used by the client.
+func blockSnapshotRedirects(client *http.Client) {
+	previous := client.CheckRedirect
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		initial := via[0]
+		if initial.Method == http.MethodGet || initial.Method == http.MethodDelete {
+			path := strings.Split(initial.URL.EscapedPath(), "/")
+			if len(path) == 6 && path[1] == "1.0" && path[2] == "instances" && path[4] == "snapshots" {
+				return errors.New("incus snapshot request redirected")
+			}
+		}
+		return previous(req, via)
+	}
 }
 
 func newIncusBackend(client incus.InstanceServer, socketPath string, opts ...IncusBackendOption) *IncusBackend {
@@ -463,6 +501,7 @@ func instanceToVM(i *api.Instance) models.VM {
 		Autostart:  i.Config["boot.autostart"] == "true",
 		Privileged: i.Config["security.privileged"] == "true",
 		Nesting:    i.Config["security.nesting"] == "true",
+		RawIDMap:   i.Config["raw.idmap"],
 		Profiles:   append([]string(nil), i.Profiles...),
 	}
 	if i.Type == string(api.InstanceTypeVM) {
@@ -499,11 +538,13 @@ func instanceToVM(i *api.Instance) models.VM {
 					Tag:      strings.TrimPrefix(name, "shared-"),
 					HostPath: dev["source"],
 					ReadOnly: dev["readonly"] == "true",
+					Shift:    isIncusTrue(dev["shift"]),
 				})
 			} else {
 				d := models.DiskInfo{
 					Device: "disk", Bus: "incus", Target: name, Name: name,
-					Source: dev["source"], Pool: dev["pool"], Type: "disk",
+					Source: dev["source"], Path: dev["path"], Pool: dev["pool"], Type: "disk",
+					Shift: isIncusTrue(dev["shift"]),
 				}
 				if sz := parseDiskGB(dev["size"]); sz > 0 {
 					d.SizeGB = sz
@@ -548,6 +589,13 @@ func instanceToVM(i *api.Instance) models.VM {
 					Name:    "PCI " + addr,
 				})
 			}
+		case "proxy":
+			vm.ProxyDevices = append(vm.ProxyDevices, models.ProxyDevice{
+				Name:    name,
+				Listen:  dev["listen"],
+				Connect: dev["connect"],
+				NAT:     isIncusTrue(dev["nat"]),
+			})
 		}
 	}
 	if t := i.Config[metaTagsKey]; t != "" {
@@ -571,6 +619,10 @@ func instanceToVM(i *api.Instance) models.VM {
 		vm.ProvisionMethod = "cloud-init"
 	}
 	return vm
+}
+
+func isIncusTrue(v string) bool {
+	return strings.EqualFold(v, "true") || v == "1" || strings.EqualFold(v, "yes") || strings.EqualFold(v, "on")
 }
 
 func lxdState(status string) models.VMState {

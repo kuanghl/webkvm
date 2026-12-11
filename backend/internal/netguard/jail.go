@@ -68,6 +68,14 @@ type BanSink interface {
 	RemoveJailBan(ip string) error
 }
 
+// WebBanSink is the optional scoped variant: a failed panel login only closes
+// the web port, while every other jail keeps the blanket drop. A sink that
+// does not implement it falls back to the CLI writer.
+type WebBanSink interface {
+	AddJailWebBan(ip string, ttl time.Duration) error
+	RemoveJailWebBan(ip string) error
+}
+
 // Jail manages active IP bans, multiple jail definitions, whitelist networks,
 // and enforces kernel space drops via nftables.
 type Jail struct {
@@ -92,6 +100,11 @@ type Jail struct {
 	// applyBan installs the kernel-space ban. It is a field so tests can
 	// assert that X-Forwarded-For addresses never reach nftables.
 	applyBan func(ip string, duration time.Duration)
+	// applyWebBan installs a ban that only closes the web port. A failed web
+	// login must not take SSH (and every other service) down with it; the SSH
+	// jail keeps the blanket drop for its own bans. Field for the same test
+	// reason as applyBan.
+	applyWebBan func(ip string, duration time.Duration)
 }
 
 // DefaultWhitelist only exempts loopback. RFC1918 ranges used to be exempt
@@ -156,6 +169,7 @@ func New(dataDir string, logger *slog.Logger) (*Jail, error) {
 		logger:   logger,
 	}
 	j.applyBan = j.installBan
+	j.applyWebBan = j.installWebBan
 
 	if dataDir != "" {
 		j.configPath = filepath.Join(dataDir, "jail.json")
@@ -332,10 +346,23 @@ func (j *Jail) saveBansLocked() error {
 // `ip webkvm` table on every Apply, which recreates jail_blacklist empty;
 // feeding this snapshot back in is what keeps active bans enforced.
 func (j *Jail) ActiveBans() []string {
+	return j.activeBans(false)
+}
+
+// ActiveWebBans is the web-scoped counterpart: these elements belong in
+// jail_blacklist_web, which only drops the panel port.
+func (j *Jail) ActiveWebBans() []string {
+	return j.activeBans(true)
+}
+
+func (j *Jail) activeBans(web bool) []string {
 	j.mu.RLock()
 	defer j.mu.RUnlock()
 	out := make([]string, 0, len(j.banned))
 	for ip, e := range j.banned {
+		if (e.Jail == "webkvm") != web {
+			continue
+		}
 		secs := int(time.Until(e.ExpiresAt).Seconds())
 		if secs <= 0 {
 			continue
@@ -373,7 +400,7 @@ func (j *Jail) ReapplyBans() int {
 	j.mu.RUnlock()
 
 	for _, e := range active {
-		j.applyBan(e.IP, time.Until(e.ExpiresAt))
+		j.applyBanFor(e.Jail, e.IP, time.Until(e.ExpiresAt))
 	}
 	return len(active)
 }
@@ -555,7 +582,7 @@ func (j *Jail) recordFailure(jailID, ipStr string, fromHeader bool, reason strin
 	}
 
 	if !fromHeader {
-		j.applyBan(cleanIP, banDuration)
+		j.applyBanFor(jailID, cleanIP, banDuration)
 	}
 	j.logger.Warn("ip_banned_bruteforce", "ip", cleanIP, "jail", jailID, "attempts", len(valid), "duration", banDuration)
 
@@ -908,7 +935,26 @@ func (j *Jail) Janitor(ctx context.Context) {
 	}
 }
 
+// applyBanFor routes the ban to the set that matches what the jail protects:
+// the web jail only closes the web port, every other jail keeps the blanket
+// drop. Nil-safe so tests that only stub applyBan keep working.
+func (j *Jail) applyBanFor(jailID, ip string, duration time.Duration) {
+	if jailID == "webkvm" && j.applyWebBan != nil {
+		j.applyWebBan(ip, duration)
+		return
+	}
+	j.applyBan(ip, duration)
+}
+
 func (j *Jail) applyNftBan(ip string, duration time.Duration) {
+	j.addToNftSet("jail_blacklist", ip, duration)
+}
+
+func (j *Jail) applyNftWebBan(ip string, duration time.Duration) {
+	j.addToNftSet("jail_blacklist_web", ip, duration)
+}
+
+func (j *Jail) addToNftSet(set, ip string, duration time.Duration) {
 	parsed := net.ParseIP(ip)
 	if parsed == nil || parsed.To4() == nil {
 		return // table ip webkvm is IPv4 only
@@ -921,34 +967,70 @@ func (j *Jail) applyNftBan(ip string, duration time.Duration) {
 	// the first failed login). Create them best-effort; both commands are
 	// no-ops/ignored when they already exist.
 	_, _ = runHost("nft", "add", "table", "ip", "webkvm")
-	_, _ = runHost("nft", "add", "set", "ip", "webkvm", "jail_blacklist",
+	_, _ = runHost("nft", "add", "set", "ip", "webkvm", set,
 		"{ type ipv4_addr; flags timeout; }")
 	// Best-effort insertion into nftables set if nft is present
-	_, _ = runHost("nft", "add", "element", "ip", "webkvm", "jail_blacklist", fmt.Sprintf("{ %s timeout %ds }", parsed.String(), secs))
+	_, _ = runHost("nft", "add", "element", "ip", "webkvm", set, fmt.Sprintf("{ %s timeout %ds }", parsed.String(), secs))
 }
 
 // installBan is the applyBan implementation: the firewall's sink when wired,
 // otherwise the local nft CLI (tests / standalone builds).
 func (j *Jail) installBan(ip string, duration time.Duration) {
+	j.installBanTo(false, ip, duration)
+}
+
+// installWebBan only closes the panel port, never SSH or libvirt/Incus.
+func (j *Jail) installWebBan(ip string, duration time.Duration) {
+	j.installBanTo(true, ip, duration)
+}
+
+func (j *Jail) installBanTo(web bool, ip string, duration time.Duration) {
 	j.mu.RLock()
 	sink := j.sink
 	j.mu.RUnlock()
 	if sink != nil {
-		if err := sink.AddJailBan(ip, duration); err == nil {
-			return
+		var err error
+		if web {
+			if ws, ok := sink.(WebBanSink); ok {
+				err = ws.AddJailWebBan(ip, duration)
+			} else {
+				err = sink.AddJailBan(ip, duration)
+			}
 		} else {
-			j.logger.Warn("jail_ban_sink_failed", "ip", ip, "err", err)
+			err = sink.AddJailBan(ip, duration)
 		}
+		if err == nil {
+			return
+		}
+		j.logger.Warn("jail_ban_sink_failed", "ip", ip, "web", web, "err", err)
 	}
-	j.applyNftBan(ip, duration)
+	if web {
+		j.applyNftWebBan(ip, duration)
+	} else {
+		j.applyNftBan(ip, duration)
+	}
 }
 
 // liftBan removes the kernel ban through the owner of the table, falling back
-// to the local CLI writer when no sink is wired.
+// to the local CLI writer when no sink is wired. An IP may sit in either set
+// (web jail or blanket), so both are cleared.
 func (j *Jail) liftBan(ip string) error {
 	j.mu.RLock()
 	sink := j.sink
 	j.mu.RUnlock()
+	webCleared := false
+	if sink != nil {
+		if ws, ok := sink.(WebBanSink); ok {
+			if err := ws.RemoveJailWebBan(ip); err == nil {
+				webCleared = true
+			} else {
+				j.logger.Warn("jail_unban_sink_failed", "ip", ip, "web", true, "err", err)
+			}
+		}
+	}
+	if !webCleared {
+		_ = j.removeNftSet("jail_blacklist_web", ip)
+	}
 	if sink != nil {
 		if err := sink.RemoveJailBan(ip); err == nil {
 			return nil
@@ -960,11 +1042,15 @@ func (j *Jail) liftBan(ip string) error {
 }
 
 func (j *Jail) removeNftBan(ip string) error {
+	return j.removeNftSet("jail_blacklist", ip)
+}
+
+func (j *Jail) removeNftSet(set, ip string) error {
 	parsed := net.ParseIP(ip)
 	if parsed == nil || parsed.To4() == nil {
 		return errors.New("invalid or unsupported IP address (must be IPv4)")
 	}
 	// Best-effort removal from nftables set; set element may have already expired in kernel
-	_, _ = runHost("nft", "delete", "element", "ip", "webkvm", "jail_blacklist", fmt.Sprintf("{ %s }", parsed.String()))
+	_, _ = runHost("nft", "delete", "element", "ip", "webkvm", set, fmt.Sprintf("{ %s }", parsed.String()))
 	return nil
 }

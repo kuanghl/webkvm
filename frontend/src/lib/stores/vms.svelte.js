@@ -54,7 +54,7 @@ function wire() {
   // The hub never replays what the socket missed; the (re)open is the resync
   // point for every view that builds state from it.
   events.onOpen(() => {
-    if (loaded) void load({ force: true });
+    if (loaded) void fleet.load({ force: true });
   });
 }
 

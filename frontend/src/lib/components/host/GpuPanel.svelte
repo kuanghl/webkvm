@@ -31,13 +31,14 @@
       </span>
     {/if}
     <span class="text-muted-foreground">
-      {gpu?.gpus?.length || 0} {t('host.gpus')}
+      {gpu?.gpus?.length || 0}
+      {t('host.gpus')}
     </span>
   </div>
 
   <!-- GPU Devices -->
   <div class="space-y-3">
-    {#each gpu?.gpus || [] as device}
+    {#each gpu?.gpus || [] as device, i (device.index ?? i)}
       <div class="border border-border rounded-lg p-3">
         <!-- Device Header -->
         <div class="flex items-center justify-between mb-3">
@@ -62,7 +63,9 @@
           <div class="mb-2">
             <div class="flex items-baseline justify-between mb-1">
               <span class="text-xs text-muted-foreground">GPU</span>
-              <span class="text-xs font-mono tnum">{device.utilization_gpu_percent.toFixed(1)}%</span>
+              <span class="text-xs font-mono tnum"
+                >{device.utilization_gpu_percent.toFixed(1)}%</span
+              >
             </div>
             <div class="h-2 bg-muted rounded-full overflow-hidden">
               <div
@@ -78,22 +81,36 @@
           <div class="flex items-baseline justify-between mb-1">
             <span class="text-xs text-muted-foreground">{t('host.memory')}</span>
             <span class="text-xs font-mono tnum">
-              {formatBytes((device.memory_used_mb || 0) * 1024 * 1024)} / {formatBytes((device.memory_total_mb || 0) * 1024 * 1024)}
+              {formatBytes((device.memory_used_mb || 0) * 1024 * 1024)} / {formatBytes(
+                (device.memory_total_mb || 0) * 1024 * 1024
+              )}
             </span>
           </div>
           <div class="h-2 bg-muted rounded-full overflow-hidden">
             <div
-              class="h-full transition-all {getUsageColor(device.memory_total_mb > 0 ? (device.memory_used_mb / device.memory_total_mb) * 100 : 0)}"
-              style="width: {Math.min(100, device.memory_total_mb > 0 ? (device.memory_used_mb / device.memory_total_mb) * 100 : 0)}%"
+              class="h-full transition-all {getUsageColor(
+                device.memory_total_mb > 0
+                  ? (device.memory_used_mb / device.memory_total_mb) * 100
+                  : 0
+              )}"
+              style="width: {Math.min(
+                100,
+                device.memory_total_mb > 0
+                  ? (device.memory_used_mb / device.memory_total_mb) * 100
+                  : 0
+              )}%"
             ></div>
           </div>
         </div>
 
         <!-- Power & Fan -->
-        <div class="flex items-center gap-4 text-xs text-muted-foreground pt-2 border-t border-border">
+        <div
+          class="flex items-center gap-4 text-xs text-muted-foreground pt-2 border-t border-border"
+        >
           {#if device.power_draw_w != null}
             <span>
-              ⚡ {device.power_draw_w?.toFixed(0) || '0'}W / {device.power_limit_w?.toFixed(0) || '?'}W
+              ⚡ {device.power_draw_w?.toFixed(0) || '0'}W / {device.power_limit_w?.toFixed(0) ||
+                '?'}W
             </span>
           {/if}
           {#if device.fan_speed_percent != null}
@@ -124,14 +141,16 @@
             </tr>
           </thead>
           <tbody class="font-mono">
-            {#each gpu.processes as proc}
+            {#each gpu.processes as proc, i (proc.pid ?? i)}
               <tr class="border-b border-border/50">
                 <td class="py-1.5 pr-4">{proc.pid}</td>
                 <td class="py-1.5 pr-4 truncate max-w-[150px]" title={proc.name}>{proc.name}</td>
                 <td class="py-1.5 pr-4 text-right tnum">
                   [{proc.gpu_index}]
                 </td>
-                <td class="py-1.5 text-right tnum">{formatBytes((proc.used_memory_mb || 0) * 1024 * 1024)}</td>
+                <td class="py-1.5 text-right tnum"
+                  >{formatBytes((proc.used_memory_mb || 0) * 1024 * 1024)}</td
+                >
               </tr>
             {/each}
           </tbody>

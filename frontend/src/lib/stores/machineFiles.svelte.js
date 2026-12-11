@@ -16,6 +16,7 @@ import { Pane } from '$lib/components/machine/files/paneModel.svelte.js';
 const MAX_WORKSPACES = 8;
 
 /** @type {Map<string, Workspace>} */
+// eslint-disable-next-line svelte/prefer-svelte-reactivity -- plain cache, mutated outside render
 const workspaces = new Map();
 
 /**

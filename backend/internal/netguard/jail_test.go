@@ -18,6 +18,7 @@ func TestJail_Allowlist(t *testing.T) {
 	}
 	// Never touch the real nftables table from a unit test.
 	j.applyBan = func(string, time.Duration) {}
+	j.applyWebBan = func(string, time.Duration) {}
 
 	// Localhost should never be banned
 	for i := 0; i < 10; i++ {
@@ -68,6 +69,7 @@ func TestJail_Allowlist(t *testing.T) {
 func TestJail_BanAndUnban(t *testing.T) {
 	j := NewJail(3, 1*time.Minute, 5*time.Minute, nil)
 	j.applyBan = func(string, time.Duration) {}
+	j.applyWebBan = func(string, time.Duration) {}
 
 	attackerIP := "198.51.100.42"
 
@@ -114,6 +116,7 @@ func TestJail_ManualBan(t *testing.T) {
 		t.Fatal(err)
 	}
 	j.applyBan = func(string, time.Duration) {}
+	j.applyWebBan = func(string, time.Duration) {}
 
 	// Reject banning loopback, the only system-exempt network now.
 	err = j.ManualBan("127.0.0.1", "manual test", "manual", time.Hour)
@@ -153,6 +156,7 @@ func TestJail_SSHAndCustomJails(t *testing.T) {
 		t.Fatal(err)
 	}
 	j.applyBan = func(string, time.Duration) {}
+	j.applyWebBan = func(string, time.Duration) {}
 
 	// 1. SSH Jail
 	sshAttacker := "198.51.100.77"
@@ -247,6 +251,7 @@ func TestRecordFailureFromContainerIPCounts(t *testing.T) {
 		t.Fatal(err)
 	}
 	j.applyBan = func(string, time.Duration) {}
+	j.applyWebBan = func(string, time.Duration) {}
 	j.cfg.WebKVMJail.MaxAttempts = 3
 	for i := 0; i < 2; i++ {
 		if j.RecordFailure("10.68.108.5", "test") {
@@ -287,6 +292,7 @@ func TestJailBansPersistAcrossRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	j.applyBan = func(string, time.Duration) {}
+	j.applyWebBan = func(string, time.Duration) {}
 	if err := j.ManualBan("198.51.100.7", "persist test", "manual", time.Hour); err != nil {
 		t.Fatal(err)
 	}
@@ -344,6 +350,7 @@ func TestJailUnbanClearsPersistedBan(t *testing.T) {
 		t.Fatal(err)
 	}
 	j.applyBan = func(string, time.Duration) {}
+	j.applyWebBan = func(string, time.Duration) {}
 	if err := j.ManualBan("198.51.100.9", "unban test", "manual", time.Hour); err != nil {
 		t.Fatal(err)
 	}
@@ -399,6 +406,7 @@ func TestJailBanRecordIsPersisted(t *testing.T) {
 		t.Fatal(err)
 	}
 	j.applyBan = func(string, time.Duration) {}
+	j.applyWebBan = func(string, time.Duration) {}
 	j.cfg.WebKVMJail.MaxAttempts = 2
 	j.cfg.WebKVMJail.WindowSec = 300
 	j.cfg.WebKVMJail.BanDuration = 600
@@ -442,5 +450,31 @@ func TestActiveBansRendersRemainingTTL(t *testing.T) {
 		if strings.HasPrefix(e, "192.0.2.99") {
 			t.Fatalf("expired ban must not be rendered: %v", got)
 		}
+	}
+}
+
+// A failed web login must not ban the IP host-wide: it goes to the web set,
+// which only closes the panel port. The SSH jail keeps the blanket drop.
+func TestJail_WebBanIsScopedToTheWebSet(t *testing.T) {
+	j, err := New(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var blanket, web int
+	j.applyBan = func(string, time.Duration) { blanket++ }
+	j.applyWebBan = func(string, time.Duration) { web++ }
+
+	for i := 0; i < 5; i++ {
+		j.RecordFailure("198.51.100.10", "bad password")
+	}
+	if web != 1 || blanket != 0 {
+		t.Fatalf("web jail: web=%d blanket=%d, want web=1 blanket=0", web, blanket)
+	}
+
+	for i := 0; i < 5; i++ {
+		j.RecordSSHFailure("198.51.100.11", "bad key")
+	}
+	if blanket != 1 || web != 1 {
+		t.Fatalf("ssh jail: web=%d blanket=%d, want web=1 blanket=1", web, blanket)
 	}
 }

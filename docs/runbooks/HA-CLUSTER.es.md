@@ -718,17 +718,204 @@ fence reales (kernel panic), el agente OCF de Incus, HA por carga vía API
 del producto (10/10), SSH gestionado con rotación/test/rollback, edición
 remota de VMs y consola noVNC con navegador real.
 
-No probado en vivo:
+### 10.1 Resultados de lab de la Fase 0 (v0.1.14-fix02, 2026-11-26)
 
-- Ruta dnf de Fedora/derivadas de RHEL (y DNF5 en Fedora 44), ruta de
-  instalación en Arch (solo se ejecutó `check`), Debian 13.
-- El asistente de clúster de extremo a extremo y `pcs stonith sbd enable`.
+Tres VMs Ubuntu 24.04 en Proxmox VE 9.3.1 (`qm`), VMIDs 101/303/117,
+WebKVM `v0.1.14-fix02`. Fencing: SBD solo por watchdog (`SBD_DEVICE=""`),
+`i6300esb,action=reset` en cada VM — sin `fence_pve` y sin dispositivo de
+bloques compartido. Evidencia completa: `/tmp/opencode/phase0-evidence.md`.
+
+| Prueba | Resultado | Evidencia |
+|---|---|---|
+| 0.1 Formación con asistente (×2) | **PASS** | El asistente de la API formó dos veces el clúster de 3 nodos `webkvm-ha`; logs en `/tmp/opencode/stage2-pass{1,2}-*.log`; el clúster anterior de 17 recursos se destruyó intencionadamente en la prueba |
+| 0.2 Fence real (partición de red) | **PASS** | Regla nft descartó UDP 5405 en el nodo 117; disparó el watchdog `i6300esb`; historial de fencing de `pcs`: `reboot of node3 successful, completed='2026-11-26 22:47:19Z'`; uptime del nodo `up 3 min` tras el fence |
+| 0.3 Sin split-brain | **PASS** | Un único propietario de `phase0-vip` en todo momento; eventos de fencing en serie; DRBD parado (seguro) |
+| 0.4 Migración A→B→A | **PASS** | `phase0-vip` movida dev→ubuntu→dev; confirmado por el estado del clúster al finalizar |
+| 0.5 Hard-kill | **PASS** | `qm stop 101` desde el host PVE; `qm status 101: stopped`; Pacemaker hizo fence del nodo ausente; VIP retenida en `node1`; quórum 2/3 todo el rato |
+| 0.6 Partición de red | **PASS** | Igual que 0.2; regla nft 5405/drop eliminada automáticamente tras 120 s (confirmado limpio al re-comprobar) |
+| 0.7 Reincorporación y convergencia | **PASS** | `qm start 101`; 3/3 en línea en <70 s; sin acciones fallidas; `phase0-vip Started node1` |
+
+**Limitaciones de esta ejecución en lab**:
+- SBD solo por watchdog: `pcs stonith fence NODO` sobre un nodo sano no lo
+  reinicia. La partición de red (0.6) es el único disparador fiable. Con
+  `fence_pve` o un agente BMC obtienes un apagado real y puedes usar el botón
+  "Probar el fencing" de la UI.
+- `qm snapshot` no está disponible en discos `.raw` en almacenamiento `dir`. La
+  puerta de recuperación usó `vzdump` en su lugar (backups de 7.8 G / 7.5 G /
+  6.1 G en `/var/lib/vz/dump/`).
+- Los recursos DRBD (`webkvm_data`, `kvm_data`, `ha_test_01`) están **parados**
+  después de que la prueba de formación del asistente destruyera la
+  configuración del clúster anterior. Los datos están en disco y en vzdump.
+  Reconstruirlos es decisión del usuario; no intentes arrancarlos de nuevo.
+- La prueba de formación se hizo contra la API de WebKVM, no desde el asistente
+  de la UI (navegador). El camino de código del asistente es el mismo; la UI en
+  sí no se probó a golpe de clic.
+- Sin `qm snapshot` en discos raw — solo existen backups vzdump como puerta de
+  recuperación.
+- Solo entorno de lab: no son watchdogs hardware reales ni red de producción.
+
+### 10.2 Resultados de lab de la Fase 1 (API `pcs host auth` + join de nodo, 2026-11-27)
+
+Los tres nodos corrieron sobre una **red NAT creada a propósito para la prueba**
+(`10.0.0.0/24`, puerta de enlace `10.0.0.1` en el host PVE), aislada de la LAN de
+casa y con direccionamiento propio; la validación pasó sobre ella. Las
+direcciones que aparecen debajo son esa red de prueba, no la topología de
+producción.
+
+Mismo lab de 3 VMs Ubuntu 24.04 (`node1`, `node2`,
+`node3`, `pcs 0.12.1`, `corosync 3.1.9`, `pacemaker 3.0.1`), con
+`auto_tie_breaker=1` activado en `corosync.conf` (necesario para SBD al reducir
+de 3 a 2 nodos) y entradas ring0 en `/etc/hosts` (`10.0.0.10`–`.12`) para
+coherencia DNS. Evidencia completa: `/tmp/opencode/phase1-evidence.md`.
+
+| Prueba | Resultado | Evidencia |
+|---|---|---|
+| API `POST /api/modules/ha/cluster/auth` | **PASS** | `pcs host auth -u hacluster` vía `OSCommandRunner.RunPTY` (espera `Password:`, desactiva `ECHO` del PTY) autenticó los 3 hosts (`HTTP 200`); `0` filtraciones de credenciales en `journalctl`, `audit.log` y `pcsd.log` en los 3 nodos |
+| API `POST /api/modules/ha/cluster/nodes` (join del 3.er nodo) | **PASS** | Tras retirar `node3` de forma ordenada (`2/2` en línea), el job de API `job_1795813824044844956` superó los 8 preflights bloqueantes (incl. sonda `/remote/check_host` y backup de CIB/corosync), ejecutó `pcs cluster node add node3 addr=10.0.0.12 --start --enable` y convergió a `3/3` en línea con quórum |
+| Cero reinicios de recursos durante el join | **PASS** | `phase0-vip` permaneció `Started node1` con `last-rc-change="Fri Nov 27 20:52:55 2026"` (`call="6"`) sin cambios en el paso 7 (remove), paso 8 (join) y paso 9 (reintento); cero acciones fallidas |
+| Reintento idempotente (`POST .../nodes`) | **PASS** | La misma `idempotency_key` devolvió el `job_1795813824044844956` existente; repetir la llamada sin clave lanzó `job_1795813846503607441` (`idempotent: true`, todos los pasos omitidos, sin entrada duplicada en `corosync.conf`, sin reinicio de recursos) |
+
+**Limitaciones de esta ejecución de la Fase 1**:
+- `POST /api/modules/ha/cluster/auth` y `POST /api/modules/ha/cluster/nodes` se
+  ejecutaron contra la API HTTP de WebKVM; el formulario UI `ClusterNodeJoin` se
+  verificó con tests Vitest/DOM (`clusterJoin.dom.test.js`) pero no a golpe de
+  clic en un navegador.
+- Solo se probó en vivo añadir un único nodo en Ubuntu 24.04 (`pcs 0.12.1`); la
+  retirada ordenada de un nodo por UI/API corresponde a la Fase 3a.
+
+### 10.3 Resultados de lab de la Fase 2 (máquina de estados del clúster derivada del servidor, 2026-11-28)
+
+Mismo lab de 3 VMs Ubuntu 24.04 (`node1` `.10`, `node2` `.11`,
+`node3` `.12`) con el binario de Fase 2 desplegado en `.10`
+(`webkvm 0.1.14-fix02-1-gafa6fd7`, compilado `2026-11-28T03:17:18Z`, copia en
+`/usr/local/bin/webkvm.pre-phase2.bak`). Evidencia completa:
+`/tmp/opencode/phase2-evidence.md`.
+
+| Prueba | Resultado | Evidencia |
+|---|---|---|
+| Estado `formed` en vivo (`GET /api/modules/ha/cluster/status`) | **PASS** | `cluster_state.state="formed"`, `nodes_online=3/3`, `quorum=true`, `allowed_actions=["auth_hosts","join_node","remove_node","standby_node","fence_test","view_diagnostics"]` |
+| Estado `degraded` en vivo + recuperación (`systemctl stop/start pacemaker` en `.12`) | **PASS** | `cluster_state.state="degraded"`, `reasons=[{"code":"node_offline","text":"offline cluster node(s): node3"}]`, `allowed_actions=["view_diagnostics"]`; `POST /api/modules/ha/cluster/nodes` rechazado con `409 action_not_allowed`; recuperación limpia a `formed` (`3/3` en línea, `phase0-vip Started node1`) tras arrancar |
+| Estado `unknown` fail-closed (`pcs` inalcanzable vía costura inyectable `CommandRunner`) | **PASS** | `cluster_state.state="unknown"`, `reasons=[{"code":"pcs_unreachable"}]`, `allowed_actions=["view_diagnostics"]`; mutaciones (`setup`, `auth`, `nodes`, `fencing/test`, `standby`) rechazadas con `409 action_not_allowed` (nota: parar solo `pcsd` en `.10` deja operativos `pcs status xml` / `crm_mon` locales, por lo que `cluster_state` sigue en `formed`) |
+| Suites unitarias/API de backend y vet | **PASS** | `go test -short ./internal/ha/... ./internal/api/... ./internal/sysutil/...` y `go vet` en verde (incl. `TestFencingRefusedWithoutQuorumOrThreeNodes` y `TestClusterStateStatusAndEnforcement`) |
+| Cableado UI frontend, i18n y tests DOM | **PASS** | `ClusterStateBadge.svelte` conectado en `ClusterModuleCard`, `ClusterWizard`, `ClusterNodeJoin`, `HaNodeOps`; `check-i18n.sh` (`en=es=ca=5436`), `check-undefined-components.sh`, `npm test` (40/40, 394 tests), `npm run test:dom` (44/44, 382 tests incl. `clusterStateLifecycle.dom.test.js` 6/6) |
+
+**Limitaciones de esta ejecución de la Fase 2**:
+- No se realizó recorrido con clics en un navegador real; el bloqueo por estado
+  de `ClusterModuleCard`, `ClusterWizard`, `ClusterNodeJoin` y `HaNodeOps` se
+  verificó mediante tests happy-dom de Vitest (`clusterStateLifecycle.dom.test.js`).
+- El botón `remove_node` en `ClusterWizard` está condicionado por
+  `allowed_actions` y en ese punto mostraba la guía CLI previa a Fase 3a
+  (`pcs cluster node remove`); la retirada automatizada desde la web
+  corresponde a la Fase 3a.
+- El binario de la Fase 2 se desplegó solo en `.10` (`.11` y `.12` sin tocar).
+
+### 10.4 Resultados de lab de la Fase 3a (retirada ordenada de nodo por API/UI, 2026-11-28)
+
+Mismo lab de 3 VMs Ubuntu 24.04 (`node1` `.10`, `node2` `.11`,
+`node3` `.12`) con el binario de Fase 3a desplegado en `.10` y
+`.11` (`webkvm 0.1.14-fix02-1-gafa6fd7`, compilado `2026-11-28T06:50:19Z`,
+copias en `/usr/local/bin/webkvm.pre-phase3a.bak`; `.12` sin tocar). Evidencia
+completa: `/tmp/opencode/phase3a-evidence.md`.
+
+| Prueba | Resultado | Evidencia |
+|---|---|---|
+| Suites unitarias/API herméticas de backend y vet | **PASS** | `go test -short ./internal/ha/... ./internal/api/...` y `go vet` en verde (incl. `TestRemoveClusterNode_*`, `TestRemoveHAClusterNodeEndpoint_*` y `TestRouter_HAMutationRoutes_RefuseProxmoxManaged`) |
+| UI frontend, i18n y tests DOM | **PASS** | `ClusterNodeRemove.svelte` + `clusterRemove.js` conectados en `ClusterWizard.svelte`; `check-i18n.sh` (`en=es=ca=5490`), `check-undefined-components.sh`, `npm test` (41/41, 397 tests), `npm run test:dom` (45/45, 387 tests incl. `clusterRemove.dom.test.js` 5/5) |
+| `DELETE /api/modules/ha/cluster/nodes/node3` en vivo: confirmación y preflight DRBD fail-closed en `.10` | **PASS** | El `GET /api/modules/ha/cluster/status` previo confirmó `formed` (`3/3` en línea, `remove_node` permitido); `confirm` erróneo rechazado con `400 confirmation_required`; `confirm` exacto lanzó `job_1795848674912621234`, pasó `preflight_node_online` y `preflight_no_workloads` y rechazó en `preflight_drbd_redundancy` (`storage_redundancy_risk`: retirar `node3` dejaría solo 1 réplica `UpToDate` superviviente para `linstor_db`, requiere `>=2`) con cero mutaciones en el clúster; `3/3` en línea y `phase0-vip` intacta (`last-rc-change="Fri Nov 27 20:52:55 2026"`, `call="6"`) |
+| `DELETE /api/modules/ha/cluster/nodes/node1` en vivo vía API HTTPS de `.11` | **PASS** | Tras `pcs resource move phase0-vip node2` (`last-rc-change="Sat Nov 28 06:54:52 2026"`, `call="6"`), `.10` y `.11` informaron `formed` (`3/3` en línea) y `.10` no alojaba cargas activas ni riesgo para réplicas DRBD supervivientes (`linstor_db` con 2 `UpToDate` en `.11`+`.12`); `DELETE .../nodes/node1` lanzó `job_1795848947478114203`, superó los 8 pasos (incl. backup `/opt/webkvm/ha-backups/pre-remove-node1-20261128T065548.759Z`, `pcs cluster node remove node1`, sonda de nodo limpio), dejó `2/2` en línea (`node2`, `node3`) con quórum, `.10` limpio (`/etc/corosync/corosync.conf` ausente, CIB vacío, `pacemaker`/`corosync`/`sbd` inactivos) y `phase0-vip` intacta (`last-rc-change="Sat Nov 28 06:54:52 2026"`) |
+| Reintento idempotente (`DELETE .../nodes/node1`) | **PASS** | Repetir `DELETE` con `"idempotency_key":"phase3a-e2e-node1"` devolvió `HTTP 202` con el `job_1795848947478114203` existente (`status: "done"`), cero jobs nuevos y cero efectos secundarios (`2/2` en línea, VIP sin cambios) |
+| Reincorporación de ida y vuelta (`POST .../auth` + `POST .../nodes` para `node1` vía `.11`) | **PASS** | `POST /api/modules/ha/cluster/auth` (`HTTP 200`) + `POST /api/modules/ha/cluster/nodes` (`job_1795849059661319418`) superaron los 11 pasos (backup `/opt/webkvm/ha-backups/pre-join-node1-20261128T065742.625Z`, `pcs cluster node add node1 addr=10.0.0.10 --start --enable`), convergieron a `3/3` en línea (`formed`), `phase0-vip` intacta (`last-rc-change="Sat Nov 28 06:54:52 2026"`), `0` filtraciones de credenciales en los 3 nodos |
+
+**Notas y limitaciones restantes**:
+- El intento previo de retirada dirigido a `node3` desde `.10` fue
+  **rechazado en `preflight_drbd_redundancy`** (`storage_redundancy_risk`) porque
+  en `.10`, `linstor_db` (`drbdsetup status --verbose`) mostraba `node1`
+  `UpToDate` con `.11` y `.12` `Connecting`/`DUnknown` (`1` réplica `UpToDate`
+  superviviente < `2`), mientras LINSTOR (`10.0.0.30:3370`) también informaba
+  `node1` `OFFLINE`/`EVICTED`, `linstor_db` e
+  `incus-volume-26439be54d4d4485b77c2eaa9dbb0417` con solo 2 réplicas (`.11` +
+  `.12`), y `ha_test_01` con su última réplica `UpToDate` en `.12`. Según las
+  restricciones operativas, nunca se alteró ni se omitió la replicación
+  DRBD/LINSTOR; cambiar el objetivo a `node1` (`.10`, cero réplicas
+  DRBD/LINSTOR) vía `.11` permitió completar la prueba E2E de forma segura sin
+  alterar DRBD.
+- No se realizó recorrido con clics en un navegador real (`ClusterNodeRemove`
+  verificado mediante tests happy-dom de Vitest).
+
+### 10.5 Revalidación v0.1.15-fix01 (2026-12-02)
+
+Mismo lab de 3 VMs Ubuntu 24.04 (`node1` `.10` HTTP, `node2` `.11`
+HTTPS, `node3` `.12` HTTPS) tras reactivar `webkvm` en `.11`/`.12`
+y desplegar el tag `v0.1.15-fix01` (`sha256: 00efd0117b749f756197fd63dcb420cfa736b9174291c37e65d89c3235d9e1c1`)
+en los 3 nodos (`3/3` Online, con quórum, `phase0-vip` en `.11`). Evidencia
+completa: `/tmp/opencode/lab-v0115-validation.md`.
+
+| Prueba | Resultado | Evidencia |
+|---|---|---|
+| La VIP sirve la UI (`10.0.0.250:8080`) | **PASS** | Desde `.10`: `curl -kfsS https://10.0.0.250:8080/` devolvió `HTTP/2 200` (`2109` B, `<title>WebKVM</title>`) y `GET /api/health` devolvió `HTTP 200` con `"status":"ok","libvirt":"ok","version":"0.1.15-fix01"` |
+| Join real con pinning TLS (`POST .../cluster/auth` + `POST .../cluster/nodes`) | **FAIL** | Bloqueado en Ubuntu 24.04 (`pcs 0.12.1`): `/var/lib/pcsd/known-hosts` en los 3 nodos solo contiene `dest_list` y `token` (sin `ssl_cert`, confirmado en `pcs/common/host.py`), por lo que `pinnedPCSDClient` falla cerrado en sondas reales a `pcsd` (`"pcsd TLS certificate is not pinned in known-hosts; re-run pcs host auth"`). Tampoco había credenciales `hacluster` y se evitó el ciclo remove+join para no dejar `node1` fuera del clúster al fallar `verifyTargetCannotRejoin` / el re-join por ausencia de `ssl_cert` |
+| Join + remove concurrentes (`POST .../nodes` + `DELETE .../nodes/{name}`) | **PASS** | Lanzados en paralelo en `.10`: `POST .../nodes` (`node3`, no-op idempotente) devolvió `HTTP 202` en `1567.7 ms` (`job_1796226699700875221`); el `DELETE .../nodes/node3` concurrente devolvió `HTTP 409 cluster_operation_busy` en `1588.3 ms` sin cuelgue; `GET /api/jobs/job_1796226699700875221` respondió en `1.3 ms` |
+| Disable del módulo HA con job en curso y en reposo (`PUT /api/modules/ha/disable` y `PUT /api/settings`) | **PASS** | Con `DELETE` `job_1796226719099299820` en ejecución (abortado de forma segura en `preflight_drbd_redundancy` por `storage_redundancy_risk`), tanto `PUT /api/modules/ha/disable` como `PUT /api/settings` con `acknowledgePacemakerRunning:true` devolvieron `HTTP 409 cluster_operation_busy` (`0.8 ms` / `1.1 ms`). En reposo: `{}` devolvió `409 PACEMAKER_RUNNING` (`12.6 ms`); con ack devolvió `200 {"enabled":false}` (`9.1 ms`) manteniendo activos `corosync`/`pacemaker`/`pcsd`/`sbd`; reactivado con `POST /api/modules/ha/enable` (`200`, `6.2 ms`) |
+| Reintento idempotente (`POST .../cluster/nodes` con la misma `idempotency_key`) | **PASS** | `POST .../nodes` (`idempotency_key:"reval-v0115-idem-1"`) devolvió `HTTP 202` (`job_1796226675076331217`, finalizado `done`, `idempotent:true`); repetir la misma petición tras finalizar devolvió `HTTP 202` (`1448.8 ms`) con el mismo `job_id` (mientras seguía en vuelo, `AddHAClusterNode` devolvió `409 action_not_allowed` `join_job_running` porque `enforceAllowedAction` se ejecuta antes de comprobar `joinIdem`) |
+
+**Limitaciones de esta ejecución de `v0.1.15-fix01`**: el join/remove real con pinning TLS no puede pasar en `pcs 0.12.1` porque `pcs` no escribe `ssl_cert` en `/var/lib/pcsd/known-hosts` (y no se disponía de la contraseña de `hacluster`), y no se realizó recorrido con clics en navegador.
+
+### 10.6 Revalidación v0.1.16 — almacén de pins de pcsd (2026-12-02)
+
+Mismo laboratorio de 3 VM Ubuntu 24.04, build local `0.1.16-rc1` (commit
+`20257ef` + el almacén de pins) desplegado en los tres nodos con copia del
+binario en `.pre-v0116-rc1`. Evidencia: `/tmp/opencode/lab-v0115-validation.md`
+y los logs de los jobs citados.
+
+| Prueba | Resultado | Evidencia |
+|---|---|---|
+| El borrado de nodo sigue funcionando con `pcs 0.12.1` | **PASA** | Desde `.11`: `DELETE /api/modules/ha/cluster/nodes/node1` con `confirm` lanzó `job_1796247063039263563`; el estado pasó de `formed` 3/3 a **2/2** con quórum, y `node1` quedó sin `corosync.conf`, con CIB vacío y `pacemaker`/`corosync`/`sbd` inactivos |
+| Alta real con el certificado de pcsd fijado | **PASA** | `POST /api/modules/ha/cluster/nodes` (`node1`, `address=10.0.0.10`) lanzó `job_1796247194032700232`, terminó `done` al 100 % y el clúster volvió a **3/3** con quórum. `/opt/webkvm/pcsd-pins.json` (modo `0600`) contiene ya `node1=a1b2c3d4…`, aprendido en el primer sondeo porque el host ya estaba confiado en `known-hosts` |
+| El preflight de coherencia DNS rechaza un nombre envenenado | **PASA** | El primer intento falló en `preflight_dns` con `explicit address 10.0.0.10 does not match forward DNS for node1 (203.0.113.5, 2001:db8::5, …)`: el dominio de búsqueda del lab (`example.com`) tiene ahora un registro público `node1`, así que el nombre corto resuelve a Internet. El preflight paró antes de cualquier mutación |
+
+**Segunda pasada con el binario final `0.1.16-rc2`** (mismo lab, mismo día):
+
+- `GET /cluster/status` devuelve ya `pcsd_pins` por nodo; en `.11` reportó
+  `node1: true` (aprendido antes) y `false` para los dos nodos que nunca se
+  habían sondeado desde ese host — el pin es estado local, no del clúster.
+- Segundo borrado + alta de `node1` con el pin ya guardado: job de borrado
+  `done` con `verify_removed` informando *"node node1 removed cleanly: 2/2
+  surviving nodes online, quorum ok; target clean"* — es la ruta estricta (el
+  pin existía, así que el par se verificó en vez de aprenderse).
+- Reintentar el alta con la misma `idempotency_key` con el job en marcha
+  devolvió `HTTP 202` con el **mismo** `job_id` (`job_1796250311483883541`) en
+  lugar de `409 action_not_allowed`; el alta terminó y el clúster volvió a 3/3.
+
+**Requisito del lab que cambia esta ejecución**: `/etc/hosts` en los tres nodos
+incluye `10.0.0.10 node1`, `10.0.0.11 node2` y
+`10.0.0.12 node3` (copia en `/etc/hosts.pre-v0116`). Sin eso el
+alta se rechaza correctamente: los nombres del clúster no deben resolverse por
+un comodín público.
+
+**Limitaciones**: el pin es de confianza en el primer contacto por diseño (el
+host ya estaba autenticado), así que esta ejecución demuestra que el pin se
+*registra y se reutiliza*, no que se rechace un par distinto frente a un pin
+preexistente — esa rama la cubre `TestPinnedPCSDClientFailsClosed`. No se repitió
+`pcs host auth` porque no había contraseña de `hacluster`; se reutilizó el token
+existente en `known-hosts`. Tampoco se hizo click-through en navegador (se usó
+la API HTTP con un JWT de admin firmado localmente); la UI envía el mismo `host`
+recortado a la autenticación y al alta, así que la clave del pin coincide, y el
+flujo está cubierto por los tests happy-dom de `clusterJoin`/`clusterRemove`.
+
+
+No probado en vivo (todavía):
+
+- Debian 13, Rocky 8, RHEL con suscripción, una instalación por pacman desde
+  repositorios oficiales en Arch (ningún paquete del stack es oficial allí),
+  watchdogs hardware reales.
 - La consola serie remota y SPICE (noVNC y la edición remota están validadas).
 - Activar HA en una **VM KVM real desde la UI** (la pasada en vivo usó la API
-  con cargas Incus), `cib-push --config`, las operaciones en bloque.
-- Los flujos de "Probar el fencing" de la UI; snapshots con discos; migrar
-  entre nodos.
-- Restauración completa de la base LINSTOR (ver sección 12).
+  con cargas Incus), `cib-push --config`, operaciones en bloque.
+- Los flujos de "Probar el fencing" de la UI (el SBD solo por watchdog los hace
+  poco fiables; requiere `fence_pve` o BMC). Snapshots con discos. Restauración
+  completa de la base LINSTOR.
+- Recorrido con clics en navegador de la UI de formación de clúster, join de
+  nodo y retirada de nodo.
 
 Límites:
 
@@ -736,6 +923,9 @@ Límites:
   SSD raíz.
 - No hay migración en vivo de instancias Incus: mover es parar + arrancar.
 - Crear un volumen LINSTOR nuevo de 3 réplicas exige los tres miembros en línea.
+- Expulsar un nodo que ya está caído es solo por CLI: el flujo web comprueba el
+  destino por SSH y rechaza un host inalcanzable. Usa
+  `sudo pcs cluster node remove <nombre>` y limpia DRBD/LINSTOR a mano.
 - Las rutas de clase L solo funcionan desde el WebKVM propio del nodo. Estado
   local por nodo: los planificadores de encendido/snapshot y las portadas
   están acotados por nodo (claves compuestas) desde la corrección de
@@ -744,6 +934,224 @@ Límites:
   (solo lectura, no se ejecuta ninguna acción en el nodo equivocado).
 - No hay canal de alertas configurado: `webkvm-ha-health-check` solo escribe en
   el journal (añade `OnFailure=` a su unidad).
+- Precedencia de configuración en tiempo de ejecución: en el primer arranque,
+  `configstore` materializa los valores por defecto del esquema en `config.json`
+  y `main.go` aplica `config.json` por encima de `config.Load()`, de modo que
+  `server.bind_addr` y `server.port` en `config.json` prevalecen sobre las
+  variables de entorno `BIND_ADDR` y `PORT` tras el primer arranque. La
+  excepción es `server.incus_enabled`, cuyo valor por defecto inicial se
+  siembra desde la configuración (`WEBKVM_INCUS_ENABLED`) antes de crear el
+  almacén (ver también [DOCKER.md](../DOCKER.md)).
+
+### 10.7 Alcance de v0.1.16-fix01 (2026-12-04)
+
+Este parche solo cambia el actualizador desde código y Estado del sistema; no se modificó código específico de HA ni se volvió a probar en el laboratorio HA.
+
+### 10.8 Modelo de identidad de pcsd (hallazgo #8 de la auditoría, sin publicar, pendiente de laboratorio)
+
+Sustituye el pin aprendido en el primer contacto de 10.6. El protocolo procede
+del código oficial de pcs (ClusterLabs/pcs v0.12.1, commit `89d9bfd`); **aún no
+se ha validado con pcs/pcsd 0.12 reales**.
+
+**Estado de validación (2026-12-05): NO-GO para declarar estable la HA global.**
+Se preparó un laboratorio desechable de dos nodos, pero el operador lo detuvo
+antes de ejecutarlo porque correría en el mismo host Proxmox que acababa de
+reiniciarse. Las pruebas unitarias y de paquete aislado pasan; las comprobaciones
+de laboratorio real al final de esta sección siguen abiertas. No declares la HA
+estable hasta que pasen.
+
+- **Raíz de confianza:** el SHA-256 del certificado de pcsd del nodo, leído en el
+  propio nodo (`openssl x509 -in /var/lib/pcsd/pcsd.crt -noout -fingerprint -sha256`
+  desde la consola o una sesión SSH ya verificada) e introducido por un
+  administrador en **Añadir nodo**. WebKVM nunca aprende un pin de la red.
+- **Almacén:** `DATA_DIR/pcsd-identities.json` (modo `0600`, versionado, escrito
+  con bloqueo y compare-and-swap; un almacén corrupto falla cerrado y nunca se
+  sobrescribe).
+- **Autenticación asistida:** WebKVM ya no entrega la contraseña a
+  `pcs host auth`, porque pcs 0.12 usa `SSL_VERIFYPEER=0`
+  (`pcs/common/node_communicator.py`). En su lugar, WebKVM hace tres cosas:
+  1. Antes de usar ninguna contraseña, verifica el pcsd del propio nodo. La
+     dirección sale del `dest_list` del nodo local en `known-hosts` y la
+     conexión se fija a `/var/lib/pcsd/pcsd.crt`.
+  2. Envía `POST /remote/auth` (`username`/`password`) al destino por la conexión
+     TLS fijada al certificado aprobado. Un certificado distinto rompe el
+     handshake antes de escribir ningún byte de la petición. Rechaza
+     redirecciones, respuestas distintas de 200 y tokens mal formados o
+     demasiado grandes (más de 256 bytes).
+  3. Registra el token con `POST /remote/known_hosts_change` del pcsd local
+     (`data_json` con `known_hosts_add` y `dest_list` `[{addr, port}]`),
+     autenticado con el token del propio nodo. pcsd lo guarda y lo sincroniza
+     como `pcs host auth`. La identidad solo se aprueba si esto funciona.
+
+  `pcsd_local_unavailable` indica que este nodo no está en su propio
+  `known-hosts` o que su endpoint no presenta su `pcsd.crt`.
+- **Sondeo de alta:** sin identidad aprobada devuelve `pcsd_pin_missing` antes
+  de abrir ninguna conexión; el token solo viaja por una conexión TLS fijada a
+  esa identidad (si no, `pcsd_pin_mismatch`).
+- **Rotación:** una huella distinta se rechaza salvo que se marque «Sustituye el
+  certificado aprobado»; el valor anterior queda en `previous_sha256`.
+- **Migración:** `pcsd-pins.json` / `webkvm-pcsd-pins.json` y el `ssl_cert` de
+  `known-hosts` no se modifican ni se usan como confianza. Tras actualizar,
+  ejecuta **Añadir nodo** una vez por nodo con la huella leída en ese nodo.
+- **Límites que siguen (de pcs, no de WebKVM):** tras el registro, pcs usa los
+  tokens guardados por sus propias conexiones sin verificar certificados. Esto
+  afecta a `pcs cluster node add` y a otros comandos del clúster
+  (`node_communicator.py`: cookie `token` + `SSL_VERIFYPEER=0`) y, muy
+  probablemente, también a la sincronización de known-hosts de pcsd (cliente
+  Ruby no revisado). Un atacante en la ruta de la red del clúster aún puede
+  capturar un token durante esas operaciones. Usa una red de clúster de
+  confianza.
+- **Pendiente de laboratorio real:**
+  - Que pcsd acepte `known_hosts_change` autenticado con el token del nodo local
+    (permiso FULL), tanto sin clúster como con clúster formado.
+  - Que la entrada se persista y se sincronice.
+  - Que el nodo local esté en su propio `known-hosts`.
+
+### 10.9 Corte de validación para v0.1.17 (2026-12-05)
+
+Alcance: rutas HA cambiadas en v0.1.17: guarda de identidad pcsd en los
+movimientos de cargas (API, `409 pcsd_pin_missing`), estado de identidad por nodo
+en la vista del clúster, preflights de alcance y autorresolución, aviso de versión
+de pcs desde dpkg y fencing opcional en el setup (`stonith-enabled=false` salvo que
+se pida SBD).
+
+Entorno: dos VMs Debian 13 con pcs 0.12.0.2-1 formando un clúster de dos nodos
+sobre un único host Proxmox, más una VM Debian 13 donde se ejecutaron el instalador
+standalone de WebKVM y libvirt. Binario: compilado desde el árbol del candidato de
+release, antes de los últimos commits de esta versión; el tag v0.1.17 no se ha
+ejecutado como binario en el lab. No probado: pcs 0.12.1 (referencia del repo) y
+cualquier segundo host físico.
+
+| Comprobación | Resultado | Evidencia |
+|---|---|---|
+| Estado de solo lectura del clúster de lab formado | **Observado, no es prueba** | `pcs property config`: `stonith-enabled=false`; `pcs stonith status`: sin dispositivos de fencing; `stonith_admin -L`: 0 dispositivos; ambos nodos online, con quórum, 0 recursos |
+| Preflight de alcance a cada peer planificado (TCP 2224) | **PASS** | Los dos peers del lab `peer_pcsd_port ok=true`; una dirección inalcanzable bloquea solo ese nodo |
+| Preflight de autorresolución | **PASS en el caso de fallo** | En la VM del instalador con su `/etc/hosts` original, la comprobación falla como se diseñó. La dirección duplicada del mensaje se corrigió en esta versión |
+| Persistencia de known-hosts tras el registro | **PASS (con salvedad)** | `known_hosts_change` en el clúster formado devolvió HTTP 200; la versión de known-hosts pasó de 4 a 5 en ambos nodos. Salvedad: la entrada ya existía, así que no prueba una entrada nueva |
+| Contraseña incorrecta en `POST /remote/auth` | **Límite documentado** | pcsd responde HTTP 200 con token vacío, no 401. WebKVM trata el token vacío como `pcs_host_auth_failed` |
+| `known_hosts_change` sin token | **PASS** | HTTP 401 `{"notauthorized":"true"}` |
+| Arreglo de `/etc/hosts` tras reinicio | **NO validado** | En Debian 13, el módulo `update_etc_hosts` de cloud-init reescribió `/etc/hosts` al arrancar. `manage_etc_hosts: false` no lo impidió. Aplicar y revertir funciona; la persistencia sigue abierta |
+| Instalador standalone en una VM limpia | **PASS** | `install.sh --dry-run` e instalación real; `/api/health` status ok, libvirt ok; smoke test superado (dominio en ejecución) |
+| Rechazo por identidad en movimientos de cargas | **Solo tests unitarios y de API** | `TestMoveHAWorkloadRefusesUnapprovedTargetBeforePCS` registra cada comando y comprueba que ninguno se ejecuta tras el rechazo. No se ejercitó en el clúster de lab |
+| Default de fencing opcional (`stonith-enabled=false`) | **Solo tests unitarios** | Secuencia de comandos fijada por tests. No se ejercitó con un setup sobre un clúster formado |
+| Fencing (fence_pve o SBD) | **NO validado** | Nunca se ha configurado y probado un dispositivo de fencing en un clúster formado. `fence_pve` no está instalado en la máquina de desarrollo, así que sus nombres de argumentos no se contrastaron con `fence_pve -o metadata` |
+| Suite automatizada completa | **PASS** | `go test -race ./...`; golangci-lint 0 issues; suites de frontend unitarias y DOM; comprobaciones de i18n y componentes |
+
+Límites de esta ejecución:
+
+- En el lab no hay segundo host físico, IPMI, PDU ni almacenamiento compartido. Por
+  tanto no fue posible probar la pérdida de un nodo ni una partición de red.
+- El clúster de lab tiene `stonith-enabled=false`, así que no reproduce el default
+  anterior a v0.1.17 (`stonith-enabled=true` con SBD sobre softdog).
+- Quórum de dos nodos sin desempate: no hay modo automático seguro. Solo failover manual.
+- La retirada de nodos evacúa con `pcs node standby`, que evita la guarda de
+  identidad. Es una excepción documentada, a enrutar por la guarda más adelante.
+
+Veredicto para esta versión: **la guarda de colocación por identidad y el default
+de fencing opcional están validados solo con tests unitarios y de API. El fencing
+no está validado. No usar failover automático de HA en producción.**
+
+### 10.10 Corte de validación para v0.1.17-fix01 (2026-12-07)
+
+Alcance: no se toca ninguna ruta HA. El parche hace opcionales `/etc/webkvm` y
+los directorios de libvirt en la unidad systemd y recrea el directorio de
+configuración antes de una actualización standalone. No cambia nada en
+`backend/internal/ha`, en el módulo de clúster ni en los defaults de fencing.
+
+Entorno: una VM Debian 13 desechable (KVM, 2 vCPU, 2 GB) en el host de
+laboratorio, con el binario de release compilado desde esta rama y la unidad real
+`scripts/webkvm.service`; libvirt 12.9 de `trixie-backports`.
+
+| Comprobación | Resultado | Evidencia |
+|---|---|---|
+| La unidad parcheada arranca sin `/etc/webkvm` ni `/var/lib/libvirt` | **PASS** | Servicio activo y `/api/health` devolvió 200 con `status: ok` y `libvirt: ok` |
+| La unidad anterior falla sin el directorio de configuración | **PASS** | `ExecMainStatus=226`, `Failed to set up mount namespacing` |
+| Crear el directorio recupera la unidad anterior | **PASS** | Activo y con salud tras `mkdir -p -m 0755 /etc/webkvm` y reiniciar |
+| El actualizador standalone recrea el directorio y pasa la salud | **PASS** | Actualización real contra la release publicada: `update complete`, directorio creado, salud 200 |
+| Un fallo de arranque forzado dispara la recuperación | **PASS** | El actualizador conserva el binario anterior, informa del reinicio fallido y el host se recupera |
+
+Límites: una sola VM; no se reconstruyeron los paquetes deb/rpm para este cambio
+y las comprobaciones de SMB y clúster son solo tests unitarios. El comportamiento
+de HA no cambia y el failover automático sigue **sin validar**; esa puerta
+continúa abierta.
+
+### 10.11 Alcance de v0.1.18 (2026-12-07)
+
+Alcance: no se toca ninguna ruta HA. La release cambia qué ocurre cuando un
+administrador borra un equipo (su nombre queda retirado y la lista de grupos
+heredada ya no da acceso), conserva el registro de propiedad de todo disco que
+un borrado de VM mantiene, guarda la capacidad nueva al redimensionar un
+volumen y toma la reserva de cuota de disco en los dos caminos de alta de VM.
+También incluye la auditoría de objetivos táctiles y dos arreglos de tests y
+esperas. No cambia nada en `backend/internal/ha`, en el módulo de clúster, en
+los defaults de fencing ni en los agentes OCF.
+
+Entorno: host de desarrollo, Debian 13, Go 1.26.9 y Node 22.
+
+| Comprobación | Resultado | Evidencia |
+|---|---|---|
+| Tests unitarios y race del backend | **PASS** | `go test -race ./...`: 49 paquetes ok, salida 0 |
+| Tests unitarios y DOM del frontend | **PASS** | 404 unitarios y 440 DOM |
+| Vet, lint, formato y build | **PASS** | `go vet ./...` limpio, ESLint limpio, Prettier limpio, build Vite ok |
+| i18n y componentes indefinidos | **PASS** | 5532 claves en en/es/ca, ningún componente indefinido |
+| Puerta de release HA | **PASS** | `scripts/check-ha-evidence.sh 0.1.18` encuentra esta sección en los dos runbooks |
+
+Límites: golangci-lint no pudo ejecutarse sin red en este host; CI lo ejecuta al
+publicar. El comportamiento de HA no cambia y el failover automático sigue
+**sin validar**; esa puerta continúa abierta.
+
+### 10.12 Alcance de v0.1.18-fix01 (2026-12-07)
+
+Alcance: no se toca ninguna ruta HA. El parche evita que un pool `dir` de Incus
+muestre el espacio usado del sistema de ficheros del host como propio (la
+tarjeta y la pestaña LXC dicen "uso no reportado" y las métricas omiten el
+pool), deja intacto un pool de libvirt en marcha que pertenece a otra instancia
+en vez de redefinirlo en el directorio de datos de este servidor, y registra
+por qué falló un alta de pool. No cambia nada en `backend/internal/ha`, en el
+módulo de clúster, en los defaults de fencing ni en los agentes OCF.
+
+Entorno: host de desarrollo (Debian 13, Go 1.26.9, Node 22) y el host de
+laboratorio para el despliegue.
+
+| Comprobación | Resultado | Evidencia |
+|---|---|---|
+| Tests de backend de los paquetes afectados | **PASS** | `incus`, `libvirt`, `metrics` y `api` ok; `poolAllocation` y `poolPathConflict` cubiertos |
+| Tests unitarios y DOM del frontend | **PASS** | 404 unitarios, 440 DOM; Prettier, ESLint, i18n y componentes indefinidos limpios |
+| Tarjeta de pool y pestaña LXC en el host de laboratorio | **PASS** | Playwright: tres tarjetas con capacidad, Incus muestra "Uso no reportado", sin errores de consola tras el login |
+| Segunda instancia con otro `DATA_DIR` | **PASS** | `pool_path_conflict` registrado para los dos pools; `virsh pool-dumpxml` sigue apuntando a `/opt` y ambos siguen activos |
+| Un alta de pool fallida deja rastro | **PASS** | 500 más `pool_create_failed` con nombre, tipo, propósito, ruta y causa |
+| Puerta de release HA | **PASS** | `check-ha-evidence.sh 0.1.18-fix01` encuentra esta sección en los dos runbooks |
+
+Límites: el uso real de un pool `dir` de Incus exige recorrer el sistema de
+ficheros y no está implementado; la tarjeta dice "uso no reportado" en vez de
+inventarlo. El comportamiento de HA no cambia y el failover automático sigue
+**sin validar**.
+
+### 10.13 Alcance de v0.1.19 (2026-12-09)
+
+Alcance: no se toca ninguna ruta HA. La 0.1.19 incorpora el repaso de seguridad
+(durabilidad de sesión y autenticación, propiedad de volúmenes y cuotas, límites
+de petición, sustitución de cloud-init, publicación atómica de appliances, TLS
+verificado en la CLI), la sección de migración desde Proxmox VE y la pasada de
+interfaz y accesibilidad. No cambia nada en `backend/internal/ha`,
+`backend/internal/hainstall` ni `backend/internal/hostsched` (`git diff --stat`
+sobre esas rutas está vacío); el único cambio cercano a HA es el test de
+contrato del router, que sigue el nuevo cableado del handler.
+
+Entorno: host de desarrollo (Debian 13, Go 1.26.9, Node 20.19.2) y el host de
+laboratorio `192.168.1.4` con la build 0.1.19.
+
+| Comprobación | Resultado | Evidencia |
+|---|---|---|
+| Tests de backend | **PASS** | `go test ./...` ok en todos los paquetes; `go vet` limpio; `golangci-lint` 0 incidencias |
+| Tests unitarios y DOM del frontend | **PASS** | 452 unitarios, 468 DOM; ESLint, Prettier, i18n y componentes indefinidos limpios |
+| Despliegue en el host de laboratorio | **PASS** | health, SPA, `/api/vms` y `/api/storage/browse` responden 200; `webkvm version` informa 0.1.19 |
+| Flujos de autenticación contra el host de laboratorio | **PASS** | 22/22 comprobaciones de API: reglas de origen y JSON en el login, login TOTP y con código de respaldo con rechazo de repetición, límite de refresh, cambio de contraseña que invalida el MFA pendiente y revocación al cerrar sesión |
+| Puerta de release HA | **PASS** | `check-ha-evidence.sh 0.1.19` encuentra esta sección en los dos runbooks |
+
+Límites: no se ejecutó un corte de laboratorio nuevo porque las rutas HA no
+cambian; el último corte real sigue siendo el §10.10 (v0.1.17-fix01). El
+failover automático sigue **sin validar**.
 
 ## 11. Resolución de problemas
 

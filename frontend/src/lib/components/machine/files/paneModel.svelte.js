@@ -305,5 +305,3 @@ export class Pane {
 export function messageOf(e) {
   return e?.message ? String(e.message) : String(e);
 }
-
-

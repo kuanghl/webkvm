@@ -73,8 +73,14 @@
   });
 
   onDestroy(() => {
-    if (downloadInterval) clearInterval(downloadInterval);
-    if (downloadOff) downloadOff();
+    if (downloadInterval) {
+      clearInterval(downloadInterval);
+      downloadInterval = null;
+    }
+    if (downloadOff) {
+      downloadOff();
+      downloadOff = null;
+    }
   });
 
   async function loadIsos(pool) {
@@ -168,6 +174,7 @@
     downloadProgress = 0;
     downloadMessage = t('storage.startingDownload');
     let taskId = null;
+    let completed = false;
     try {
       const data = await api.downloadISO(downloadURL, downloadName || undefined, isoTargetPool);
       const jobId = data.job_id;
@@ -187,22 +194,24 @@
       // (the old code ran that GET once per second for the whole download).
       await new Promise((resolve) => {
         let settled = false;
+        let consecutiveErrors = 0;
+        let pollInFlight = false;
         const settle = (job) => {
           if (settled) return;
           settled = true;
-          if (downloadInterval) clearInterval(downloadInterval);
-          downloadInterval = null;
-          if (downloadOff) downloadOff();
-          downloadOff = null;
+          if (downloadInterval) {
+            clearInterval(downloadInterval);
+            downloadInterval = null;
+          }
+          if (downloadOff) {
+            downloadOff();
+            downloadOff = null;
+          }
           if (job.status === 'error') {
-            finishTask(
-              taskId,
-              'error',
-              job.error || t('storage.downloadFailed'),
-              downloadProgress
-            );
+            finishTask(taskId, 'error', job.error || t('storage.downloadFailed'), downloadProgress);
             toast.error(job.error || t('storage.downloadFailed'));
           } else {
+            completed = true;
             finishTask(taskId, 'success', t('storage.downloadComplete'), 100);
             toast.success(t('storage.downloadComplete'));
             loadIsos(selectedISOPool);
@@ -225,10 +234,20 @@
           if (job && job.id === jobId) apply(job);
         });
         downloadInterval = setInterval(async () => {
+          if (pollInFlight) return;
+          pollInFlight = true;
           try {
-            apply(await api.getDownloadJob(jobId));
-          } catch {
-            // transient; the stream keeps the row alive
+            const job = await api.getDownloadJob(jobId);
+            consecutiveErrors = 0;
+            apply(job);
+          } catch (err) {
+            consecutiveErrors += 1;
+            const isNotFound = err?.status === 404 || /\b404\b|not found/i.test(err?.message || '');
+            if (isNotFound || consecutiveErrors >= 3) {
+              settle({ status: 'error', error: err?.message || t('storage.downloadFailed') });
+            }
+          } finally {
+            pollInFlight = false;
           }
         }, 10000);
       });
@@ -237,9 +256,11 @@
       toast.error(e.message);
     } finally {
       downloading = false;
-      showDownloadISO = false;
-      downloadURL = '';
-      downloadName = '';
+      if (completed) {
+        showDownloadISO = false;
+        downloadURL = '';
+        downloadName = '';
+      }
     }
   }
 

@@ -4,16 +4,18 @@
   import ProgressBar from '$lib/components/ProgressBar.svelte';
   import StorageBreakdownBar from '$lib/components/StorageBreakdownBar.svelte';
   import { Button } from '$lib/components/ui/button';
+  import { Skeleton } from '$lib/components/ui/skeleton';
   import { formatBytes } from '$lib/utils/format.js';
   import { auth, api } from '$lib/stores/auth.svelte.js';
   import { toast } from '$lib/components/ui/toast';
   import { t } from '$lib/i18n.svelte.js';
-  import { hasPurpose, isIsoOnly, purposeLabel, isBuiltinPool } from '$lib/purpose.js';
+  import { isIncusPool, isIsoOnly, purposeLabel, isBuiltinPool } from '$lib/purpose.js';
   import CreatePoolDialog from './CreatePoolDialog.svelte';
   import RetagPoolDialog from './RetagPoolDialog.svelte';
 
   let {
     pools = [],
+    loading = false,
     breakdownByPool = {},
     hostPoolsDir = '/opt/webkvm/pools',
     showCreatePool = $bindable(false),
@@ -59,7 +61,30 @@
     </div>
   </div>
 
-  {#if pools.length === 0}
+  {#if loading}
+    <div
+      class="grid grid-cols-[repeat(auto-fit,minmax(280px,1fr))] gap-3.5"
+      role="presentation"
+      aria-hidden="true"
+    >
+      {#each Array(3) as _, i (i)}
+        <div class="p-4 rounded-xl border border-border bg-background space-y-3">
+          <div class="flex items-center gap-2.5">
+            <Skeleton class="w-9 h-9 rounded-lg shrink-0" />
+            <div class="space-y-1.5 flex-1">
+              <Skeleton class="h-4 w-28" />
+              <Skeleton class="h-3 w-40" />
+            </div>
+          </div>
+          <Skeleton class="h-2 w-full rounded-full" />
+          <div class="flex justify-between">
+            <Skeleton class="h-3 w-24" />
+            <Skeleton class="h-3 w-14" />
+          </div>
+        </div>
+      {/each}
+    </div>
+  {:else if pools.length === 0}
     <div class="py-12">
       <EmptyState icon="disk" title={t('storage.noPools')} description={t('storage.noPoolsHint')}>
         {#snippet action()}
@@ -72,12 +97,12 @@
       </EmptyState>
     </div>
   {:else}
-    <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3.5">
+    <div class="grid grid-cols-[repeat(auto-fit,minmax(280px,1fr))] gap-3.5">
       {#each pools as p (p.name)}
         {@const isISO = isIsoOnly(p)}
-        {@const isLXC = hasPurpose(p, 'container') || (p.type && p.type.includes('incus'))}
+        {@const isLXC = isIncusPool(p)}
         <div
-          class="relative flex flex-col justify-between gap-3 p-4 rounded-xl border border-border bg-background hover:border-accent/40 hover:shadow-sm transition-all duration-150 cursor-pointer group"
+          class="relative flex flex-col justify-between gap-3 p-4 rounded-xl border border-border bg-background hover:border-accent/40 hover:shadow-sm transition duration-150 cursor-pointer group"
           onclick={() => onOpenPool(p)}
           onkeydown={(e) => {
             if (e.key === 'Enter' || e.key === ' ') {
@@ -106,14 +131,15 @@
                   >
                     {p.name}
                   </h4>
-                  <span class="text-[10px] font-mono text-muted-foreground truncate block"
-                    >{p.path || '-'}</span
+                  <span
+                    class="text-[10px] font-mono text-muted-foreground truncate block"
+                    title={p.path || '-'}>{p.path || '-'}</span
                   >
                 </div>
               </div>
 
               <span
-                class="text-[9px] font-mono px-2 py-0.5 rounded-full font-bold uppercase shrink-0 {isISO
+                class="text-[10px] font-mono px-2 py-0.5 rounded-full font-bold uppercase shrink-0 {isISO
                   ? 'bg-warning/10 text-warning border border-warning/20'
                   : isLXC
                     ? 'bg-success/10 text-success border border-success/20'
@@ -126,20 +152,36 @@
             {#if p.capacity > 0}
               {@const bd = breakdownByPool[p.name]}
               <div class="space-y-1 my-3">
-                {#if bd}
-                  <StorageBreakdownBar breakdown={bd} />
-                {:else}
-                  <ProgressBar
-                    value={(p.allocated / p.capacity) * 100}
-                    size="sm"
-                    variant={isISO ? 'warning' : isLXC ? 'success' : 'default'}
-                  />
+                {#if !p.usage_unknown}
+                  {#if bd}
+                    <StorageBreakdownBar breakdown={bd} />
+                  {:else}
+                    <ProgressBar
+                      value={(p.allocated / p.capacity) * 100}
+                      size="sm"
+                      variant={isISO ? 'warning' : isLXC ? 'success' : 'default'}
+                    />
+                  {/if}
                 {/if}
                 <div
-                  class="flex items-center justify-between text-[11px] text-muted-foreground font-mono"
+                  class="flex flex-wrap items-center justify-between gap-x-3 text-[11px] text-muted-foreground font-mono"
                 >
-                  <span>{formatBytes(p.allocated)} {t('storage.usedSpace')}</span>
-                  <span>{formatBytes(p.capacity)}</span>
+                  <span class="whitespace-nowrap">
+                    {#if p.usage_unknown}
+                      {t('storage.usageNotReported')}
+                    {:else if p.type === 'dir'}
+                      {t('storage.poolContentsSize', { size: formatBytes(p.allocated) })}
+                    {:else}
+                      {formatBytes(p.allocated)} {t('storage.usedSpace')}
+                    {/if}
+                  </span>
+                  <span class="whitespace-nowrap ml-auto" title={formatBytes(p.capacity)}>
+                    {#if p.available > 0}
+                      {formatBytes(p.available)} {t('storage.segFree')}
+                    {:else}
+                      {formatBytes(p.capacity)}
+                    {/if}
+                  </span>
                 </div>
               </div>
             {/if}

@@ -53,6 +53,12 @@ func kvmErr(err error) error {
 		return ErrDomainAlreadyRunning
 	case errors.Is(err, libvirt.ErrDomainMustBeStoppedToRename):
 		return ErrDomainMustBeStoppedToRename
+	case errors.Is(err, libvirt.ErrSPICEUnavailable):
+		return ErrSPICEUnavailable
+	case errors.Is(err, libvirt.ErrIOMMUDisabled):
+		return ErrIOMMUDisabled
+	case errors.Is(err, libvirt.ErrExistingDiskInUse):
+		return ErrExistingDiskInUse
 	case errors.Is(err, libvirt.ErrDomainMustBeStoppedToClone):
 		return ErrDomainMustBeStoppedToClone
 	case errors.Is(err, libvirt.ErrDomainMustBeStoppedToMove):
@@ -76,6 +82,8 @@ func kvmErr(err error) error {
 			libvirt.ErrInsufficientSpace.Error()+": "))
 	case errors.Is(err, libvirt.ErrMemorySnapshotRequiresRunning):
 		return ErrMemorySnapshotRequiresRunning
+	case errors.Is(err, libvirt.ErrDeviceStillAttached):
+		return ErrDeviceStillAttached
 	}
 	return err
 }
@@ -89,9 +97,16 @@ func (b *KVMBackend) GetDomain(id string) (models.VM, error) {
 }
 func (b *KVMBackend) DomainExists(name string) (bool, error) { return b.lv.DomainExists(name) }
 func (b *KVMBackend) CreateDomain(req models.CreateVMRequest) (models.VM, error) {
-	return b.lv.CreateDomain(req)
+	if strings.TrimSpace(req.RawIDMap) != "" {
+		return models.VM{}, fmt.Errorf("%w: raw.idmap is only supported on Incus containers", ErrInvalidInput)
+	}
+	vm, err := b.lv.CreateDomain(req)
+	return vm, kvmErr(err)
 }
 func (b *KVMBackend) UpdateDomain(id string, req models.UpdateVMRequest) (models.VM, error) {
+	if req.RawIDMap != nil && strings.TrimSpace(*req.RawIDMap) != "" {
+		return models.VM{}, fmt.Errorf("%w: raw.idmap is only supported on Incus containers", ErrInvalidInput)
+	}
 	vm, err := b.lv.UpdateDomain(id, req)
 	if err != nil {
 		return models.VM{}, kvmErr(err)
@@ -149,14 +164,22 @@ func (b *KVMBackend) SetIncusImagesVolume(pool, volume string) error {
 // --- Disks / devices / USB ---
 
 func (b *KVMBackend) AttachDisk(id string, req models.AttachDiskRequest) error {
+	if req.Shift {
+		return fmt.Errorf("%w: shift is only supported for Incus container bind mounts", ErrNotImplemented)
+	}
 	return b.lv.AttachDisk(id, req)
 }
-func (b *KVMBackend) DetachDisk(id, target string) error { return b.lv.DetachDisk(id, target) }
+func (b *KVMBackend) DetachDisk(id, target string) error {
+	return kvmErr(b.lv.DetachDisk(id, target))
+}
+func (b *KVMBackend) DetachDiskConfigOnly(id, target string) error {
+	return kvmErr(b.lv.DetachDiskConfigOnly(id, target))
+}
 func (b *KVMBackend) ChangeDiskBus(id, target, newBus string) error {
 	return b.lv.ChangeDiskBus(id, target, newBus)
 }
-func (b *KVMBackend) UpdateDiskSource(id, target, source string) error {
-	return b.lv.UpdateDiskSource(id, target, source)
+func (b *KVMBackend) UpdateDiskSource(id, target, source string, mediaOnly bool) error {
+	return b.lv.UpdateDiskSource(id, target, source, mediaOnly)
 }
 func (b *KVMBackend) ResizeDomainDisk(ctx context.Context, id, target string, newSizeGB int64) (int64, error) {
 	return b.lv.ResizeDomainDisk(ctx, id, target, newSizeGB)
@@ -168,7 +191,10 @@ func (b *KVMBackend) AttachNetworkIface(id string, req models.AttachNetRequest) 
 	return b.lv.AttachNetworkIface(id, req)
 }
 func (b *KVMBackend) DetachNetworkIface(id, mac string) error {
-	return b.lv.DetachNetworkIface(id, mac)
+	return kvmErr(b.lv.DetachNetworkIface(id, mac))
+}
+func (b *KVMBackend) DetachNetworkIfaceConfigOnly(id, mac string) error {
+	return kvmErr(b.lv.DetachNetworkIfaceConfigOnly(id, mac))
 }
 func (b *KVMBackend) UpdateNetworkIface(id, oldMAC string, req models.UpdateNetIfaceRequest) error {
 	return b.lv.UpdateNetworkIface(id, oldMAC, req)
@@ -183,7 +209,7 @@ func (b *KVMBackend) ListHostUSBDevices() ([]models.USBDevice, error) {
 	return b.lv.ListHostUSBDevices()
 }
 func (b *KVMBackend) AttachPCIDevice(id string, addresses []string) error {
-	return b.lv.AttachPCIDevice(id, addresses)
+	return kvmErr(b.lv.AttachPCIDevice(id, addresses))
 }
 func (b *KVMBackend) DetachPCIDevice(id, address string) error {
 	return b.lv.DetachPCIDevice(id, address)
@@ -200,11 +226,20 @@ func (b *KVMBackend) BindHostPCIDeviceVFIO(address string) error {
 func (b *KVMBackend) UnbindHostPCIDeviceVFIO(address string) error {
 	return b.lv.UnbindPCIDeviceVFIO(address)
 }
-func (b *KVMBackend) AttachSharedFolder(id, hostPath, tag string, readOnly bool) error {
+func (b *KVMBackend) AttachSharedFolder(id, hostPath, tag string, readOnly, shift bool) error {
+	if shift {
+		return fmt.Errorf("%w: shift is only supported for Incus container bind mounts", ErrNotImplemented)
+	}
 	return b.lv.AttachSharedFolder(id, hostPath, tag, readOnly)
 }
 func (b *KVMBackend) DetachSharedFolder(id, tag string) error {
 	return b.lv.DetachSharedFolder(id, tag)
+}
+func (b *KVMBackend) AttachProxyDevice(id string, req models.AttachProxyRequest) error {
+	return ErrNotImplemented
+}
+func (b *KVMBackend) DetachProxyDevice(id, name string) error {
+	return ErrNotImplemented
 }
 
 // --- Snapshots ---
@@ -217,10 +252,28 @@ func (b *KVMBackend) CreateSnapshot(domainID string, req models.CreateSnapshotRe
 	return s, kvmErr(err)
 }
 func (b *KVMBackend) DeleteSnapshot(domainID, snapID string) (int64, error) {
-	return b.lv.DeleteSnapshot(domainID, snapID)
+	n, err := b.lv.DeleteSnapshot(domainID, snapID)
+	if errors.Is(err, libvirt.ErrSnapshotHasChildren) {
+		return 0, ErrSnapshotHasChildren
+	}
+	return n, err
 }
+
+func (b *KVMBackend) SnapshotDiskVolumes(domainID string) ([]models.DiskVolumeRef, error) {
+	return b.lv.SnapshotDiskVolumes(domainID)
+}
+
+// CanonicalDomainID provides the same identity for requests using a name or UUID.
+func (b *KVMBackend) CanonicalDomainID(id string) (string, error) {
+	return b.lv.CanonicalDomainID(id)
+}
+
 func (b *KVMBackend) RevertSnapshot(domainID, snapID string) error {
-	return b.lv.RevertSnapshot(domainID, snapID)
+	err := b.lv.RevertSnapshot(domainID, snapID)
+	if errors.Is(err, libvirt.ErrSnapshotAccessPolicy) {
+		return ErrSnapshotAccessPolicy
+	}
+	return err
 }
 func (b *KVMBackend) ExportSnapshots(domainID string) ([]backupstore.SnapshotBackup, error) {
 	return b.lv.ExportSnapshots(domainID)
@@ -279,6 +332,10 @@ func (b *KVMBackend) DeleteStorageVolume(poolName, volName string) error {
 func (b *KVMBackend) VolumeExists(poolName, volName string) (bool, error) {
 	return b.lv.VolumeExists(poolName, volName)
 }
+func (b *KVMBackend) StoragePathInUse(poolName, volName, path string) (bool, error) {
+	return b.lv.StoragePathInUse(poolName, volName, path)
+}
+
 func (b *KVMBackend) FindVolumeAttachments(poolName, volName string) ([]models.VolumeAttachment, error) {
 	return b.lv.FindVolumeAttachments(poolName, volName)
 }
@@ -314,11 +371,15 @@ func (b *KVMBackend) DeleteISO(name, poolName string) error {
 	}
 	return nil
 }
-func (b *KVMBackend) DeleteVMDiskFiles(vmName string, exact ...string) (deleted []string, skipped []string, err error) {
-	return b.lv.DeleteVMDiskFiles(vmName, exact...)
+func (b *KVMBackend) RemoveUnusedSeedISO(path string) (bool, error) {
+	return b.lv.RemoveUnusedSeedISO(path)
 }
-func (b *KVMBackend) MoveDomainStorage(id, destPool string, onProgress func(pct float64, stage string)) error {
-	return kvmErr(b.lv.MoveDomainStorage(id, destPool, onProgress))
+
+func (b *KVMBackend) DeleteVMDiskFiles(volumes []models.DiskVolumeRef) (deleted []string, skipped []string, err error) {
+	return b.lv.DeleteVMDiskFiles(volumes)
+}
+func (b *KVMBackend) MoveDomainStorage(id, destPool string, onProgress func(pct float64, stage string), commit func([]models.VolumeRelocation) error) error {
+	return kvmErr(b.lv.MoveDomainStorage(id, destPool, onProgress, commit))
 }
 func (b *KVMBackend) MoveVolume(srcPool, volName, destPool string, opts MoveVolumeOpts) error {
 	return kvmErr(b.lv.MoveVolume(srcPool, volName, destPool, libvirt.MoveVolumeOpts{
@@ -571,17 +632,18 @@ func (b *KVMBackend) EstimateOVASize(ctx context.Context, id string, target OVAT
 }
 func (b *KVMBackend) ImportDomain(tarPath, newName, poolName string, opts ImportOpts) (string, string, []string, error) {
 	return b.lv.ImportDomain(tarPath, newName, poolName, libvirt.ImportOpts{
-		Network:    opts.Network,
-		VCPUs:      opts.VCPUs,
-		RAMMB:      opts.RAMMB,
-		Autostart:  opts.Autostart,
-		SourceSize: opts.SourceSize,
-		Admin:      opts.Admin,
-		OnProgress: opts.OnProgress,
+		Network:     opts.Network,
+		VCPUs:       opts.VCPUs,
+		RAMMB:       opts.RAMMB,
+		Autostart:   opts.Autostart,
+		SourceSize:  opts.SourceSize,
+		Admin:       opts.Admin,
+		OnProgress:  opts.OnProgress,
+		OnArtifacts: opts.OnArtifacts,
 	})
 }
-func (b *KVMBackend) ImportOVA(ovaPath, newName, poolName string) (string, string, error) {
-	return b.lv.ImportOVA(ovaPath, newName, poolName)
+func (b *KVMBackend) ImportOVA(ovaPath, newName, poolName string, opts ImportOpts) (string, string, error) {
+	return b.lv.ImportOVA(ovaPath, newName, poolName, opts.OnArtifacts)
 }
 
 // Capabilities reports the KVM feature set (everything is supported).

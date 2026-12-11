@@ -65,6 +65,7 @@
   let inputRules = $state([]);
   let forwardRules = $state([]);
   let protectedPorts = $state([]);
+  let managementCidrs = $state([]);
 
   // Safe Apply pending state (from the server; survives page reloads).
   let pendingDeadline = $state(0);
@@ -100,6 +101,7 @@
       inputRules = (r.firewall?.input || []).map((x) => ({ ...x }));
       forwardRules = (r.firewall?.forwards || []).map((x) => ({ ...x }));
       protectedPorts = r.protected_ports || [];
+      managementCidrs = r.management_cidrs || [];
       if (r.pending) {
         pendingDeadline = r.pending.deadline * 1000;
       } else {
@@ -568,7 +570,7 @@
     <!-- Safe Apply bar -->
     {#if hasPending}
       <div
-        class="rounded-xl border border-warning/40 bg-warning/10 p-4 flex flex-wrap items-center gap-3"
+        class="rounded-xl border border-warning/40 bg-warning/10 text-foreground p-4 flex flex-wrap items-center gap-3"
         role="alert"
       >
         <div class="flex-1 min-w-[220px]">
@@ -668,7 +670,10 @@
 
     <!-- Conflict warnings (duplicates + shadowed rows) -->
     {#if conflicts.length > 0}
-      <div class="rounded-xl border border-warning/40 bg-warning/10 p-4 space-y-1" role="alert">
+      <div
+        class="rounded-xl border border-warning/40 bg-warning/10 text-foreground p-4 space-y-1"
+        role="alert"
+      >
         <p class="text-sm font-semibold text-warning-foreground">{t('firewall.conflictsTitle')}</p>
         {#each conflicts as c (`${c.scope}-${c.index}`)}
           <p class="text-xs text-muted-foreground">
@@ -886,6 +891,14 @@
               <tr>
                 <td colspan="8">
                   <EmptyState compact icon="shieldOff" title={t('firewall.noInput')} />
+                  {#if managementCidrs.length > 0}
+                    <p class="mt-1 text-center text-xs text-muted-foreground">
+                      {t('firewall.managedInput', {
+                        ports: protectedPorts.join(', '),
+                        cidrs: managementCidrs.join(', '),
+                      })}
+                    </p>
+                  {/if}
                 </td>
               </tr>
             {/if}

@@ -96,6 +96,7 @@
   let loadingIncusInventory = $state({});
   let incusInventoryErrors = $state({});
   let haReadiness = $state(null);
+  let haClusterState = $state(null);
   let loadingHAReadiness = $state(false);
   let haReadinessError = $state('');
   let haViewMode = $state('easy');
@@ -770,6 +771,19 @@
     try {
       haReadiness = await api.getHAReadiness();
       incusHealing = await api.getIncusHealing().catch(() => null);
+      if (typeof api.haClusterStatus === 'function') {
+        try {
+          const cs = await api.haClusterStatus();
+          haClusterState = cs?.cluster_state || null;
+        } catch {
+          haClusterState = {
+            state: 'unknown',
+            reasons: [{ code: 'probe_unavailable', text: '' }],
+            allowed_actions: ['view_diagnostics'],
+            node_names: [],
+          };
+        }
+      }
       // Never overwrite a value the user is editing.
       if (!healingDirty && incusHealing?.threshold_seconds > 0) {
         healingSeconds = incusHealing.threshold_seconds;
@@ -1720,7 +1734,9 @@
               <p class="text-xs text-muted-foreground">{t('nodes.haNoReportedBlockers')}</p>
             {/if}
             {#if haReadiness.warnings?.length}
-              <div class="space-y-1 rounded border border-warning/30 bg-warning/10 p-2">
+              <div
+                class="space-y-1 rounded border border-warning/30 bg-warning/10 text-foreground p-2"
+              >
                 <p class="text-xs font-medium">{t('nodes.haWarningsTitle')}</p>
                 <ul class="list-disc space-y-0.5 pl-5 text-xs text-muted-foreground">
                   {#each haReadiness.warnings as warning (`${warning}`)}
@@ -1988,6 +2004,7 @@
             </div>
             <HaNodeOps
               readiness={haReadiness}
+              clusterState={haClusterState}
               advanced={haViewMode === 'advanced'}
               onChanged={() => checkHAReadiness({ silent: true })}
             />
@@ -2096,7 +2113,7 @@
         <p class="text-xs text-muted-foreground" role="status">{t('nodes.refreshing')}</p>
       {/if}
       <div
-        class="grid grid-cols-1 sm:grid-cols-2 gap-5 transition-opacity {refreshing
+        class="grid grid-cols-1 lg:grid-cols-2 gap-5 transition-opacity {refreshing
           ? 'opacity-70'
           : ''}"
         aria-busy={refreshing}

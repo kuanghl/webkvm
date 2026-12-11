@@ -30,7 +30,7 @@ import (
 )
 
 // serialSessions tracks the currently active SerialProxy WebSocket
-// per VM ID (vmID string -> *websocket.Conn), so a new connection can
+// per node and resolved VM, so a new connection can
 // force out a stale one instead of the two perpetually fighting over
 // the single libvirt console slot.
 var serialSessions sync.Map
@@ -39,7 +39,8 @@ var serialSessions sync.Map
 // it to the VM's serial console via virDomainOpenConsole.
 func (h *Handler) SerialProxy(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
-	if !h.checkConsoleTicket(w, r, id) {
+	target := h.consoleVM(r)
+	if !h.checkConsoleTicket(w, r, target.scope) {
 		return
 	}
 	if h.isRemote() {
@@ -73,14 +74,15 @@ func (h *Handler) SerialProxy(w http.ResponseWriter, r *http.Request) {
 	// every ~2s. Send a distinguishing close code first so that tab can
 	// tell "replaced by another tab" apart from "connection dropped" and
 	// stand down instead of fighting back.
-	if old, loaded := serialSessions.Swap(id, ws); loaded {
+	sessionKey := [2]string{h.consoleNodeID(), target.scope}
+	if old, loaded := serialSessions.Swap(sessionKey, ws); loaded {
 		oldWS := old.(*websocket.Conn)
 		_ = oldWS.WriteControl(websocket.CloseMessage,
 			websocket.FormatCloseMessage(4409, "replaced by a newer session"),
 			time.Now().Add(time.Second))
 		_ = oldWS.Close()
 	}
-	defer serialSessions.CompareAndDelete(id, ws)
+	defer serialSessions.CompareAndDelete(sessionKey, ws)
 
 	grace := 30 * time.Second // covers a full guest reboot cycle
 	deadline := time.Now().Add(grace)
@@ -88,7 +90,7 @@ func (h *Handler) SerialProxy(w http.ResponseWriter, r *http.Request) {
 	var stream compute.ConsoleStream
 	var oerr error
 	for {
-		stream, oerr = h.compute.OpenSerialConsole(id)
+		stream, oerr = target.backend.OpenSerialConsole(target.id)
 		if oerr == nil {
 			break
 		}
@@ -148,7 +150,7 @@ func (h *Handler) SerialProxy(w http.ResponseWriter, r *http.Request) {
 			var oerr error
 			ok := false
 			for i := 0; i < 40; i++ { // ~30s grace per reacquire
-				stream, oerr = h.compute.OpenSerialConsole(id)
+				stream, oerr = target.backend.OpenSerialConsole(target.id)
 				if oerr == nil {
 					ok = true
 					break
@@ -452,12 +454,11 @@ func (h *Handler) HostTerminal(w http.ResponseWriter, r *http.Request) {
 }
 
 // ResetVMPassword generates a new random password for a VM user.
-// It stores the new password and returns it once. The caller is
-// responsible for applying it to the guest (via cloud-init re-provision
-// or guest agent).
+// It applies the password through the guest agent and returns it once.
 func (h *Handler) ResetVMPassword(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
-	vm, err := h.compute.GetDomain(id)
+	target := h.consoleVM(r)
+	vm, err := target.domain()
 	if err != nil {
 		jsonErr(w, http.StatusNotFound, err.Error())
 		return
@@ -475,7 +476,7 @@ func (h *Handler) ResetVMPassword(w http.ResponseWriter, r *http.Request) {
 	// If it is missing (e.g. the VM was imported, not created through
 	// WebKVM), we cannot guess it — guessing "admin" is wrong now that
 	// system-group names are rejected, so fail with a clear instruction.
-	meta, _ := h.compute.GetVMMeta(id)
+	meta, _ := target.backend.GetVMMeta(target.id)
 	username := meta.CiUser
 	if username == "" {
 		jsonErr(w, http.StatusConflict, "this VM was not created with a WebKVM cloud-init user, so WebKVM does not know which user to reset. Log in with the serial console and change the password there, or re-create the VM with cloud-init provisioning.")
@@ -487,7 +488,7 @@ func (h *Handler) ResetVMPassword(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusInternalServerError, "failed to generate secure password: "+err.Error())
 		return
 	}
-	if err := h.compute.SetUserPassword(id, username, newPassword); err != nil {
+	if err := target.backend.SetUserPassword(target.id, username, newPassword); err != nil {
 		slog.Error("password_reset_failed", "vm_id", id, "user", username, "err", err)
 		h.vmActionErr(w, err, nil)
 		return
@@ -528,8 +529,8 @@ func generatePasswordString(length int) (string, error) {
 // embeds the terminal and connects with this ticket, so no long-lived
 // credentials ever travel in URLs.
 func (h *Handler) VMConsoleTicket(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "id")
-	if _, err := h.compute.GetDomain(id); err != nil {
+	target := h.consoleVM(r)
+	if _, err := target.domain(); err != nil {
 		jsonErr(w, http.StatusNotFound, err.Error())
 		return
 	}
@@ -539,7 +540,7 @@ func (h *Handler) VMConsoleTicket(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusInternalServerError, "issue ticket: "+err.Error())
 		return
 	}
-	bindConsoleTicket(tk, h.consoleNodeID(), id, auth.TicketTTL)
+	bindConsoleTicket(tk, h.consoleNodeID(), target.scope, auth.TicketTTL)
 	jsonResp(w, http.StatusOK, map[string]any{"ticket": tk, "expires_in": 30})
 }
 
@@ -548,7 +549,8 @@ func (h *Handler) VMConsoleTicket(w http.ResponseWriter, r *http.Request) {
 // single-use ticket). Same ownership gate as the /vnc route itself.
 func (h *Handler) VNCTicket(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
-	if _, err := h.compute.GetDomain(id); err != nil {
+	target := h.consoleVM(r)
+	if _, err := target.domain(); err != nil {
 		jsonErr(w, http.StatusNotFound, err.Error())
 		return
 	}
@@ -558,7 +560,7 @@ func (h *Handler) VNCTicket(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusInternalServerError, "issue ticket: "+err.Error())
 		return
 	}
-	bindConsoleTicket(tk, h.consoleNodeID(), id, auth.VNCTicketTTL)
+	bindConsoleTicket(tk, h.consoleNodeID(), target.scope, auth.VNCTicketTTL)
 	jsonResp(w, http.StatusOK, map[string]any{"vnc_ticket": tk, "expires_in": int(auth.VNCTicketTTL.Seconds())})
 }
 
