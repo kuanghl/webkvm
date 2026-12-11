@@ -59,7 +59,6 @@
 </script>
 
 <div class="space-y-3">
-  <!-- Barra de búsqueda y Categorías -->
   <div class="space-y-2">
     <!-- Buscador -->
     <div class="relative w-full">
@@ -86,11 +85,10 @@
       {/if}
     </div>
 
-    <!-- Píldoras de Categoría -->
     {#if categories.length > 0}
       <div
         role="tablist"
-        aria-label="Categorías"
+        aria-label={t('imageCatalog.categories')}
         class="flex items-center gap-1.5 overflow-x-auto pb-1 scrollbar-none"
       >
         {#each categories as cat (cat.id)}
@@ -100,10 +98,10 @@
             role="tab"
             aria-selected={isActive}
             onclick={() => (selectedCategory = cat.id)}
-            class="px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap transition-all flex items-center gap-1.5 cursor-pointer {isActive
+            class="px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap transition flex items-center gap-1.5 cursor-pointer {isActive
               ? isSuccess
                 ? 'bg-success text-success-foreground shadow-sm'
-                : 'bg-accent text-accent-foreground shadow-sm'
+                : 'bg-primary-strong text-primary-foreground shadow-sm'
               : 'bg-muted/60 hover:bg-muted text-muted-foreground hover:text-foreground border border-border/60'}"
           >
             <span>{cat.label}</span>
@@ -151,7 +149,7 @@
             selectedId = id;
             if (onselect) onselect(item);
           }}
-          class="flex flex-col text-left p-3.5 rounded-xl border transition-all cursor-pointer relative {isSelected
+          class="flex flex-col text-left p-3.5 rounded-xl border transition cursor-pointer relative {isSelected
             ? `${accentBorder} ${accentBg} ${accentRing} shadow-md`
             : 'border-border/70 bg-card/60 hover:bg-card hover:border-border hover:shadow-sm'}"
         >
@@ -163,7 +161,7 @@
               {#if isSelected}
                 <Icon name="check" size={12} class="{accentText} shrink-0" />
               {/if}
-              <span class="truncate">{getItemName(item)}</span>
+              <span class="truncate" title={getItemName(item)}>{getItemName(item)}</span>
             </span>
 
             <div class="flex items-center gap-1 shrink-0">

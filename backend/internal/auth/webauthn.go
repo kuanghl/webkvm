@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -47,6 +48,8 @@ func (u *WebAuthnUser) WebAuthnCredentials() []webauthn.Credential {
 		if c.RawJSON != "" {
 			var wc webauthn.Credential
 			if err := json.Unmarshal([]byte(c.RawJSON), &wc); err == nil {
+				// Login updates the stored counter separately from registration JSON.
+				wc.Authenticator.SignCount = c.SignCount
 				creds = append(creds, wc)
 				continue
 			}
@@ -70,23 +73,40 @@ type WebAuthnSession struct {
 	ID          string
 	Username    string
 	SessionData *webauthn.SessionData
+	verifier    *webauthn.WebAuthn // Retains the RP policy selected when the ceremony began.
 	CreatedAt   time.Time
 }
 
+const maxWebAuthnSessions = 1024
+
 // WebAuthnManager coordinates WebAuthn registration and authentication ceremonies.
 type WebAuthnManager struct {
-	cfg       *config.Config
-	mu        sync.RWMutex
-	instances map[string]*webauthn.WebAuthn
-	sessions  map[string]*WebAuthnSession
+	cfg      *config.Config
+	mu       sync.Mutex
+	sessions map[string]*WebAuthnSession
 }
 
 func NewWebAuthnManager(cfg *config.Config) *WebAuthnManager {
 	return &WebAuthnManager{
-		cfg:       cfg,
-		instances: make(map[string]*webauthn.WebAuthn),
-		sessions:  make(map[string]*WebAuthnSession),
+		cfg:      cfg,
+		sessions: make(map[string]*WebAuthnSession),
 	}
+}
+
+func (m *WebAuthnManager) storeSession(session *WebAuthnSession) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.reapStaleSessions()
+	if len(m.sessions) >= maxWebAuthnSessions {
+		var oldest *WebAuthnSession
+		for _, s := range m.sessions {
+			if oldest == nil || s.CreatedAt.Before(oldest.CreatedAt) {
+				oldest = s
+			}
+		}
+		delete(m.sessions, oldest.ID)
+	}
+	m.sessions[session.ID] = session
 }
 
 // reapStaleSessions removes expired sessions. Caller must hold m.mu Lock.
@@ -102,11 +122,10 @@ func (m *WebAuthnManager) reapStaleSessions() {
 // ResolveRPIDAndOrigin determines the Relying Party ID and Origins from config or request.
 func (m *WebAuthnManager) ResolveRPIDAndOrigin(r *http.Request) (string, []string, error) {
 	if m.cfg.WebAuthnRPID != "" {
-		origins := m.cfg.WebAuthnRPOrigins
-		if len(origins) == 0 {
-			origins = []string{originFromReq(r)}
+		if len(m.cfg.WebAuthnRPOrigins) == 0 {
+			return "", nil, fmt.Errorf("WEBAUTHN_RP_ORIGIN is required when WEBAUTHN_RP_ID is configured")
 		}
-		return m.cfg.WebAuthnRPID, origins, nil
+		return m.cfg.WebAuthnRPID, m.cfg.WebAuthnRPOrigins, nil
 	}
 
 	host := r.Host
@@ -124,8 +143,15 @@ func (m *WebAuthnManager) ResolveRPIDAndOrigin(r *http.Request) (string, []strin
 		}
 	}
 
-	reqOrigin := originFromReq(r)
-	origins := []string{reqOrigin}
+	if len(m.cfg.WebAuthnRPOrigins) != 0 {
+		return host, m.cfg.WebAuthnRPOrigins, nil
+	}
+
+	scheme := "https"
+	if r.TLS == nil && r.Header.Get("X-Forwarded-Proto") != "https" {
+		scheme = "http"
+	}
+	origins := []string{fmt.Sprintf("%s://%s", scheme, r.Host)}
 	if host == "localhost" {
 		origins = append(origins, "http://localhost:8080", "https://localhost:8080", "https://localhost:8081", "http://localhost:8081", "http://localhost:5173", "https://localhost:5173")
 	}
@@ -133,48 +159,22 @@ func (m *WebAuthnManager) ResolveRPIDAndOrigin(r *http.Request) (string, []strin
 	return host, origins, nil
 }
 
-func originFromReq(r *http.Request) string {
-	if orig := r.Header.Get("Origin"); orig != "" {
-		return strings.TrimRight(orig, "/")
-	}
-	scheme := "https"
-	if r.TLS == nil && r.Header.Get("X-Forwarded-Proto") != "https" {
-		scheme = "http"
-	}
-	return fmt.Sprintf("%s://%s", scheme, r.Host)
-}
-
-// GetWebAuthn returns or creates a WebAuthn relying party instance for the request.
+// GetWebAuthn creates a WebAuthn relying party instance for the request.
 func (m *WebAuthnManager) GetWebAuthn(r *http.Request) (*webauthn.WebAuthn, error) {
 	rpid, origins, err := m.ResolveRPIDAndOrigin(r)
 	if err != nil {
 		return nil, err
 	}
 
-	key := fmt.Sprintf("%s|%s", rpid, strings.Join(origins, ","))
-	m.mu.RLock()
-	inst, ok := m.instances[key]
-	m.mu.RUnlock()
-	if ok {
-		return inst, nil
-	}
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if inst, ok = m.instances[key]; ok {
-		return inst, nil
-	}
-
 	wa, err := webauthn.New(&webauthn.Config{
 		RPDisplayName: "WebKVM",
 		RPID:          rpid,
-		RPOrigins:     origins,
+		RPOrigins:     slices.Clone(origins),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("initialize webauthn: %w", err)
 	}
 
-	m.instances[key] = wa
 	return wa, nil
 }
 
@@ -192,21 +192,19 @@ func (m *WebAuthnManager) BeginRegistration(u *models.User, r *http.Request) (*p
 	}
 
 	sessionID := uuid.NewString()
-	m.mu.Lock()
-	m.reapStaleSessions()
-	m.sessions[sessionID] = &WebAuthnSession{
+	m.storeSession(&WebAuthnSession{
 		ID:          sessionID,
 		Username:    u.Username,
 		SessionData: sessionData,
+		verifier:    wa,
 		CreatedAt:   time.Now(),
-	}
-	m.mu.Unlock()
+	})
 
 	return creation, sessionID, nil
 }
 
 // FinishRegistration verifies the client's credential creation response.
-func (m *WebAuthnManager) FinishRegistration(u *models.User, sessionID, credName string, bodyBytes []byte, r *http.Request) (*models.WebAuthnCredential, error) {
+func (m *WebAuthnManager) FinishRegistration(u *models.User, sessionID, credName string, bodyBytes []byte) (*models.WebAuthnCredential, error) {
 	m.mu.Lock()
 	session, ok := m.sessions[sessionID]
 	if ok {
@@ -214,16 +212,11 @@ func (m *WebAuthnManager) FinishRegistration(u *models.User, sessionID, credName
 	}
 	m.mu.Unlock()
 
-	if !ok || session.SessionData == nil {
+	if !ok || session.SessionData == nil || session.verifier == nil {
 		return nil, fmt.Errorf("invalid or expired webauthn registration session")
 	}
 	if session.Username != u.Username {
 		return nil, fmt.Errorf("webauthn registration session user mismatch")
-	}
-
-	wa, err := m.GetWebAuthn(r)
-	if err != nil {
-		return nil, err
 	}
 
 	parsed, err := protocol.ParseCredentialCreationResponseBody(bytes.NewReader(bodyBytes))
@@ -232,7 +225,7 @@ func (m *WebAuthnManager) FinishRegistration(u *models.User, sessionID, credName
 	}
 
 	webUser := &WebAuthnUser{User: u}
-	cred, err := wa.CreateCredential(webUser, *session.SessionData, parsed)
+	cred, err := session.verifier.CreateCredential(webUser, *session.SessionData, parsed)
 	if err != nil {
 		return nil, fmt.Errorf("verify credential creation: %w", err)
 	}
@@ -286,21 +279,19 @@ func (m *WebAuthnManager) BeginLogin(u *models.User, r *http.Request) (*protocol
 		username = u.Username
 	}
 
-	m.mu.Lock()
-	m.reapStaleSessions()
-	m.sessions[sessionID] = &WebAuthnSession{
+	m.storeSession(&WebAuthnSession{
 		ID:          sessionID,
 		Username:    username,
 		SessionData: sessionData,
+		verifier:    wa,
 		CreatedAt:   time.Now(),
-	}
-	m.mu.Unlock()
+	})
 
 	return assertion, sessionID, nil
 }
 
 // FinishLogin verifies the client's assertion response.
-func (m *WebAuthnManager) FinishLogin(sessionID string, findUser func(rawID, userHandle []byte) (*models.User, error), bodyBytes []byte, r *http.Request) (*models.User, *models.WebAuthnCredential, error) {
+func (m *WebAuthnManager) FinishLogin(sessionID string, findUser func(rawID, userHandle []byte) (*models.User, error), bodyBytes []byte) (*models.User, *models.WebAuthnCredential, error) {
 	m.mu.Lock()
 	session, ok := m.sessions[sessionID]
 	if ok {
@@ -308,13 +299,8 @@ func (m *WebAuthnManager) FinishLogin(sessionID string, findUser func(rawID, use
 	}
 	m.mu.Unlock()
 
-	if !ok || session.SessionData == nil {
+	if !ok || session.SessionData == nil || session.verifier == nil {
 		return nil, nil, fmt.Errorf("invalid or expired webauthn login session")
-	}
-
-	wa, err := m.GetWebAuthn(r)
-	if err != nil {
-		return nil, nil, err
 	}
 
 	parsed, err := protocol.ParseCredentialRequestResponseBody(bytes.NewReader(bodyBytes))
@@ -330,7 +316,7 @@ func (m *WebAuthnManager) FinishLogin(sessionID string, findUser func(rawID, use
 		return &WebAuthnUser{User: u}, nil
 	}
 
-	resUser, cred, err := wa.ValidatePasskeyLogin(handler, *session.SessionData, parsed)
+	resUser, cred, err := session.verifier.ValidatePasskeyLogin(handler, *session.SessionData, parsed)
 	if err != nil {
 		return nil, nil, fmt.Errorf("validate passkey login: %w", err)
 	}
@@ -362,14 +348,11 @@ func (m *WebAuthnManager) FinishLogin(sessionID string, findUser func(rawID, use
 // did not advance although the authenticator uses counters) means the
 // passkey may have been copied; refuse the login.
 func credentialAfterLogin(stored *models.WebAuthnCredential, lib *webauthn.Credential) (*models.WebAuthnCredential, error) {
-	if lib == nil {
-		return stored, nil
+	if stored == nil || lib == nil {
+		return nil, fmt.Errorf("verified passkey not found")
 	}
 	if lib.Authenticator.CloneWarning {
 		return nil, fmt.Errorf("passkey sign counter did not advance: possible cloned authenticator")
-	}
-	if stored == nil {
-		return nil, nil
 	}
 	c := *stored
 	c.SignCount = lib.Authenticator.SignCount

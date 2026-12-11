@@ -6,9 +6,311 @@ and [Semantic Versioning](https://semver.org/).
 
 Spanish version: [CHANGELOG.es.md](CHANGELOG.es.md).
 
+## [0.1.17-fix01] — 2026-12-07
+
+- Prevent missing `/etc/webkvm` or libvirt directories from blocking service startup, and recreate the configuration directory before standalone updates.
+
+## [0.1.19] — 2026-12-11
+
+- "Backup now" on a KVM VM now resolves the VM's canonical ID before the run, so it actually backs up the machine instead of finishing successfully with only the config archive; the per-VM backup history matches by the same ID.
+- Deleting a VM with its disks now removes the whole qcow2 backing chain, including the base left behind by an external snapshot, while keeping shared or foreign bases untouched.
+- Deleting a snapshot that still has newer snapshots now fails with 409 instead of deleting the whole chain, and scheduled snapshot retention no longer cascades through it; deleting a VM also removes its snapshot overlay volumes.
+- A failed restore no longer leaves extracted disks behind, a failed backup run can no longer displace good restore points in retention, and a panicking job is marked failed instead of staying `running` forever; scheduled backup runs can no longer take the server down.
+- Proxmox Backup Server becomes a backup target (`pbs`): repository, namespace, fingerprint and optional encryption, driven by `proxmox-backup-client` for upload, listing, restore and per-snapshot removal (`snapshot forget`), never a group prune. Verification is performed by the PBS server and incremental mode is rejected.
+- Restoring from PBS now maps the snapshot name the listing exposes (`webkvm-pbs-<run>.pxar`) back to its run; picking it used to fail with "PBS restore file not found" after downloading the whole snapshot.
+- Restoring a container archive no longer fails the safety check on the symlinks a real root filesystem contains (`/etc/alternatives`, `/etc/ssl/certs`): absolute symlinks and relative ones that stay inside are accepted, while members written through an absolute symlink, absolute hardlink targets and paths that escape the extraction directory are still rejected.
+- Importing a container backup exported with the default `.tar.zst` format works again: the zstd wrapper is expanded before the Incus restore, which only accepts gzip.
+- Importing a container backup whose name is already taken now answers 409 with a clear message instead of a 500 from the restore step, and an explicit `name` is checked before the backend is touched.
+- API tokens now require the operator role: a viewer can no longer mint a long-lived credential from the web session.
+- A failed web login no longer bans the source IP host-wide: the web jail drops only the panel port, so five bad passwords behind a shared NAT no longer take SSH and the rest of the management plane down for 15 minutes. SSH bans keep the blanket drop.
+- Exporting a container to Proxmox writes `limits.memory` in the MB number `pct.conf` expects (`512MiB` no longer becomes `512MIB`, which Proxmox and the importer reject), so a WebKVM export can be imported back.
+- Close the security review backlog: logins now require a JSON body and a trusted origin, pending MFA is bound to the session epoch and one-time codes are only consumed after a durable write, passkey sign counters are persisted, session revocation is fsynced and logout/refresh fail instead of acknowledging a non-durable revoke, and refresh is rate-limited. Console tickets are bound to the resolved node and VM (clipboard included), guest execution and metrics history authorize the canonical workload, and VM updates resolve the backend once.
+- Harden storage and quotas end to end: disk and ISO moves, uploads, attachments and replacements prove volume ownership and exact identity; shared ISOs only attach as read-only optical media; uploaded disks are owner-only; detached volumes count toward quotas; imports reserve quota before publishing ownership and roll back only the files they created; backups verify host keys over SFTP, preserve raw bytes and bounded archive writes, and retention ignores unknown scopes.
+- Bound request handling: non-upload bodies are capped at 1 MiB with a 60 s read timeout while bulk uploads extend the deadline per read, cloud-init templates use single-pass placeholder substitution capped at 1 MiB and 32 snippet references, audit listing tolerates records above 1 MiB, and appliance disks are staged and published atomically with ownership recorded before attach. The CLI verifies TLS by default, refuses HTTPS-to-HTTP downgrades and scopes cached sessions to the server origin.
+- Deliberate deviation from the upstream patch set: KVM clone quota is charged to the caller, not the source VM owner, so a user without quota cannot clone a shared VM and spend someone else's allowance. The obsolete filename-sweep test was dropped with the exact-volume cleanup it covered.
+
+- Add migration from Proxmox VE in its own admin-only **Migración** section: a QEMU VM or an LXC container is pulled over SSH and enters the same hardened import path as a restore. The node wizard walks through four steps and three ways to connect (root password, an existing token, or preparing the node by hand with the exact `pveum` commands and the cluster key), then lists what it created: role, user, token, authorised key and pinned fingerprints. *Disconnect* removes all of it, including the key in the node's `authorized_keys`. Every connected node stays in the list with its own test and disconnect.
+- Check before migrating: each guest gets a preflight of space, node tools, pool, name and network, and Import stays disabled while a line fails. Several guests can be ticked and are imported one at a time; a failure does not stop the rest and can be retried. A report separates what was created, what was not migrated (snapshots, EFI variables, TPM) and the failures.
+- Browse the Proxmox node's folders from the migration wizard and the export card: the picker walks subfolders over the pinned SSH connection, shows free space, and stays read-only. Paths are validated server-side (absolute, no `..`, no control characters, `/proc`, `/sys` and `/dev` denied), the listing is capped at 500 entries and every call times out after 5 seconds.
+- Export an Incus container to a Proxmox node in the opposite direction: the card picks a saved node, a container, a destination folder and an optional VMID; the server asks the node for a free VMID, converts the export to a `vzdump` archive, checks free space, uploads it over SFTP, verifies the remote size and removes every temporary on failure. The source container is never stopped or started, and KVM guests stay disabled because Proxmox needs VMA, which is not implemented.
+- Snapshots are now listed by name in the inventory and the preflight, and the import report says plainly that they do not travel: neither `vzdump` nor an Incus backup carries them.
+- Rename the import checkbox to "Start on node reboot", because it only sets `boot.autostart` and does not start the copy.
+- Let the operator choose the node's temporary directory instead of assuming `/var/tmp`, for nodes with a small root filesystem; the preflight checks free space there.
+- Find Proxmox nodes on the server's local network from the page or with `webkvm-cli pve discover`; `webkvm-cli pve preflight` runs the same checks and exits 1 when one fails.
+- Container (Incus) directory pools now measure their own directory, so their card shows pool contents and availability like the KVM and ISO pools instead of "usage not reported". The walk is bounded and cached, and a pool it cannot finish is still reported as unknown rather than with a partial number.
+- Show the local folder picker when creating a container (Incus) storage pool as a directory, as the KVM, ISO and backup pools already do.
+- Raise form field borders to 3:1 in all three themes, make the mobile drawer keyboard accessible (`aria-expanded`, Escape, focus kept inside), keep heading levels in order, and let page descriptions and wizard steps wrap instead of being cut.
+- Lift functional 10px text to 11px, set the sidebar group labels in sentence case, animate named properties instead of `transition-all`, hide decorative icons from screen readers, flatten nested cards, and remove the unused gradient data.
+- Require a running Incus container to be stopped before deletion, and explain when a KVM vCPU change needs a shutdown and start.
+- Fix alert and CPU flag count text, and give the MultiView toolbar localized titles plus accessible names and pressed states for its icon and toggle controls.
+- Remove local metric history and rollups when an instance is deleted.
+
+- Close four ways past a role: the migration `mode` is now a fixed choice instead of a shell fragment, a volume's team membership comes from the teams store (a removed team no longer grants access), `UpdateDisk` proves disk ownership the way `CreateDisk` does, and concurrent Proxmox source saves keep every node (locked write plus a unique temporary file).
+- Apply disk quotas to copies and cross-pool moves, charge a clone to the user who asks for it, and move the volume-owner records with the disks when a VM changes pool.
+- Fix a panic on a malformed node fingerprint, bracket a non-default SSH port in `known_hosts`, support IPv6 node hosts, save the SSH key path of an adopted node, and stop a preflight from reporting OK when a check could not run.
+- Import a guest under the name the archive reports when no name is given, validate the name and the pool purpose before `vzdump` runs, and give a default path only to dir-backed container pools.
+- Report a container pool whose directory is missing as "usage not reported" instead of a confident 0 B.
+- Keep the accent bright on the dark themes so accent text stays legible, while filled buttons use a darkened shade that passes AA; every filled chip, tab and button that still painted white text on the bright accent was moved to that shade. A token test now fails if a theme drops below 4.5:1 or a component puts white text on the accent again. Also restore one 3:1 focus outline, make the off switch visible, restore the primary button's hover, and turn the storage tab strip into real tabs.
+- Keep the migration wizard's primary action visible at 390 px, stop repeating the first-run buttons on an empty VM list, fit the storage pools in one row with free space shown, and align System status with its stat cards.
+- Stop the ISO download polling from spinning forever, show volume-listing errors instead of an empty pool, block a second password submit, and show dates instead of file prefixes in the last backups.
+- Let the import dialogs choose the copy's network: keep the container's address, switch the first NIC to DHCP, or set a new static IP (written inside `/etc/network/interfaces`). A warning is added when that IP already answers on the LAN (ARP, ICMP or TCP), and the copy gets a new MAC unless you tick *keep MAC*. This also fixes the Incus update that silently failed with "Volatile idmap keys can't be deleted", which had been preventing the chosen network and autostart from applying.
+- Keep a migrated LXC container's network: the vzdump importer now reads `net0…netN` and creates the matching NIC (interface name, MAC, bridge with `vmbr0 → br0`), plus `unprivileged`, `nesting` and `onboot`. The address stays in the container's own `/etc/network/interfaces`, because Incus rejects a static IP on an unmanaged bridge. Exporting back to Proxmox writes `net0` again, so the round trip no longer loses the NIC.
+- Harden local accounts: passwords need 12 characters (16+ needs no mix), bcrypt moves to cost 12 with a transparent rehash on the next login, backup codes are stored only as bcrypt hashes and migrated when an older file is loaded, and missing or disabled accounts no longer answer faster than real ones.
+- Show a fingerprint command the node actually accepts: `ssh-keygen` takes one `-f` per run, so the manual step now loops over every host key instead of failing with "Too many arguments".
+- Make the narrow layouts hold: long bond labels wrap instead of running past the edge, the per-interface actions and node cards get room before splitting in two, and the storage tab strip fits at 1440 px and scrolls only below that.
+
+## [0.1.18-fix01] — 2026-12-07
+
+- An Incus dir pool no longer shows the host filesystem's used space as its own. The pool card and the LXC tab say "usage not reported" and the metrics skip the pool, while the capacity stays; a real usage needs a filesystem walk and is not claimed here.
+- A running libvirt pool that points to a directory belonging to another instance is no longer redefined at this server's data directory. The conflict is logged and the pool is left serving its owner; a stopped or orphaned pool is still recreated.
+- Creating a storage pool that fails now logs the pool name, type, purpose, path and cause, so a 500 leaves a server-side trail.
+
+## [0.1.18] — 2026-12-07
+
+- Deleting a team now retires its name: access it used to grant through the legacy group list stays revoked, and a restart does not recreate the team. Creating a team with that name again clears the retirement.
+- Deleting a VM with its disks keeps the ownership record of every disk the sweep has to preserve (locked, in use, or the base of a linked clone), so it stays with its owner and keeps counting against the quota.
+- Resizing a volume records its new size, so a grown standalone volume is billed against the quota with its real capacity.
+- VM creation holds its disk reservation on both paths, new disk and existing disk, so two concurrent creations cannot overrun the quota; the reservation lasts 30 minutes instead of 5.
+- The mutating-route test fails when a route group is assigned to a variable it cannot follow, and the live device detach waits on a deadline instead of a fixed sleep.
+- On touch screens every button, link, field and switch meets the 44 px target, badges are no smaller than 10 px, and a truncated label carries its full text in a tooltip. The storage tab strip keeps its width and fades the edge that still has tabs.
+- VM creation checks existing disks against global and pool quotas, and disk inspection uses the validated canonical path.
+- Storage volumes now carry an owner. Resizing, moving, attaching an existing disk and a VM's disk sweep require the volume to belong to the caller or to one of their groups; a sweep keeps and reports volumes owned by somebody else. Volumes with no recorded owner (created outside WebKVM, or not attributable during migration) stay admin-only.
+- The role used for authorization is re-read from the user record on every request: demoting an administrator, deactivating an account or deleting it takes effect on the next request instead of waiting for the session token to expire. Console tickets resolve the role the same way.
+- Pool visibility fails closed when the user store or the user record is missing, and the server refuses to start without a user store.
+- A regression test fails when a mutating API route is registered without a role or capability guard.
+- Uploaded standalone disks count against disk quota from then on, so repeated uploads can no longer accumulate outside the quota; powering on an existing VM is not blocked by them.
+- Disk quota is reserved for the duration of a VM creation, so two concurrent creations can no longer both pass the check against the same usage and overrun the quota.
+- The quota report exposes a read-only `unassigned` bucket: instances and disks that belong to no account (VMs with no recorded owner), so an administrator can see capacity sitting outside every quota.
+- Groups are now first-class teams with membership managed by administrators (`/api/teams`). Existing free-form group lists are migrated on the first start. A name that exists as a team is governed by the team, so removing a member revokes access even if the user's legacy group list still names it, and a restart does not restore the membership. Teams govern VM access only, not quotas.
+- Deleting a VM now requires its owner or an administrator, even when another operator has access through a group or tag.
+- Users with a global or applicable pool disk quota cannot create standalone volumes until ownership and usage can be tracked; an administrator can manage them.
+- Passkey login uses discoverable credentials without revealing whether a user exists. WebAuthn origins come from the server host or configuration; `WEBAUTHN_RP_ORIGIN` is required with `WEBAUTHN_RP_ID`. Pending ceremonies are capped.
+- The task drawer distinguishes unavailable history from an empty result, offers a retry and keeps previously loaded history if a refresh fails.
+- Metric history queries allocate each series once for its actual sample count, reducing temporary memory without changing retention or filling missing samples with zeroes.
+- Backup retention keeps runs shared by retained incremental chains, stops when dependencies cannot be verified, and preserves the chain catalog when deletion only partially succeeds.
+- The standalone updater restores the previous binary if startup or the health check fails. Published releases include a verified updater script, and a release workflow cannot publish artifacts under a tag that points at a different commit.
+- System Status shows the actual stable release or source commit offered for update, reports failed checks separately, and offers the stable release to installations running a candidate of the same version.
+- KVM clones and cached-image deployments publish new disks without replacing existing files. Run a clone on the WebKVM server that manages the source disks.
+- Settings labels and tooltips follow the selected language across English, Spanish and Catalan.
+- New Cloud-Init users require a password for sudo unless passwordless sudo is selected. The Ansible preset enables passwordless sudo and displays a warning. New Incus containers require explicit, authorized opt-in for nesting.
+- KVM PCI passthrough requires an enabled IOMMU. The hardware tab explains when PCI inventory or IOMMU diagnostics are unavailable.
+- WebKVM audits external instance creation, deletion and updates across projects on the connected local Incus daemon. The audit entry records the instance name, project and type when available.
+- Confirmed instance creation returns the instance ID and a warning when a follow-up read or setup step fails. A failed KVM definition only rolls back the new root disk when libvirt confirms the request's UUID is absent.
+- The creation wizard prevents duplicate submissions, blocks reuse of VM disks already in use, and marks SPICE availability. Cloud-init passwords can contain 6–64 characters.
+- Container forms label privileged mode directly and save CPU changes without sending KVM hardware settings. Container responses omit Secure Boot, TPM, watchdog and serial port flags.
+
+## [0.1.16-fix01] — 2026-12-04
+
+- System Status checks the configured GitHub upstream for source updates, even when the release version has not changed.
+
+## [0.1.16] — 2026-12-02
+
+Fix release: the web node join works again on the pcs releases that ship with
+Ubuntu 24.04 and Debian 13, without reopening the pcsd token exposure that
+v0.1.15 closed. A read-only audit of the UI also turned up a set of creation and
+telemetry bugs, fixed here.
+
+### Added
+
+- **pcsd pin visibility**: `GET /api/modules/ha/cluster/status` now returns `pcsd_pins` (host → pinned) and `ClusterStateBadge` shows `N/M pcsd certificates pinned`, naming the nodes that are not. The pin store is trust-on-first-use, so an operator must be able to see whether a node's pin is missing or stale without opening the JSON by hand.
+- **Release evidence gate**: `scripts/check-ha-evidence.sh`, `make release-check` and an `HA evidence gate` step in `release.yml` fail the release when §10 of _both_ HA runbooks has no entry citing the version being released. The rule existed only as prose and was violated once: v0.1.15 shipped with a join that could not work on `pcs 0.12`.
+- **VM audit detail**: `vm.create` now records the instance type and hypervisor, and `vm.update` records the VM name, its type and every changed field with its old and new value (`vcpus`, `ram_mb`, `disk_gb`, OS, chipset, secure boot, TPM). The update row used to be `detail: nil`, so the trail could not answer "what changed on which VM".
+- **Effective firewall policy is visible**: `GET /api/firewall/host` returns `management_cidrs` and the host firewall page shows that ports 22 and 8080 are always restricted to those subnets, instead of claiming "no input rules" while the drop rule was live.
+
+### Fixed
+
+- **A retry while the join is in flight now returns the same job**: the state gate ran before the idempotency lookup, so repeating a `POST /api/modules/ha/cluster/nodes` with the same `idempotency_key` answered `409 action_not_allowed join_job_running` instead of replaying `job_id`. The key exists exactly for that case. `TestAddHAClusterNodeReplaysInFlightJobInsteadOfRefusing` pins it.
+- **The DNS-coherence refusal explains itself**: the error now shows what the name resolves to and the exact `/etc/hosts` line to add, instead of only "does not match".
+- **Web join was impossible on `pcs 0.12`**: `pcs` stopped writing `ssl_cert` into `/var/lib/pcsd/known-hosts`, so the fail-closed pinning added in 0.1.15 had nothing to verify against and every join preflight was rejected. WebKVM now records the pcsd certificate fingerprint when the operator authenticates a node (`pcs host auth`), stores it in `DATA_DIR/pcsd-pins.json` (mode `0600`, written atomically) and verifies every later probe against that pin; `known-hosts.ssl_cert` is still honoured for older pcs releases. A node already trusted in `known-hosts` but authenticated before this release learns its pin on first contact (same model as SSH `known_hosts`), so upgrading does not force a re-authentication. If the certificate cannot be read, authentication and the probe fail with `pcsd_pin_missing`, so the problem shows up at the step that can fix it.
+- **A failed verification no longer marks a completed removal as failed**: `verifyTargetCannotRejoin` runs after `pcs cluster node remove`, which cannot be undone. A missing pin or missing trusted host is now reported as a limitation in the job log instead of failing the job with the node already removed.
+- **Dev dependency advisories**: `minimatch` 11.0.3 → 11.0.10 (`GHSA-cf2h-pxjq-68xw`), `cross-spawn` 7.0.6 → 7.1.2 (`GHSA-ghv9-86vm-4v8m`) and `ws` 8.21.3 → 8.23.1 (`GHSA-37g9-w4hg-h9qr`). All three are build/test-only; `npm audit` is clean and nothing reaches the shipped bundle.
+- **The container wizard no longer creates a KVM VM**: with Incus disabled the request fell through to libvirt, which ignores the type and created a KVM domain labelled as a VM while the operator had asked for a container. The API now fails closed with `409 container_backend_disabled` and the Review step disables Create with the reason.
+- **The VM card no longer mislabels the network**: a bridge-attached interface has only `<source bridge='...'>`, so `Network` was empty and the card fell back to the libvirt `default` network. The applied bridge (`br0`) is now read from the domain XML. The VM was on `br0` all along; the card was wrong.
+- **Node uptime is the host's, not the backend's**: the node card showed `time.Since(startedAt)`, so restarting webkvm looked like a host reboot and produced a false "unregistered reboot" finding. `/api/health` now reports `host_uptime_sec` from `/proc/uptime` (older nodes fall back to the process uptime) and the local probe reads it too.
+- **One RAM definition**: the dashboard counted page cache as used (`MemFree` was matched before `MemAvailable` in `/proc/meminfo`), so an idle host with 1.2 GB in use showed 71.7% while the node card showed 8%. Both now use `MemAvailable`.
+- **Per-pool storage is the pool's own content**: libvirt reports the filesystem allocation for a dir pool, so every dir pool on the same filesystem showed the same number (an empty ISO pool read as ~15 GB). Dir pools now sum their volumes.
+- **The network gateway is the real default route**: `gatewayFromCIDR` assumed the bridge IP is the gateway, which only holds for NAT bridges; on `br0` it returned the host's own address. The default route (`/proc/net/route`) now wins, with the old behaviour kept for NAT bridges.
+- **Users and Audit use the same timezone**: the Users page rendered the raw UTC timestamp while the Audit page converted to local time, so the same login appeared an hour apart. Both render local time.
+- **"Backed up:" no longer claims coverage that does not exist**: the backup target label described the VM filter, not a completed backup, so a target with zero schedules read "Backed up: all VMs". The label is now "Covers:".
+- **The audit log states its coverage**: the subtitle promised "immutable traceability"; it now says the log records logins, security events and WebKVM operations, and that changes made directly through Incus or libvirt can be absent. An empty search is not evidence that nothing happened.
+- **Container creation fails closed on the real backend, not the setting**: with the Incus flag on but the daemon socket missing (Incus never installed), the effective backend stayed KVM-only and a container request created a KVM VM. The handler now asks the compute backend whether it has an Incus secondary (`container_backend_unavailable`) instead of trusting `server.incus_enabled`. Creating a container _pool_ fails closed the same way: without Incus it used to become a libvirt dir pool labelled "container", which the wizard then offered as real.
+- **Container pool path is genuinely optional**: an empty path reached the libvirt XML validator and failed with `invalid target path "" (must be absolute)`. Container pools now default to `DATA_DIR/pools/<name>`, matching what the form promised.
+- **VLAN hint for host bridges**: the VM card said "network not found" for `br0` because it looked it up as a libvirt network. Host bridges now report their real `vlan_filtering` state.
+- **The host terminal stops its 60-second reconnect loop**: `/bin/login` exits an idle login prompt after 60s, the socket closed and the client reconnected forever, writing a connect/disconnect pair into the audit log every minute (852 events from one tab). After two short-lived host sessions the client stops and explains why; VM consoles keep retrying.
+- **Guest-agent hint is distro-neutral**: it hardcoded `apt`; it now points at the distribution's package manager (apt, dnf, pacman or apk).
+- **IOMMU passthrough warns about the whole group**: attaching a group passes every device in it to the VM, which the card now says before the operator clicks.
+- **Accessibility/i18n**: the sidebar no longer has two entries called "System"/"Sistema", and every "View JSON" button in the audit log has an accessible name with the action and timestamp.
+
+### Docs
+
+- **HA runbook §10.5** records the `v0.1.15-fix01` revalidation that found the join defect, including the `known-hosts` evidence on `pcs 0.12.1`.
+- **`RELEASING.md` §8**: the runbook entry must cite the published tag, and CodeQL alerts on HA paths are reviewed and dismissed with a written justification before tagging.
+
+### Known limitations
+
+- **Settings descriptions are English-only**: the text under each setting comes from the backend schema (`configstore/defaults.go`), which has no translations, so the Spanish UI shows English help there. Localizing the schema is a separate feature, not a one-file fix.
+
+## [0.1.15] — 2026-11-29
+
+Cluster lifecycle automation and HA safety release: fail-closed Proxmox VE host refusal, honest module-disable acknowledgement, async host-auth / node-join / graceful node-remove jobs, and a server-derived cluster state machine.
+
+### Added
+
+- **Proxmox-managed host refusal**: `ha.PVEManaged` checks `/etc/pve` mounts, `/etc/pve/corosync.conf`, the `pve-cluster` unit, and `pveversion` + `corosync.conf`, failing closed on probe errors. HA cluster, module, workload, maintenance, and released-VM mutation endpoints refuse execution with HTTP `409` (`PROXMOX_MANAGED`); `ClusterEnv.Plan`, `SetupManager`, `HostAuth`, `JoinClusterNode`, and `RemoveClusterNode` enforce the same guard, and the UI locks HA mutations while pointing to the Ubuntu VM + `fence_pve` deployment model.
+- **Honest `modules.cluster_ha` disable confirmation**: `PUT /api/modules/ha/disable` (alongside `POST`) and `PUT /api/settings` refuse to disable `modules.cluster_ha` with HTTP `409` (`PACEMAKER_RUNNING`) unless `acknowledgePacemakerRunning: true` is sent whenever `corosync`/`pacemaker` are active or their service state cannot be read (fail-closed); a running HA job blocks the disable with `409 cluster_operation_busy` regardless of the acknowledgement. Disabling never stops cluster services; `ClusterModuleCard` requires an acknowledgement checkbox in the confirmation dialog and re-probes live cluster state when re-enabled.
+- **Web cluster host auth and async node join**: `POST /api/modules/ha/cluster/auth` executes `pcs host auth -u <user> <hosts...>` with credentials held only in memory and passed via an isolated PTY with echo disabled and secret scrubbing (`sysutil.OSCommandRunner.RunPTY`), never on argv, disk, or logs. `POST /api/modules/ha/cluster/nodes` runs an async join job (`GET /api/jobs/{id}`) with `idempotency_key` deduplication, 8 blocking preflights (not already in cluster, forward/reverse DNS coherence, time sync, `pcs`/`corosync`/`pacemaker` version compatibility, unclustered joiner check, cluster health, port 2224/5405 reachability, and CIB + `corosync.conf` backup), `pcs cluster node add --start --enable`, online verification, mid-way joiner cleanup on failure, and `ClusterNodeJoin` UI.
+- **Server-derived cluster state machine**: `ha.DeriveClusterState` / `ProbeClusterState` computes `absent`, `forming`, `formed`, `degraded`, `removing`, or fail-closed `unknown` fresh on every `GET /api/modules/ha/cluster/status` from live `crm_mon`, CIB, `corosync.conf`, systemd, and DRBD probes plus active/interrupted transition markers (`ha-transition.json`), returning `reasons[]` and `allowed_actions[]`. Mutation handlers enforce `allowed_actions` server-side (`409 action_not_allowed`), and `ClusterStateBadge`, `ClusterWizard`, `ClusterModuleCard`, `HaNodeOps`, and `Nodes` gate actions accordingly.
+- **Web graceful node removal**: `DELETE /api/modules/ha/cluster/nodes/{name}` launches an async removal job (`GET /api/jobs/{id}`) requiring exact typed node-name confirmation (`400 confirmation_required`), supporting `idempotency_key` deduplication, 5 blocking preflights (online/clean non-local target, no active or exclusively pinned workloads, DRBD redundancy check refusing last `UpToDate` replica with `last_drbd_replica` or `<2` surviving `UpToDate` replicas with `storage_redundancy_risk`, surviving quorum and `auto_tie_breaker` check, and CIB + `corosync.conf` backup), evacuation if needed, resumable `pcs cluster node remove`, verification that the target cannot auto-rejoin, rejoin CLI guidance, and `ClusterNodeRemove` UI.
+- **i18n**: added `en`, `es`, and `ca` translations for all new cluster lifecycle, Proxmox refusal, and module-disable strings.
+
+### Fixed
+
+- **HA join/remove deadlock**: the join and remove single-flight checks acquired `joinMu` and `removeMu` in opposite orders, so a concurrent `POST /cluster/nodes` and `DELETE /cluster/nodes/{name}` could deadlock the HA API and every status probe behind it. Both flags are now atomic, and `TestJoinAndRemoveRunningChecksDoNotDeadlock` pins the fix.
+- **pcsd TLS pinning fails closed**: the joiner probe now refuses the connection when `known-hosts` carries no `ssl_cert`, instead of sending the pcsd token to a peer whose certificate it cannot verify.
+- **Join idempotency is scoped per host**: replaying an `idempotency_key` with a different `host` no longer returns the first host's job.
+- **No false success in the join/remove UI**: a 2xx response without `job_id` now surfaces an error instead of "removed/joined successfully".
+- **Retries replay instead of duplicating**: `ClusterNodeJoin` and `ClusterNodeRemove` keep the same `idempotency_key` across retries, so a lost response replays the original job instead of queueing a second join/removal.
+- **`ApplyLiveSettings` schema parity**: `POST /api/settings/apply-live` now handles every `HotReload: true` field in `configstore.DefaultSchema()`, verified by `TestApplyLiveSettings_CoversAllHotReloadSchemaFields`.
+- **Pacemaker XML & DRBD health probes**: `parsePacemakerStatusXML` now extracts `last_update`, `current_dc@present`, node `unclean`/`pending`/`health`, resource `failed`/`blocked`/`orphaned`/`managed`, and `<failures>` count, and `DRBDIssue` tracks `Open`, allowing `DeriveClusterState` to detect stale probes, missing DC, unclean nodes, failed/blocked resources, and active-resource DRBD disconnects.
+- **Setup job correlation**: `SetupManager.Start` now assigns a `job_id` to `SetupStatus` so `forming` state and transition markers correlate to the active setup run.
+
+### Docs
+
+- **HA lab validation (`docs/runbooks/HA-CLUSTER.md`, `HA-CLUSTER.es.md`)**: added §10.1–10.4 recording lab results for Phase 0 (wizard formation ×2, watchdog SBD fencing, split-brain check, VIP move, hard-kill, network partition, rejoin), Phase 1 (`pcs host auth` + node join with zero resource restarts or credential leaks), Phase 2 (live `degraded` state, `action_not_allowed`, recovery), and Phase 3a (DRBD `storage_redundancy_risk` refusal, graceful removal, idempotent retry, round-trip rejoin).
+- **Config precedence (`docs/DOCKER.md`, `docs/runbooks/HA-CLUSTER.md`, `HA-CLUSTER.es.md`)**: documented that after first boot, `server.bind_addr` and `server.port` in `DATA_DIR/config.json` take precedence over `BIND_ADDR` and `PORT` environment variables (while `server.incus_enabled` is seeded from `WEBKVM_INCUS_ENABLED` on initial `config.json` creation).
+
+## [0.1.14] — 2026-11-22
+
+Stability release: the v0.1.13 features hardened for production — async
+evacuations with persisted state, a durable task history with per-task logs,
+cross-node schedule collision fixes, and a validated installer for the apt,
+dnf and pacman families.
+
+### Added
+
+- **Async node evacuation**: evacuation runs as a background job (202 + job ID)
+  with live per-VM progress in the Task Center, a Web Push notification on
+  completion, cancel (no new migrations are started; the in-flight one is
+  never killed) and resume (re-running evacuates the remaining VMs). The
+  evacuation record persists to `<dataDir>/evacuations.json`, survives a
+  server restart and closes as `interrupted` instead of deadlocking the
+  single-flight guard.
+- **Task history and logs**: terminal jobs are persisted to
+  `<dataDir>/jobs-history.json` (capped, deduped by job ID, 7-day TTL) and
+  survive a server restart. Every job accumulates a bounded progress log
+  served as text by `GET /api/jobs/{id}/log`; `GET /api/jobs/history` and
+  `GET /api/jobs/stats` (running / done 24h / failed 24h / evacuations,
+  owner-filtered by RBAC) power a "Recently finished" section with
+  per-task log download in the Task Drawer (en/es/ca).
+- **HA validation gate**: `docs/RELEASING.md` §8 now requires a green
+  live-validation slice (GUIDED-VALIDATION against the 3-node lab, results
+  recorded with the environment cited) for any release touching HA code
+  paths; runbook evidence labels were reconciled with the v0.1.12 lab
+  results in both languages.
+
+### Fixed
+
+- **Cross-node schedule collision**: VM power/snapshot schedules are
+  node-scoped (`nodeID/vm` composite keys with legacy-key migration) and the
+  cron scheduler dispatches each action to the schedule's owning node —
+  previously two nodes hosting a same-named VM shared one schedule, and one
+  node's cron could power the other node's machine. Cover uploads through a
+  remote dispatch are node-scoped for the same reason.
+- **Installer `--https=no`**: a re-install over a preserved config kept the
+  previous `server.tls_cert`/`tls_key`, so the backend served HTTPS while the
+  health check probed HTTP and rolled back a good deployment. An explicit
+  plain-HTTP install now clears persisted TLS keys, the health check derives
+  its protocol from the persisted config, and a `--port` ignored by a
+  preserved config is warned about instead of failing silently.
+- **Stale version fallback**: an unflagged build no longer reports `0.1.12`;
+  the source default is `dev` and release builds stamp the real version.
+- **Empty job logs**: `submitJob`/`submitJobWithPool` success paths now write
+  a terminal `completed` line so the log endpoint is not empty on success.
+
+## [0.1.13] — 2026-11-16
+
+Feature release: maintenance-safe node drain, browser push, and optional OIDC SSO.
+
+### Added
+
+- **Node drain and evacuation**: admins can mark a libvirt node as draining, block new placements, inspect a per-VM evacuation plan, and migrate migratable instances to a chosen node. Pacemaker-managed, Incus, GPU-passthrough and stale entries are skipped with a reason.
+- **Browser push notifications**: VAPID-backed Web Push subscriptions per user, a service worker, a test notification and terminal job alerts. Opt-in from Account; no subscription means no notifications.
+- **OIDC/SSO login**: environment-configured authorization-code flow with PKCE, signed state/nonce, ID-token signature/issuer/audience validation, role mapping, optional auto-provisioning and optional local-login lockdown with an `admin` break-glass account. Existing local accounts are never linked automatically.
+- **i18n regression gate**: `scripts/check-hardcoded-es.mjs` plus CI; Spanish UI literals and backend fallbacks were cleaned up across the frontend and API.
+
+### Fixed
+
+- **CI flakes**: the federation parallelism test now synchronizes on both calls instead of a 700ms deadline; the cooldown flood test uses a 30s window so a slow runner cannot expire it mid-test. CI annotates failing tests and the log tail when no marker matches.
+- **Remaining Spanish UI strings**: VM audio labels, deployment tasks, terminal shortcuts, RAID/disk initialization, shared-folder mounts, batch clone, app-store script comments and other literals now use `t()` in en/es/ca.
+- **Backend fallbacks**: auth, quota, media-protection, host-update progress and VNC helper strings are English now; the SPA localizes by stable code.
+- **CodeQL hygiene**: the i18n scanner uses line-based comment/code masking instead of regex HTML filtering, clearing the four tooling alerts; the command-runner and Incus trust-on-first-use findings are documented and dismissed as intentional.
+
+### Changed
+
+- **Default bind address**: fresh installs listen on `0.0.0.0` so the UI is reachable on the LAN without editing `config.json`. When TLS is off, the backend falls back to `127.0.0.1` unless `WEBKVM_ALLOW_INSECURE_HTTP=1` is set; behind a TLS reverse proxy, set `server.bind_addr` to `127.0.0.1`.
+- **AUR**: `webkvm-bin` is documented as an unofficial third-party package. The in-repo `packaging/arch/PKGBUILD` is a local-build reference; WebKVM does not publish or endorse the AUR package.
+- **Dependencies**: `github.com/SherClockHolmes/webpush-go v1.4.0`; `github.com/zitadel/oidc/v3` becomes a direct dependency.
+
+## [0.1.12-fix02] — 2026-11-16
+
+Packaging and maintenance follow-up. The application behaviour is unchanged.
+
+### Fixed
+
+- **`.deb` checksum verification**: the package is uploaded as `webkvm_0.1.12.fix02_amd64.deb` and `SHA256SUMS` matches the asset name. GitHub rewrites `~` to `.` on upload, which broke `sha256sum -c` for v0.1.12-fix01.
+- **Native package ordering**: Debian builds `0.1.12.fix02` and RPM builds `0.1.12-1.fix02`, so they upgrade over `0.1.12`; the previous `~fix01` / `0.fix01` versions sorted below it.
+- **i18n leftovers from issue #11**: VM audio-model labels and the app deployment task text use `t()`; wrong-password detection uses the stable `invalid_password` code instead of a Spanish string. The wider sweep remains tracked in issue #11.
+- **Go dependencies**: `go.opentelemetry.io/otel*` updated to `v1.47.0` (Dependabot PR #13); no security advisory involved.
+
+### Added
+
+- **Release notes** for this version published from `docs/releases/0.1.12-fix02.md`.
+
+## [0.1.12-fix01] — 2026-11-16
+
+Security and packaging follow-up. Application behaviour is unchanged.
+
+### Fixed
+
+- **Go 1.26.11**: rebuilds with the fix for `GO-2026-6859` (HTTP/1 server crash via a `MaxBytesReader` header race). CI now pins 1.26.11; the v0.1.12 release binary was already built with it.
+- **`golang.org/x/crypto`**: updated to `v0.58.1-0.20261009181718-2f1f834330b2`, clearing `GO-2026-5932` (unmaintained openpgp). The affected package is not called by WebKVM.
+- **Updater**: `isNewer` understands the `-fixNN` suffix, so `0.1.12-fix01` is offered over `0.1.12`. Older 0.1.12 binaries need one manual `sudo webkvm-update`.
+- **CI/CD**: release jobs pin Go 1.26.11; Docker builder downloads Go 1.26.11.
+
+### Added
+
+- **Code scanning**: GitHub default setup covers Go and JavaScript/TypeScript; an advanced CodeQL workflow was removed because it conflicts with default setup.
+- **Release notes** published from `docs/releases/<version>.md`.
+- **Tests** for the `-fixNN` updater comparison.
+
+## [0.1.12] — 2026-11-15
+
+### Added
+
+- **Selective host package upgrades**: `POST /api/host/updates/upgrade` accepts an optional `{packages:[...]}` body; the UI gains per-package checkboxes and an "Upgrade selected (N)" action; the CLI gains `updates upgrade [pkg...]`. Package names are validated against a safe shape to block flag injection.
+- **Host update notifications**: upgrade success/failure now flows through the notification channels (Telegram, Discord, Slack, webhook, etc.) via `notifyUpgrade`.
+- **Scheduled host updates**: new `hostsched` package persists a cron-based schedule (`enabled`, `upgrade_cron`, `reboot_after`) to `host-schedule.json`, exposed via `GET/PUT /api/host/updates/schedule` and a "Update Schedule" card in the host-updates tab.
+- **1-click host reboot**: `POST /api/host/reboot` (admin) behind the "reboot required" banner, plus `settings reboot` in the CLI.
+- **Multi-node cluster (F3)**: the dashboard now operates across nodes, not just probes them. `ListVMs` federates domains from every enabled remote node (each tagged with its `node`), `POST /api/vms` accepts a target `node` to deploy a VM onto a remote hypervisor (admin, KVM-only), and lifecycle operations route to their owning node. The Nodes form tests libvirt and reports the domain count and KVM availability before saving. Easy mode builds a `qemu+ssh` URI; Advanced accepts a raw URI. The form offers both a downloadable dependency script and a confirmed SSH installer for apt/dnf/pacman nodes. Arch full-system upgrades require explicit opt-in. `POST /api/vms/{id}/migrate` supports live migration with optional disk copying, or offline definition migration when `shared_storage=true` (the disks must already be available at identical paths). The API rejects disabled nodes and returns 501 for remote VM operations that are not routed yet. Read-only VM detail (domain, disks, interfaces, snapshots, logs) routes to its remote node, and the Nodes page shows CPU and RAM capacity for placement.
+
+### Fixed
+
+- **Host upgrade "Read-only file system"**: the assisted host upgrade ran the package manager (`apt-get`/`dnf`/`pacman`) inside the WebKVM service's hardened mount namespace, where `ProtectSystem=full` mounts `/etc` read-only, so `dpkg`/`rpm` failed writing config files. The package manager now runs via `systemd-run` (a transient unit forked from PID 1's namespace), escaping the hardening; Docker and non-systemd hosts fall back to a direct child, which is correct there. The repository refresh path got the same treatment.
+- **Machine-readable error codes for host upgrades**: the upgrade job now surfaces a stable `error_code` (`host_upgrade_readonly_filesystem`, `host_upgrade_timeout`, `host_upgrade_failed`) instead of leaving clients to parse prose, and `waitJob` propagates it to the thrown error.
+- **External snapshot deletion with the VM off or after a revert**: libvirt's AppArmor profile marks the snapshot's backing file read-only (`deny ... w`), so the offline block-commit failed with `EACCES` and no audit record. The disk chain is now owned by the QEMU user, and new WebKVM domains carry a configurable AppArmor label; `WEBKVM_DISABLE_APPARMOR=0` keeps confinement. Deleting snapshots now reclaims the overlay and the VM boots afterwards on both Debian and Ubuntu. Existing domains are migrated on the next start, revert, or snapshot deletion, so an in-place update from the UI needs no manual XML edit.
+- **Missing resources now return 404 instead of 500**: VM, storage pool, volume, ISO, snapshot, PCI/USB, shared-folder and template handlers map libvirt's not-found errors centrally (74 routes covered by the live API sweep).
+- **Network interface PATCH accepts URL-encoded MAC addresses** (`52%3A54%3A...`), matching the DELETE handler.
+- **Deleting a paused or suspended VM** now destroys the QEMU process before undefining it, instead of leaving a transient domain resident.
+- **UI localisation**: removed hardcoded Spanish strings in AppStore, ImageHub, MultiView, VmList, CronPicker and the VM disk card; `en`, `es` and `ca` are symmetric again.
+
+### Security
+
+- **AppArmor workaround for external snapshots**: `<seclabel type='none' model='apparmor'/>` is added to WebKVM-defined domains on AppArmor hosts by default. QEMU remains unprivileged (`libvirt-qemu`) with DAC, seccomp and cgroups; SELinux is never disabled. See `SECURITY.md` for the rationale and `WEBKVM_DISABLE_APPARMOR=0`.
+
 ## [0.1.11] — 2026-11-06
 
 ### Added
+
 - **3D acceleration (virgl) for virtio video**, reported by [@sfs-pra](https://github.com/sfs-pra) in [#9](https://github.com/Slaker19/webkvm/issues/9): new `accel_3d` option emits `<acceleration accel3d='yes'/>` plus a validated `<graphics type='egl-headless'>` renderer, so Wayland compositors (niri, sway) start inside a guest. Fixes the underlying bug where saving the console type wiped every `<graphics>` block, silently disabling 3D. Gated on host capabilities (render node + `egl-headless`), shown disabled with the reason otherwise.
 - **Updater shows tag + commit**: `#/status` now surfaces the latest release tag alongside the newest commit on `main` (`latest_commit`/`build_commit`), and source-mode update compares the built commit against `main` instead of always assuming an update exists.
 - **Backup → notifications**: backup success/failure now flows through the notification channels (Telegram, Discord, Slack, webhook, etc.) via `Runner.SetAlertFunc`.
@@ -16,6 +318,7 @@ Spanish version: [CHANGELOG.es.md](CHANGELOG.es.md).
 - **Playwright E2E smoke suite** in `e2e/`: login + 5 routes asserted free of console errors, plus status/version checks.
 
 ### Fixed
+
 - **Storage/ISO fixes contributed by [@kuanghl](https://github.com/kuanghl) in [#10](https://github.com/Slaker19/webkvm/pull/10)**: ISO upload limit raised from 10 GiB to 50 GiB; pools created from the UI now autostart (they went inactive after a libvirtd restart, breaking every upload); `GetISOs` refreshes the pool before listing; re-uploading a ghost file no longer fails with a permanent 409 (registered volumes and referenced files still refuse); pools without a purpose tag infer it from the name; the ISO tab uses a single pool dropdown.
 - **openSUSE Leap 16.1 image URL** pointed at the unversioned "latest" build (the pinned `Build2.16` had been removed upstream and returned 404).
 - **`exec` → `CommandRunner`** in the appliance deploy path (`qemu-img` resize/info), completing the testability migration already applied to `mdraid`/`zvol`.
@@ -23,6 +326,7 @@ Spanish version: [CHANGELOG.es.md](CHANGELOG.es.md).
 ## [0.1.10] — 2026-11-01
 
 ### Added
+
 - **Dual View Mode in VmList**: Added toggle between Cards Grid and Dense Enterprise Table view, stored in user preferences (`localStorage`).
 - **1-Click IP Copy**: Instant clipboard copy with visual feedback and toast on both cards and table without navigating to instance details.
 - **Clustering Readiness**: First-class Node badge (`vm.node`) on cards and table, plus cluster node filtering chips.
@@ -39,6 +343,7 @@ Spanish version: [CHANGELOG.es.md](CHANGELOG.es.md).
   - 1-click `.log` export in `TerminalPanel` to download session buffers directly from serial and host consoles.
 
 ### Fixed & Hardened
+
 - **Storage Volume Thin Provisioning**: Switched from `STORAGE_VOL_CREATE_PREALLOC_METADATA` to standard sparse creation (`0`), preventing `qemu-img` from running `preallocation=falloc` and failing with `No space left on device` (ENOSPC).
 - **Select Mode Toggle Bug**: Fixed issue where the Select Mode button in `VmList` auto-exited immediately due to an eager effect when `selectedKeys` was empty.
 - **Security & Vulnerabilities**:
@@ -46,6 +351,7 @@ Spanish version: [CHANGELOG.es.md](CHANGELOG.es.md).
   - Pinned `minimatch` to `^11.0.3` via npm overrides, eliminating 13 moderate vulnerabilities in frontend toolchain.
 
 ### Security & Hardening
+
 - **Multi-Tenant Batch Clone ACL Enforcement**: Enforced `assertPoolAllowed`, `assertNetworkAllowed`, and `assertPoolPurpose` in `POST /api/vms/{id}/batch-clone` to prevent restricted operators from allocating VMs into unauthorized storage pools or network bridges.
 - **Storage Upload OVA Safety**: Strictly clean up temporary files and abort with HTTP 400 on `.ova` archive extraction failures in `UploadDisk`, preventing unvalidated QCOW2 files from bypassing backing-file inspections.
 - **TOTP 2FA Overwrite Protection**: Mandated current password verification when re-enabling or modifying TOTP settings on accounts where 2FA is already active.
@@ -54,12 +360,14 @@ Spanish version: [CHANGELOG.es.md](CHANGELOG.es.md).
 - **Privileged Account Metadata Protection**: Blocked non-admin operators from setting `ci_user` to privileged system accounts (`root`, `admin`, `system`) to prevent unauthorized guest password resets.
 
 ### Changed & Refactored
+
 - **Modular Refactoring of `VmList` Dialogs**:
   - Extracted modals into dedicated components under `lib/components/vm-list/`: `VmImportModal`, `VmImportLxcModal`, `VmAssignGroupModal`, and `VmInstantiateModal`.
 
 ## [0.1.9] — 2026-10-25
 
 ### Added
+
 - **1-Click Incus GPU Hardware Acceleration**:
   - Support for container GPU sharing (`type: gpu`, exposing `/dev/dri/renderD128`) without detaching from host kernel, both in container creation (`VmCreate`) and hot-toggle in hardware settings (`VmHardwareTab`).
 - **Incus Container PCI Passthrough**:
@@ -73,18 +381,21 @@ Spanish version: [CHANGELOG.es.md](CHANGELOG.es.md).
   - Added optional VLAN Tag parameter to the "Add Interface" dialog in `VmDetail` and visual VLAN badge in `VmNetCard`.
 
 ### Changed & Refactored
+
 - **Modular Refactoring of `api/vms.go`**:
   - Decomposed 2,216-line monolith into 5 clean domain modules (`vm_lifecycle.go`, `vm_snapshots.go`, `vm_devices.go`, `vm_clones.go`, `vm_export_import.go`), reducing `vms.go` to 494 lines while retaining 100% API compatibility.
 
 ## [0.1.8-fix01] — 2026-10-18
 
 ### Security & Hardening
+
 - **Path Injection Guard**: Enforce strict `filepath.Clean` and `safeDiskPathRE` sanitization on disk and partition target devices prior to filesystem probes in `InitHostDiskDirectory`, resolving CodeQL security alerts #125 and #126.
 - **Dependency Security**: Updated `source-map-js` to 1.2.2 and `postcss-selector-parser` to 7.1.6, addressing Dependabot vulnerability alerts.
 
 ## [0.1.8] — 2026-10-17
 
 ### Added
+
 - **Native Kernel sysfs Software RAID:**
   - Automated format, systemd persistent mount, and granular multi-folder/single-purpose pool provisioning (`CreateHostRAID`).
   - Native kernel sysfs discovery (`/sys/block/md*/md`) eliminating sub-process overhead.
@@ -97,11 +408,13 @@ Spanish version: [CHANGELOG.es.md](CHANGELOG.es.md).
   - Admin-only role lockdown and direct interactive TUI terminal invocation.
 
 ### Changed & Refactored
+
 - **Frontend Architecture:** Decomposed `frontend/src/routes/Storage.svelte` (5,295 lines down to 542 lines) into 14 cohesive components in `src/lib/components/storage/`.
 - **Backend Architecture:** Split monolithic `backend/internal/api/storage.go` (2,003 lines) into 6 domain-specific modules.
 - **Safety & Resilience:** Universal `safeStorage` wrapper with in-memory fallback, memory leak cleanup in Status lifecycle, and `<firmware>` support in domain policy for UEFI backup restores.
 
 ### Fixed
+
 - **Plain-HTTP login loop ([#5](https://github.com/Slaker19/webkvm/issues/5)):** session/CSRF cookies no longer carry the `Secure` flag when TLS is off, so browsers stop discarding the session on plain `http://` LAN deployments (dashboard flashed once and bounced back to the login page). An explicit `WEBKVM_COOKIE_SECURE` still wins when set.
 - **`webkvm-cli users update`:** the subcommand advertised in the help text now exists — change password, role, email or active state from the terminal (`PUT /api/users/{username}`).
 - **`webkvm-cli` local endpoint autodetection:** the CLI reads `{DATA_DIR}/config.json` (custom port, bind address, HTTP vs HTTPS) instead of guessing `https://127.0.0.1:8080`, retries once with the other scheme on an HTTPS/HTTP mismatch, and treats a machine-local bind address as local for zero-token admin access.
@@ -400,6 +713,24 @@ virtualisation host.
 ---
 
 [0.1.11]: https://github.com/Slaker19/webkvm/releases/tag/v0.1.11
+[0.1.12]: https://github.com/Slaker19/webkvm/releases/tag/v0.1.12
+[0.1.19]: https://github.com/Slaker19/webkvm/releases/tag/v0.1.19
+[0.1.18-fix01]: https://github.com/Slaker19/webkvm/releases/tag/v0.1.18-fix01
+[0.1.18]: https://github.com/Slaker19/webkvm/releases/tag/v0.1.18
+[0.1.17-fix01]: https://github.com/Slaker19/webkvm/releases/tag/v0.1.17-fix01
+[0.1.16-fix01]: https://github.com/Slaker19/webkvm/releases/tag/v0.1.16-fix01
+[0.1.16]: https://github.com/Slaker19/webkvm/releases/tag/v0.1.16
+[0.1.15]: https://github.com/Slaker19/webkvm/releases/tag/v0.1.15
+[0.1.14]: https://github.com/Slaker19/webkvm/releases/tag/v0.1.14
+[0.1.9]: https://github.com/Slaker19/webkvm/releases/tag/v0.1.9
+[0.1.8-fix01]: https://github.com/Slaker19/webkvm/releases/tag/v0.1.8-fix01
+[0.1.8]: https://github.com/Slaker19/webkvm/releases/tag/v0.1.8
+[0.1.7]: https://github.com/Slaker19/webkvm/releases/tag/v0.1.7
+[0.1.6]: https://github.com/Slaker19/webkvm/releases/tag/v0.1.6
+[0.1.5]: https://github.com/Slaker19/webkvm/releases/tag/v0.1.5
+[0.1.13]: https://github.com/Slaker19/webkvm/releases/tag/v0.1.13
+[0.1.12-fix02]: https://github.com/Slaker19/webkvm/releases/tag/v0.1.12-fix02
+[0.1.12-fix01]: https://github.com/Slaker19/webkvm/releases/tag/v0.1.12-fix01
 [0.1.10]: https://github.com/Slaker19/webkvm/releases/tag/v0.1.10
 [0.1.4]: https://github.com/Slaker19/webkvm/releases/tag/v0.1.4
 [0.1.3]: https://github.com/Slaker19/webkvm/releases/tag/v0.1.3

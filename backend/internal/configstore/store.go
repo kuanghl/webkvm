@@ -33,6 +33,11 @@ import (
 	"time"
 )
 
+// maskedSecret is what Snapshot returns for a populated FieldSecret. SetMany
+// treats it as "unchanged" so an editor round-trip cannot overwrite the real
+// value with the mask.
+const maskedSecret = "********"
+
 // FieldType is the wire type the editor uses to render the right input.
 type FieldType string
 
@@ -49,18 +54,22 @@ const (
 
 // Field is a single configurable setting.
 type Field struct {
-	Key         string      `json:"key"`
-	Section     string      `json:"section"`
-	Label       string      `json:"label"`
-	Description string      `json:"description"`
-	Type        FieldType   `json:"type"`
-	Default     interface{} `json:"default"`
-	Enum        []string    `json:"enum,omitempty"`     // for FieldEnum
-	HotReload   bool        `json:"hot_reload"`         // applies without restart
-	Advanced    bool        `json:"advanced,omitempty"` // collapsed by default in UI
-	Min         *float64    `json:"min,omitempty"`      // for FieldInt
-	Max         *float64    `json:"max,omitempty"`      // for FieldInt
-	Placeholder string      `json:"placeholder,omitempty"`
+	Key           string      `json:"key"`
+	Section       string      `json:"section"`
+	Label         string      `json:"label"`
+	Description   string      `json:"description"`
+	LabelES       string      `json:"label_es,omitempty"`
+	LabelCA       string      `json:"label_ca,omitempty"`
+	DescriptionES string      `json:"description_es,omitempty"`
+	DescriptionCA string      `json:"description_ca,omitempty"`
+	Type          FieldType   `json:"type"`
+	Default       interface{} `json:"default"`
+	Enum          []string    `json:"enum,omitempty"`     // for FieldEnum
+	HotReload     bool        `json:"hot_reload"`         // applies without restart
+	Advanced      bool        `json:"advanced,omitempty"` // collapsed by default in UI
+	Min           *float64    `json:"min,omitempty"`      // for FieldInt
+	Max           *float64    `json:"max,omitempty"`      // for FieldInt
+	Placeholder   string      `json:"placeholder,omitempty"`
 }
 
 // Schema is the full set of configurable fields.
@@ -148,19 +157,16 @@ func (s *Store) load() error {
 		return fmt.Errorf("configstore: parse %s: %w", s.path, err)
 	}
 	s.values = f.Values
+	if s.values == nil {
+		// A hand-written or truncated config.json without "values" would
+		// otherwise panic in fillDefaults (assignment to nil map).
+		s.values = Set{}
+	}
 	s.fillDefaults()
 	return nil
 }
 
-// save writes to disk, locking internally. Used by Load and the public API.
-func (s *Store) save() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.saveLocked()
-}
-
-// saveLocked writes to disk assuming the caller already holds the lock
-// (write or read).
+// saveLocked writes to disk assuming the caller already holds the lock.
 func (s *Store) saveLocked() error {
 	values := make(Set, len(s.values))
 	for k, v := range s.values {
@@ -291,7 +297,7 @@ func (s *Store) Snapshot() map[string]interface{} {
 		}
 		if f.Type == FieldSecret {
 			if str, ok := v.(string); ok && str != "" {
-				out[f.Key] = "********"
+				out[f.Key] = maskedSecret
 			} else {
 				out[f.Key] = ""
 			}
@@ -317,15 +323,6 @@ func (s *Store) PendingRestart() []string {
 	return out
 }
 
-func equalDefault(f Field, v interface{}) bool {
-	if v == nil && f.Default == nil {
-		return true
-	}
-	a, _ := json.Marshal(v)
-	b, _ := json.Marshal(f.Default)
-	return string(a) == string(b)
-}
-
 // SetMany validates and applies a batch of changes. Returns the list of
 // keys that were applied and the list of keys that failed validation.
 // On any error no values are persisted (all-or-nothing semantics).
@@ -346,6 +343,15 @@ func (s *Store) SetMany(in Set) (applied []string, failed map[string]string, err
 		if errStr := validateValue(f, v); errStr != "" {
 			failed[k] = errStr
 			continue
+		}
+		// A secret is returned masked. When the editor submits the mask
+		// unchanged (the operator edited another field in the same form),
+		// keep the stored value instead of persisting "********".
+		if f.Type == FieldSecret {
+			if masked, ok := v.(string); ok && masked == maskedSecret {
+				applied = append(applied, k)
+				continue
+			}
 		}
 		s.values[k] = coerce(f, v)
 		applied = append(applied, k)

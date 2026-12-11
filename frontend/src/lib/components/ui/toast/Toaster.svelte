@@ -1,5 +1,7 @@
 <script>
+  import { t as translate } from '$lib/i18n.svelte.js';
   import { getToasts, dismiss } from '$lib/stores/toast.svelte.js';
+  import { motionDuration } from '$lib/utils/motion.js';
   import { fly } from 'svelte/transition';
 
   // getToasts() returns the store's current array by value: a plain
@@ -52,7 +54,7 @@
        toast never covers the page title, menu button or theme toggle. -->
   {#each toasts as t (t.id)}
     <div
-      transition:fly={{ y: -20, duration: 150 }}
+      transition:fly={{ y: -20, duration: motionDuration(150) }}
       role={t.type === 'error' ? 'alert' : 'status'}
       class="pointer-events-auto flex items-start gap-3 w-full sm:w-auto min-w-0 sm:min-w-[280px] max-w-sm px-3.5 py-3 rounded-lg border shadow-lg {typeStyles[
         t.type
@@ -64,6 +66,7 @@
         stroke="currentColor"
         stroke-width="2"
         viewBox="0 0 24 24"
+        aria-hidden="true"
       >
         <path stroke-linecap="round" stroke-linejoin="round" d={typeIcons[t.type]} />
       </svg>
@@ -76,7 +79,7 @@
       <button
         onclick={() => dismiss(t.id)}
         class="text-muted-foreground hover:text-foreground transition-colors shrink-0 -mr-1 -mt-1 p-1"
-        aria-label="Dismiss"
+        aria-label={translate('common.dismiss')}
       >
         <svg
           class="w-3.5 h-3.5"
@@ -84,6 +87,7 @@
           stroke="currentColor"
           stroke-width="2"
           viewBox="0 0 24 24"
+          aria-hidden="true"
         >
           <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" />
         </svg>

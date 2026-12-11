@@ -12,11 +12,33 @@ y cómo un operador debe auditar el sistema. Complementa a
 
 - **Sesiones**: JWT firmado (`JWT_SECRET`). Roles: `admin`, `operator`,
   `viewer`. Middleware `RequireRole`/`RequireAtLeast` en `internal/api`.
+- **Rol vivo**: el middleware relee el rol del usuario del almacén en cada
+  petición (y en los tickets de consola), así que degradar a un
+  administrador, desactivar o borrar una cuenta surte efecto en la
+  siguiente petición en vez de esperar a que caduque el token. `X-User` y
+  `X-Role` solo los pone ese middleware; se descarta lo que envíe el
+  cliente. Un rol que no se puede resolver se rechaza con 401.
 - **Admin exento** de cuotas y ACLs de pool (diseño explícito).
 - **API tokens** largos (Bearer) para scripting; se revocan de inmediato.
-- **Blacklist de tokens persistente** (`revoked.json`, 0600): una
-  revocación sobrevive reinicios. Escritura atómica (tmp→fsync→rename) y
-  *fail-open* ante corrupción (renombra a `.corrupt-<ts>`).
+  Su rol es el rol vivo del dueño, no el del momento de crearlos; si falla
+  la búsqueda del usuario, la petición se deniega.
+- **Fallo cerrado**: la visibilidad de pools y la propiedad de volúmenes
+  deniegan cuando no se pueden leer el almacén de usuarios, el registro del
+  usuario o la entrada del volumen.
+- **Equipos**: los grupos se guardan en `DATA_DIR/teams.json` y los
+  gestiona el administrador (`/api/teams`). El acceso por grupo resuelve
+  una membresía real; las listas heredadas `AllowedGroups` se migran una
+  vez en el primer arranque. Para un nombre que existe como equipo, manda
+  el equipo (quitar a un miembro revoca el acceso y un reinicio no lo
+  restaura). Los equipos no llevan cuota.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:00010d3e9e1e97f281315368d8cc4ba6bf291e55527f6c069bd6812cfa54ded9 -->
+
+- **Blacklist de tokens persistente**: las revocaciones sobreviven a los reinicios. El servidor lee el archivo anterior `revoked.json` y guarda las nuevas revocaciones en archivos privados (0600) en `revoked.json.d/` (0700). Cada registro se escribe de forma atómica y los registros corruptos se aíslan de forma individual. Incluye ambas rutas en las copias del directorio de datos. Antes de volver a una versión que solo lea `revoked.json`, rota la clave de firma de JWT para evitar que vuelvan a ser válidas sesiones revocadas.
+- **Límite de renovación de sesión**: una renovación por minuto y por cuenta, independientemente de la credencial y la IP de origen. Si se supera el límite, el servidor devuelve HTTP 429 con `Retry-After` y la sesión actual no cambia.
+
+<!-- /coderabbit-ai-generated:v1 -->
 - **Rate limiting de login** por IP; CIDRs de confianza configurables
   (`WEBKVM_TRUSTED_RATELIMIT_CIDRS`).
 
@@ -33,9 +55,22 @@ y cómo un operador debe auditar el sistema. Complementa a
 
 - **Cuotas**: vCPU/RAM sobre VMs **en ejecución**; disco **global** por
   usuario (todos los pools). Un template instancia carga la cuota al
-  **usuario que la instancia** (C-07).
+  **usuario que la instancia** (C-07). El disco queda reservado en proceso
+  mientras dura el alta de una VM, así que dos altas simultáneas no pueden
+  pasar la misma comprobación; el informe de cuota expone además un cubo de
+  solo lectura `unassigned` con las instancias y discos que no pertenecen a
+  ninguna cuenta.
 - **ACL de pool por usuario** (`AllowedPools`): 403 para pools no
   permitidos; los admin siempre exentos.
+- **Propiedad de volúmenes**: `DATA_DIR/volumes.json` registra el dueño y
+  los grupos de cada volumen `pool/nombre`. Redimensionar, mover, montar
+  un disco existente y el barrido de discos al borrar una VM exigen que el
+  solicitante sea el dueño del volumen o comparta uno de sus grupos. Los
+  volúmenes sin registrar usan la regla de montaje; uno suelto y sin
+  registrar queda en manos del administrador. El administrador asigna
+  dueños con `PUT /api/storage/volumes/{pool}/{name}/owner`. El primer
+  arranque migra la propiedad desde los montajes de VM y registra cuántos
+  volúmenes no pudo atribuir.
 - **Pools de almacenamiento**: creación/edición solo `admin`.
 - **Deploys de appliance**:
   - La red destino se valida contra `ListNetworks` → 400 antes de crear
@@ -155,3 +190,17 @@ grep -E '"action":"(vm.appliance_deploy|appliance.deploy_cleanup|appliance.deplo
   volúmenes e ISOs y la lista global de snapshots están limitados a
   `AllowedPools` / ACLs de VM; `requirePermission` deniega cuando el
   user store no está disponible en vez de permitir.
+## 10. AppArmor y aislamiento de snapshots
+
+En Debian/Ubuntu, el perfil AppArmor generado por libvirt marca el fichero base
+de un snapshot externo como solo lectura y añade una regla explícita
+`deny ... w`. El block-commit offline para borrar o revertir ese snapshot falla
+por tanto con `EACCES`, sin registro. WebKVM desactiva **solo la etiqueta
+AppArmor** de los dominios que define cuando AppArmor está activo; QEMU sigue
+siendo el usuario sin privilegios `libvirt-qemu` con DAC, seccomp y cgroups.
+SELinux nunca se desactiva.
+
+Define `WEBKVM_DISABLE_APPARMOR=0` para mantener la etiqueta y aceptar que esas
+operaciones de snapshot puedan fallar hasta que libvirt publique la corrección.
+Los dominios existentes se migran en el siguiente arranque, revert o borrado de
+snapshot. Ver [SECURITY.es.md](../../SECURITY.es.md), sección 7.

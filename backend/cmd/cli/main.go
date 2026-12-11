@@ -6,12 +6,15 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -34,7 +37,7 @@ func main() {
 		server = detectLocalServer()
 	}
 	tokenFlag := os.Getenv("WEBKVM_TOKEN")
-	insecure := os.Getenv("WEBKVM_INSECURE") != "0"
+	insecure := os.Getenv("WEBKVM_INSECURE") == "1"
 
 	args := os.Args[1:]
 	var command []string
@@ -79,17 +82,33 @@ func main() {
 		}
 		return
 	}
+	if command[0] == "ha" {
+		// Local, root-only: works without a WebKVM token (it never calls the API).
+		os.Exit(runHA(command[1:], defaultHADepsEnv(), jsonOutput))
+	}
 	if command[0] == "logout" {
-		_ = os.Remove(tokenConfigPath())
-		fmt.Println("logged out (cached token removed)")
+		if err := clearCachedTokens(); err != nil {
+			fmt.Fprintln(os.Stderr, "error clearing cached tokens:", err)
+			os.Exit(1)
+		}
+		fmt.Println("logged out (cached tokens removed)")
 		return
 	}
 
-	// Resolve token: flag/env -> local jwt.key on host (Zero-Token) -> cached token in ~/.config/webkvm/token
-	token := resolveToken(server, tokenFlag)
-	if token == "" {
+	if _, err := serverOrigin(server); err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
+
+	// Public health checks need no credentials. Other commands prefer explicit
+	// tokens, then local zero-token authentication, then the origin's cache.
+	var token string
+	if command[0] != "status" {
+		token = resolveToken(server, tokenFlag)
+	}
+	if command[0] != "status" && token == "" {
 		fmt.Fprintln(os.Stderr, "error: authentication required.")
-		fmt.Fprintln(os.Stderr, "  - Run 'webkvm-cli login' to authenticate with username/password, or")
+		fmt.Fprintln(os.Stderr, "  - Run 'webkvm-cli --server URL login' for the selected server, or")
 		fmt.Fprintln(os.Stderr, "  - Run on the host as root for zero-token local access, or")
 		fmt.Fprintln(os.Stderr, "  - Provide --token <TOKEN> or WEBKVM_TOKEN environment variable.")
 		os.Exit(2)
@@ -147,21 +166,26 @@ Options:
   --server URL    WebKVM server URL (default: {DATA_DIR}/config.json autodetect,
                   then https://127.0.0.1:8080 or $WEBKVM_SERVER)
   --token TOKEN   API token or JWT (or $WEBKVM_TOKEN). Auto-detected on localhost!
-  --insecure      Skip TLS verification for self-signed certificates (default: true)
+  --insecure      Skip TLS certificate verification (also WEBKVM_INSECURE=1)
+  --secure        Require TLS certificate verification (default)
   --json          Output raw JSON (ideal for jq and scripting)
   -h, --help      Show this help message
 
 Authentication Commands:
   login [user] [pass]  Log in to remote server and save session token locally
-  logout               Clear locally saved session token
+  logout               Clear all locally saved session tokens
 
 System Commands:
   status               Check server status & health
   info                 Show host system hardware & virtualization info
   restart              Restart WebKVM backend service
+  updates list         List available host package updates
+  updates refresh      Refresh package repositories
+  updates upgrade [pkg...]  Upgrade all packages (or only the named ones)
   settings list        List all server settings and values
   settings get <key>   Get value of a setting
   settings set <k> <v> Update setting value
+  settings reboot      Reboot the host machine
   audit list [--limit] View system audit log entries
 
 Virtual Machine & Container Commands:
@@ -222,6 +246,11 @@ Cloud-Init Snippets:
   snippets create --name <name> [--file <path>] [--type user-data] [--category custom]
   snippets delete <id> Delete a custom snippet
 
+  ha deps check [--storage] [--json]
+                       Cluster/HA packages on THIS node (read-only, no token needed)
+  ha deps install [--storage] [--accept-experimental] [--yes] [--json]
+                       Install them here as root; exit 10/11/12/13 explain what is left
+
 Network Commands:
   networks list        List virtual networks and bridges
   networks show <id>   Show network details
@@ -237,6 +266,15 @@ User & Token Commands:
   tokens list          List API tokens
   tokens create <name> Create new API token
   tokens revoke <id>   Revoke an API token by id (from 'tokens list --json')
+
+Proxmox Migration Commands:
+  pve list [--host <pve>]     List the guests of a Proxmox node (a node connected from the web UI is reused)
+  pve import --vmid <id> [--host <pve>] [--type qemu|lxc] [--name <n>] [--pool <p>]
+      [--network <net>] [--mode snapshot|stop] [--keep-mac] [--autostart] [--temp-dir <dir>]
+  pve preflight --host <pve> --vmid <id> [--type qemu|lxc] [--node <n>] [--name <n>]
+      [--pool <p>] [--network <net>] [--temp-dir <dir>]
+                       Check space, tools, pool, name and network before migrating (exit 1 if any fails)
+  pve discover         Scan the server's local network for Proxmox nodes
 
 Backup Commands:
   backup targets list  List backup storage targets
@@ -255,9 +293,97 @@ Examples:
   webkvm-cli --json vms list | jq .`)
 }
 
-func tokenConfigPath() string {
-	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".config", "webkvm", "token")
+// origin identifies the HTTP endpoint by scheme, host and effective port.
+func origin(u *url.URL) string {
+	host := u.Hostname()
+	if ip, err := netip.ParseAddr(host); err == nil {
+		host = ip.String() // Preserve the case of IPv6 zone names.
+	} else {
+		host = strings.Map(func(r rune) rune {
+			if r >= 'A' && r <= 'Z' {
+				return r + ('a' - 'A')
+			}
+			return r
+		}, host)
+	}
+	port := u.Port()
+	switch {
+	case host == "" || u.User != nil || (u.Scheme != "http" && u.Scheme != "https"):
+		return ""
+	case port != "":
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || n == 0 {
+			return ""
+		}
+		port = strconv.FormatUint(n, 10)
+	case u.Scheme == "https":
+		port = "443"
+	default:
+		port = "80"
+	}
+	return u.Scheme + "://" + net.JoinHostPort(host, port)
+}
+
+func serverOrigin(server string) (string, error) {
+	u, err := url.Parse(server)
+	if err == nil && !u.ForceQuery && u.RawQuery == "" && u.Fragment == "" {
+		if key := origin(u); key != "" {
+			return key, nil
+		}
+	}
+	return "", fmt.Errorf("server must be an HTTP or HTTPS base URL without user info, query, or fragment")
+}
+
+func tokenConfigDir() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".config", "webkvm"), nil
+}
+
+func tokenConfigPath(key string) (string, error) {
+	dir, err := tokenConfigDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "tokens", fmt.Sprintf("%x", sha256.Sum256([]byte(key)))), nil
+}
+
+func clearCachedTokens() error {
+	dir, err := tokenConfigDir()
+	if err != nil {
+		return err
+	}
+	if err := os.RemoveAll(filepath.Join(dir, "tokens")); err != nil {
+		return err
+	}
+	// Clear the legacy unscoped token too, but never use it for authentication.
+	if err := os.Remove(filepath.Join(dir, "token")); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+func cacheToken(path, token string) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".token-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, writeErr := f.WriteString(token)
+	closeErr := f.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(f.Name(), path)
 }
 
 // resolveToken implements the Zero-Token local resolution and fallback mechanism.
@@ -331,18 +457,30 @@ func resolveToken(server, tokenFlag string) string {
 		}
 	}
 
-	// 2. Check cached token in ~/.config/webkvm/token
-	if data, err := os.ReadFile(tokenConfigPath()); err == nil {
-		tk := strings.TrimSpace(string(data))
-		if tk != "" {
-			return tk
-		}
+	key, err := serverOrigin(server)
+	if err != nil {
+		return ""
 	}
-
-	return ""
+	path, err := tokenConfigPath(key)
+	if err != nil {
+		return ""
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
 }
 
 func runLogin(server string, insecure bool, args []string) error {
+	key, err := serverOrigin(server)
+	if err != nil {
+		return err
+	}
+	cfgPath, err := tokenConfigPath(key)
+	if err != nil {
+		return err
+	}
 	username := ""
 	password := ""
 
@@ -415,9 +553,8 @@ func runLogin(server string, insecure bool, args []string) error {
 		return fmt.Errorf("login response did not contain token: %s", string(res))
 	}
 
-	cfgPath := tokenConfigPath()
-	if err := os.MkdirAll(filepath.Dir(cfgPath), 0700); err == nil {
-		_ = os.WriteFile(cfgPath, []byte(token), 0600)
+	if err := cacheToken(cfgPath, token); err != nil {
+		return fmt.Errorf("cache session: %w", err)
 	}
 
 	fmt.Printf("login successful as %q! Session cached to %s\n", username, cfgPath)
@@ -439,8 +576,29 @@ func newClient(server, token string, insecure bool) *client {
 	return &client{
 		server:   server,
 		token:    token,
-		http:     &http.Client{Timeout: 120 * time.Second, Transport: tr},
 		insecure: insecure,
+		http: &http.Client{
+			Timeout:   120 * time.Second,
+			Transport: tr,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) == 0 {
+					return fmt.Errorf("stopped after 10 redirects")
+				}
+				// Never downgrade an established TLS session to plaintext.
+				if via[len(via)-1].URL.Scheme == "https" && req.URL.Scheme == "http" {
+					return fmt.Errorf("refusing redirect from HTTPS to HTTP")
+				}
+				// Redirects stay on the server the caller addressed, so a
+				// cached session token is never presented to another origin.
+				if key := origin(req.URL); key == "" || key != origin(via[0].URL) {
+					return fmt.Errorf("refusing redirect to a different server origin")
+				}
+				if len(via) >= 10 {
+					return fmt.Errorf("stopped after 10 redirects")
+				}
+				return nil
+			},
+		},
 	}
 }
 
@@ -457,7 +615,7 @@ func (c *client) do(method, path string, body any) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if c.token != "" {
+	if c.token != "" && !(method == http.MethodGet && path == "/api/health") {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
 	if body != nil {
@@ -465,10 +623,10 @@ func (c *client) do(method, path string, body any) ([]byte, error) {
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		// Issue #5: an https guess against a plain-HTTP listener dies in the
-		// TLS handshake. Flip to http:// on the same host:port and retry once,
-		// then remember the working scheme for the rest of the run.
-		if strings.Contains(err.Error(), "HTTP response to HTTPS client") && strings.HasPrefix(c.server, "https://") {
+		// Issue #5: an HTTPS guess against a plain HTTP listener dies in
+		// the TLS handshake. Only a client without credentials can retry
+		// under a different scheme, which is a different origin.
+		if c.token == "" && errors.Is(err, http.ErrSchemeMismatch) && strings.HasPrefix(c.server, "https://") {
 			c.server = "http://" + strings.TrimPrefix(c.server, "https://")
 			return c.do(method, path, body)
 		}
@@ -541,6 +699,9 @@ func run(server, token string, insecure bool, cmd []string) error {
 		fmt.Println("restart requested")
 		return nil
 
+	case "pve":
+		return runPve(c, cmd, insecure)
+
 	case "vms":
 		return runVMs(c, cmd)
 
@@ -583,8 +744,14 @@ func run(server, token string, insecure bool, cmd []string) error {
 	case "backup":
 		return runBackup(c, cmd)
 
+	case "updates":
+		return runUpdates(c, cmd)
+
 	case "snippets":
 		return runSnippets(c, cmd)
+
+	case "firewall":
+		return runFirewallCluster(cmd[1:])
 	}
 
 	return fmt.Errorf("unknown command %q", cmd[0])
@@ -1388,7 +1555,7 @@ func runNetworks(c *client, cmd []string) error {
 
 func runSettings(c *client, cmd []string) error {
 	if len(cmd) < 2 {
-		return fmt.Errorf("settings requires a subcommand (list|get|set)")
+		return fmt.Errorf("settings requires a subcommand (list|get|set|reboot)")
 	}
 	switch cmd[1] {
 	case "list":
@@ -1457,8 +1624,66 @@ func runSettings(c *client, cmd []string) error {
 		}
 		fmt.Printf("setting %s = %v updated successfully\n", key, val)
 		return nil
+
+	case "reboot":
+		if _, err := c.post("/api/host/reboot", nil); err != nil {
+			return err
+		}
+		fmt.Println("host reboot initiated")
+		return nil
 	}
 	return fmt.Errorf("unknown settings subcommand %q", cmd[1])
+}
+
+func runUpdates(c *client, cmd []string) error {
+	if len(cmd) < 2 {
+		return fmt.Errorf("updates requires a subcommand (list|refresh|upgrade)")
+	}
+	switch cmd[1] {
+	case "list":
+		out, err := c.get("/api/host/updates")
+		if err != nil {
+			return err
+		}
+		if jsonOutput {
+			return printRawJSON(out)
+		}
+		var res struct {
+			Total          int  `json:"total"`
+			SecurityCount  int  `json:"security_count"`
+			RebootRequired bool `json:"reboot_required"`
+		}
+		_ = json.Unmarshal(out, &res)
+		fmt.Printf("updates=%d security=%d reboot_required=%v\n", res.Total, res.SecurityCount, res.RebootRequired)
+		return nil
+
+	case "refresh":
+		if _, err := c.post("/api/host/updates/refresh", nil); err != nil {
+			return err
+		}
+		fmt.Println("repositories refreshed")
+		return nil
+
+	case "upgrade":
+		var body any
+		if len(cmd) > 2 {
+			body = map[string]any{"packages": cmd[2:]}
+		}
+		out, err := c.post("/api/host/updates/upgrade", body)
+		if err != nil {
+			return err
+		}
+		if jsonOutput {
+			return printRawJSON(out)
+		}
+		var job struct {
+			ID string `json:"id"`
+		}
+		_ = json.Unmarshal(out, &job)
+		fmt.Printf("upgrade started (job %s)\n", job.ID)
+		return nil
+	}
+	return fmt.Errorf("unknown updates subcommand %q", cmd[1])
 }
 
 func runAudit(c *client, cmd []string) error {
@@ -2151,7 +2376,8 @@ func runSnippets(c *client, cmd []string) error {
 
 func isBoolFlag(f string) bool {
 	switch f {
-	case "deep", "yes", "force", "no-pool", "no-backup", "ro", "json", "insecure", "secure", "help", "h", "enabled":
+	case "deep", "yes", "force", "no-pool", "no-backup", "ro", "json", "insecure", "secure", "help", "h", "enabled",
+		"keep-mac", "autostart", "insecure-host-key":
 		return true
 	default:
 		return false

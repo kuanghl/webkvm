@@ -6,6 +6,7 @@
   import ProcessPanel from '$lib/components/host/ProcessPanel.svelte';
   import DockerPanel from '$lib/components/host/DockerPanel.svelte';
   import UsersPanel from '$lib/components/host/UsersPanel.svelte';
+  import { navigate } from '$lib/router.svelte.js';
 
   /**
    * @typedef {Object} Props
@@ -13,7 +14,9 @@
    * @property {any} hostMetrics - Dashboard metrics with history from api.hostMetrics()
    * @property {Array} alerts - Active alerts from api.listActiveAlerts()
    * @property {Array} incidents - Alertmanager incidents from api.listIncidents()
+   * @property {Array} notifyEvents - System notifications (SMART, RAID, ZFS…)
    * @property {Array} backupJobs - Recent backup jobs from api.listBackupJobs()
+   * @property {Object} backupTargetNames - target_id → display name
    * @property {Array} processes - Process list from /api/host/processes
    * @property {boolean} loading - Dashboard loading state
    * @property {Function} onLoadProcesses - Callback to load processes on demand
@@ -23,7 +26,9 @@
     hostMetrics,
     alerts = [],
     incidents = [],
+    notifyEvents = [],
     backupJobs = [],
+    backupTargetNames = {},
     processes = [],
     loading = false,
     onLoadProcesses,
@@ -45,6 +50,25 @@
       .filter((p) => p.total_ram > 0)
       .map((p) => ({ t: p.t, v: (p.used_ram / p.total_ram) * 100 }))
   );
+
+  // Only recent, actionable events: the ring keeps history since boot.
+  const recentNotify = $derived.by(() => {
+    const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+    return (notifyEvents || []).filter((e) => {
+      const at = Date.parse(e.time);
+      const level = String(e.level || '').toLowerCase();
+      return Number.isFinite(at) && at >= cutoff && (level === 'warning' || level === 'critical');
+    });
+  });
+
+  function fmtDate(s) {
+    if (!s) return '—';
+    try {
+      return new Date(s).toLocaleString();
+    } catch {
+      return s;
+    }
+  }
 
   function jobStatusLabel(s) {
     if (s === 'success') return t('status.jobSuccess');
@@ -173,7 +197,21 @@
         </div>
       {/each}
 
-      {#if alerts.length === 0 && incidents.length === 0}
+      {#if recentNotify.length > 0}
+        <button
+          type="button"
+          onclick={() => navigate('/settings')}
+          class="w-full text-left flex items-center justify-between gap-2 text-xs text-warning rounded-lg bg-warning/10 border border-warning/30 px-2.5 py-1.5 hover:bg-warning/15 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+        >
+          <span>
+            {recentNotify.length === 1
+              ? t('status.recentNotificationOne')
+              : t('status.recentNotifications', { n: recentNotify.length })}
+          </span>
+          <Icon name="chevronRight" size={13} class="shrink-0" />
+        </button>
+      {/if}
+      {#if alerts.length === 0 && incidents.length === 0 && recentNotify.length === 0}
         <p class="text-sm text-muted-foreground py-2 text-center">{t('status.noIncidents')}</p>
       {/if}
     </div>
@@ -193,7 +231,12 @@
                   ? 'bg-destructive'
                   : 'bg-warning'}"
             ></span>
-            <span class="flex-1 min-w-0 truncate">{job.filename || t('backup.title')}</span>
+            <span class="flex-1 min-w-0 truncate">
+              {fmtDate(job.ended_at || job.started_at)} · {backupTargetNames[job.target_id] ||
+                job.target_name ||
+                job.target_id ||
+                t('backup.title')}
+            </span>
             <span class="text-muted-foreground tnum shrink-0">{jobStatusLabel(job.status)}</span>
           </div>
         {:else}
@@ -255,7 +298,8 @@
           <DockerPanel docker={metrics.docker} />
         {:else if metrics.docker}
           <p class="text-sm text-muted-foreground">
-            {metrics.docker.containers?.length || 0} {t('host.containers')}
+            {metrics.docker.containers?.length || 0}
+            {t('host.containers')}
           </p>
         {:else}
           <p class="text-sm text-muted-foreground animate-pulse">
@@ -285,7 +329,8 @@
         <UsersPanel users={metrics.users || []} />
       {:else}
         <p class="text-sm text-muted-foreground">
-          {metrics.users?.length || 0} {t('host.usersLoggedIn')}
+          {metrics.users?.length || 0}
+          {t('host.usersLoggedIn')}
         </p>
       {/if}
     </div>

@@ -1,6 +1,10 @@
 package models
 
-import "time"
+import (
+	"encoding/json"
+	"slices"
+	"time"
+)
 
 type VMState string
 
@@ -15,6 +19,8 @@ const (
 type VM struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
+	// CreateWarning is set when creation succeeds but later setup or inspection fails.
+	CreateWarning string `json:"-"`
 	// Type is the instance kind: "vm" (KVM or LXD virtual machine) or
 	// "container" (LXC). Added in v1.4 Fase 1 so the UI can render
 	// containers alongside VMs (unified model).
@@ -22,7 +28,28 @@ type VM struct {
 	// Hypervisor is the backend that owns this instance: "kvm" or "incus".
 	Hypervisor string `json:"hypervisor"`
 	// Node is the cluster host or node ID where this instance runs (empty = local node).
-	Node       string  `json:"node,omitempty"`
+	Node string `json:"node,omitempty"`
+	// NodeID is the registry ID of the node (empty for the local node).
+	NodeID string `json:"node_id,omitempty"`
+	// Stale marks an entry served from the last good listing of a node that
+	// did not answer now (see the federated listing).
+	Stale bool `json:"stale,omitempty"`
+	// Managed is WebKVM's per-workload "managed" flag (nil = not reported,
+	// treated as managed). See PUT /api/vms/{id}/managed.
+	Managed *bool `json:"managed,omitempty"`
+	// MemberOnline is set for Incus instances in a cluster: false means the
+	// hosting member is offline and the instance is unreachable.
+	MemberOnline *bool `json:"member_online,omitempty"`
+	// ManagedBy names an external manager that owns the lifecycle. Today the
+	// only value is "pacemaker": WebKVM must not start, stop or delete it.
+	ManagedBy string `json:"managed_by,omitempty"`
+	// PacemakerNode is where crm_mon/pcs says a Pacemaker-managed domain
+	// runs. Informational only, set when ManagedBy is "pacemaker"; Node stays
+	// the routing key and is never replaced by it.
+	PacemakerNode string `json:"pacemaker_node,omitempty"`
+	// HAKey is the HA workload key (`kvm:<name>` or `incus:<project>/<name>`)
+	// of a Pacemaker-managed instance. Set together with ManagedBy.
+	HAKey      string  `json:"ha_key,omitempty"`
 	State      VMState `json:"state"`
 	VCPUs      int     `json:"vcpus"`
 	RAMMB      int64   `json:"ram_mb"`
@@ -65,6 +92,7 @@ type VM struct {
 	BootOrder    string   `json:"boot_order,omitempty"`
 	Privileged   bool     `json:"privileged"`
 	Nesting      bool     `json:"nesting"`
+	RawIDMap     string   `json:"raw_idmap,omitempty"`
 	GPU          bool     `json:"gpu,omitempty"`
 	Profiles     []string `json:"profiles,omitempty"`
 	IP           string   `json:"ip,omitempty"`
@@ -92,6 +120,23 @@ type VM struct {
 	USBDevices      []USBDevice    `json:"usb_devices,omitempty"`
 	PCIDevices      []PCIDevice    `json:"pci_devices,omitempty"`
 	SharedFolders   []SharedFolder `json:"shared_folders,omitempty"`
+	ProxyDevices    []ProxyDevice  `json:"proxy_devices,omitempty"`
+}
+
+// MarshalJSON preserves the explicit hardware flags for VMs and omits them
+// from containers, where the devices do not apply.
+func (vm VM) MarshalJSON() ([]byte, error) {
+	type instance VM
+	if vm.Type != "container" {
+		return json.Marshal(instance(vm))
+	}
+	return json.Marshal(struct {
+		instance
+		SecureBoot      *bool `json:"secure_boot,omitempty"`
+		TPMEnabled      *bool `json:"tpm_enabled,omitempty"`
+		WatchdogEnabled *bool `json:"watchdog_enabled,omitempty"`
+		SerialPort      *bool `json:"serial_port,omitempty"`
+	}{instance: instance(vm)})
 }
 
 // MediaScope tells the libvirt layer how far a caller may reach when a
@@ -113,20 +158,53 @@ type MediaScope struct {
 	CanNesting bool
 }
 
+// CreateHAOptions are the placement knobs of an HA enable done right after
+// creation. Empty values keep the enable defaults.
+type CreateHAOptions struct {
+	AllowedNodes       []string `json:"allowed_nodes,omitempty"`
+	PreferredNode      string   `json:"preferred_node,omitempty"`
+	Stickiness         int      `json:"stickiness,omitempty"`
+	MigrationThreshold int      `json:"migration_threshold,omitempty"`
+}
+
+// VolumeRelocation identifies the actual storage keys used by a disk move.
+type VolumeRelocation struct {
+	SourcePool, SourceName string
+	DestPool, DestName     string
+}
+
 type CreateVMRequest struct {
+	// BeforeCreateDisk clears ownership left by a previous disk at this
+	// name. Only local KVM provisioning calls it, for a fresh root disk.
+	BeforeCreateDisk func(pool, name string) error `json:"-"`
 	// Scope is set by the handler (never from the request body).
 	Scope MediaScope `json:"-"`
-	Name  string     `json:"name"`
+	// AuthorizeInstallMedia checks a resolved source before KVM uses it.
+	AuthorizeInstallMedia func(path string, optical bool) error `json:"-"`
+	// OwnerID is assigned by the API to make new Incus instances visible to their owner.
+	OwnerID string `json:"-"`
+	Name    string `json:"name"`
 	// Type is the instance kind to create: "vm" (default, KVM) or
 	// "container" (LXD). Empty keeps the historical default (vm).
 	Type string `json:"type,omitempty"`
+	// Node is the target cluster node. Empty or "local" creates on the
+	// local backend; a registered remote ID can target libvirt or Incus.
+	// Remote creation is admin-only and validates resources on that target.
+	Node string `json:"node,omitempty"`
+	// TargetMember pins creation to one member of the Incus cluster the
+	// local daemon belongs to (distinct from Node, which selects a
+	// registered remote). Empty lets Incus place the instance.
+	TargetMember string `json:"target_member,omitempty"`
 	// Image is the LXD image reference for container creation, e.g.
 	// "ubuntu:24.04" or "images:alpine/3.20" (<remote>:<alias>, where
 	// remote is one of the official LXD remotes). When set, the request
 	// is routed to the LXD backend — zero ISOs involved.
-	Image       string `json:"image,omitempty"`
-	VCPUs       int    `json:"vcpus"`
-	RAMMB       int64  `json:"ram_mb"`
+	Image string `json:"image,omitempty"`
+	VCPUs int    `json:"vcpus"`
+	RAMMB int64  `json:"ram_mb"`
+	// AllowLowRAM is the explicit advanced override that accepts RAM below
+	// api.MinVMRAMMB (never below api.LowRAMFloorMB).
+	AllowLowRAM bool   `json:"allow_low_ram,omitempty"`
 	DiskGB      int64  `json:"disk_gb"`
 	ISO         string `json:"iso,omitempty"`
 	Network     string `json:"network,omitempty"`
@@ -161,6 +239,18 @@ type CreateVMRequest struct {
 	VirtIOISO        string `json:"virtio_iso,omitempty"`
 	ExistingDiskPool string `json:"existing_disk_pool,omitempty"`
 	ExistingDiskName string `json:"existing_disk_name,omitempty"`
+	BaseImageID      string `json:"base_image_id,omitempty"` // Cached local qcow2 image to use as the disk backing file.
+	BaseImagePool    string `json:"-"`                       // Empty for the legacy cache.
+	BaseImageName    string `json:"-"`                       // Cache filename resolved by the API.
+	// HA, when set, puts the new instance under Pacemaker HA once it exists.
+	// A failure leaves the VM created and reports ha_warning instead.
+	HA *CreateHAOptions `json:"ha,omitempty"`
+	// ISOPool / VirtIOISOPool name the storage pool of ISO / VirtIOISO when
+	// creating on a REMOTE libvirt node, where ISO and VirtIOISO are volume
+	// names of that node's pools (never paths). Optional: without them the
+	// name must be unique across the node's pools. Ignored locally.
+	ISOPool       string `json:"iso_pool,omitempty"`
+	VirtIOISOPool string `json:"virtio_iso_pool,omitempty"`
 	// DiskCacheIO applies the recommended cache='none' io='native'
 	// driver attributes to the main disk.
 	DiskCacheIO *bool `json:"disk_cache_io,omitempty"`
@@ -197,6 +287,9 @@ type CreateVMRequest struct {
 	// Nesting enables security.nesting (run Docker/other containers
 	// inside the container).
 	Nesting *bool `json:"nesting,omitempty"`
+	// RawIDMap configures Incus raw.idmap for unprivileged containers
+	// (lines of "both|uid|gid <host> <container>").
+	RawIDMap string `json:"raw_idmap,omitempty"`
 	// Profiles are the Incus profiles applied to a container.
 	// Empty uses the "default" profile.
 	Profiles []string `json:"profiles,omitempty"`
@@ -221,6 +314,7 @@ type UpdateVMRequest struct {
 	Name         *string    `json:"name,omitempty"`
 	VCPUs        *int       `json:"vcpus,omitempty"`
 	RAMMB        *int64     `json:"ram_mb,omitempty"`
+	AllowLowRAM  bool       `json:"allow_low_ram,omitempty"` // see CreateVMRequest.AllowLowRAM
 	DiskGB       *int64     `json:"disk_gb,omitempty"`
 	CPUMode      *string    `json:"cpu_mode,omitempty"`
 	CPUModel     *string    `json:"cpu_model,omitempty"`
@@ -252,6 +346,7 @@ type UpdateVMRequest struct {
 	Autostart       *bool    `json:"autostart,omitempty"`
 	Privileged      *bool    `json:"privileged,omitempty"`
 	Nesting         *bool    `json:"nesting,omitempty"`
+	RawIDMap        *string  `json:"raw_idmap,omitempty"`
 	GPU             *bool    `json:"gpu,omitempty"`
 	Profiles        []string `json:"profiles,omitempty"`
 }
@@ -261,13 +356,15 @@ type DiskInfo struct {
 	Bus      string `json:"bus"`                 // virtio, sata, scsi, ide
 	Target   string `json:"target"`              // vda, sda, hda, etc.
 	Source   string `json:"source"`              // file path
+	Path     string `json:"path,omitempty"`      // mount path inside container
 	BlockDev string `json:"block_dev,omitempty"` // host block device path (/dev/zvol/...)
 	ZVol     string `json:"zvol,omitempty"`      // ZFS volume identifier ("pool/vol")
 	Name     string `json:"name"`                // display name (root backing file basename)
 	Pool     string `json:"pool,omitempty"`
 	SizeGB   int64  `json:"size_gb,omitempty"`
 	ReadOnly bool   `json:"readonly"`
-	Type     string `json:"type"` // file, block
+	Shift    bool   `json:"shift,omitempty"` // Incus kernel idmapped mount (shift=true)
+	Type     string `json:"type"`            // file, block
 	WWN      string `json:"wwn,omitempty"`
 	Serial   string `json:"serial,omitempty"`
 	Alias    string `json:"alias,omitempty"`
@@ -349,10 +446,12 @@ type AttachDiskRequest struct {
 	Device      string     `json:"device"`                  // disk, cdrom
 	Bus         string     `json:"bus"`                     // virtio, sata, scsi, ide
 	Source      string     `json:"source,omitempty"`        // for cdrom: ISO path
+	Path        string     `json:"path,omitempty"`          // container mount path (default /mnt/<dev>)
 	ZVol        string     `json:"zvol,omitempty"`          // for raw block: existing ZFS volume "pool/name"
 	SizeGB      int64      `json:"size_gb,omitempty"`       // for disk: new size
 	Pool        string     `json:"pool,omitempty"`          // storage pool for new disk
 	Format      string     `json:"format,omitempty"`        // for disk: qcow2, raw
+	Shift       bool       `json:"shift,omitempty"`         // Incus container bind-mount UID/GID shifting (shift=true)
 	DiskCacheIO *bool      `json:"disk_cache_io,omitempty"` // cache='none' io='native'
 	DiskDiscard *bool      `json:"disk_discard,omitempty"`  // discard='unmap'
 	WWN         string     `json:"wwn,omitempty"`           // 16 hex chars
@@ -363,6 +462,8 @@ type AttachDiskRequest struct {
 	// whose image is not empty is refused (409) so the operator cannot
 	// blindly reuse a disk that already holds an OS or another VM's data.
 	Force bool `json:"force,omitempty"`
+	// SharedMediaOnly requires a read-only optical attachment. Set by the API.
+	SharedMediaOnly bool `json:"-"`
 }
 
 // USBDevice describes a USB device enumerated on the host, available
@@ -574,6 +675,7 @@ type SharedFolder struct {
 	HostPath string `json:"host_path"`
 	Tag      string `json:"tag"`
 	ReadOnly bool   `json:"read_only"`
+	Shift    bool   `json:"shift,omitempty"`
 }
 
 // AttachSharedFolderRequest attaches a new 9p shared folder. HostPath must
@@ -583,6 +685,7 @@ type AttachSharedFolderRequest struct {
 	HostPath string `json:"host_path"`
 	Tag      string `json:"tag"`
 	ReadOnly bool   `json:"read_only"`
+	Shift    bool   `json:"shift,omitempty"`
 }
 
 type NetIface struct {
@@ -604,6 +707,23 @@ type AttachNetRequest struct {
 	Network string `json:"network"`
 	Model   string `json:"model,omitempty"`
 	VLANTag *int   `json:"vlan_tag,omitempty"`
+}
+
+// ProxyDevice describes an Incus "proxy" device forwarding connections
+// between the host and an instance.
+type ProxyDevice struct {
+	Name    string `json:"name"`
+	Listen  string `json:"listen"`
+	Connect string `json:"connect"`
+	NAT     bool   `json:"nat"`
+}
+
+// AttachProxyRequest creates a new Incus "proxy" device on an instance.
+type AttachProxyRequest struct {
+	Name    string `json:"name,omitempty"`
+	Listen  string `json:"listen"`
+	Connect string `json:"connect"`
+	NAT     bool   `json:"nat,omitempty"`
 }
 
 type CloneVMRequest struct {
@@ -646,15 +766,20 @@ type CreateSnapshotRequest struct {
 }
 
 type StoragePool struct {
-	Name         string `json:"name"`
-	Type         string `json:"type"`
-	Path         string `json:"path"`
-	Purpose      string `json:"purpose"`
-	Capacity     int64  `json:"capacity"`
-	Allocated    int64  `json:"allocated"`
-	Available    int64  `json:"available"`
-	State        string `json:"state"`
-	Autostart    bool   `json:"autostart"`
+	Name      string `json:"name"`
+	Type      string `json:"type"`
+	Path      string `json:"path"`
+	Purpose   string `json:"purpose"`
+	Capacity  int64  `json:"capacity"`
+	Allocated int64  `json:"allocated"`
+	Available int64  `json:"available"`
+	State     string `json:"state"`
+	Autostart bool   `json:"autostart"`
+	// UsageUnknown marks a pool whose backend cannot report how much it
+	// holds. Incus returns a null per-volume usage for dir pools and a
+	// filesystem-wide "used" for the pool, so showing that number would put
+	// the host's usage on the pool card (and on the metrics).
+	UsageUnknown bool   `json:"usage_unknown,omitempty"`
 	SourceHost   string `json:"source_host,omitempty"`
 	SourcePort   int    `json:"source_port,omitempty"`
 	SourceDevice string `json:"source_device,omitempty"`
@@ -741,6 +866,12 @@ type UpdatePoolRequest struct {
 	Purpose *string `json:"purpose,omitempty"`
 }
 
+// DiskVolumeRef identifies a file volume by pool, name and the VM's source path.
+type DiskVolumeRef struct {
+	Pool, Name, Source string
+	Snapshot           bool
+}
+
 type StorageVolume struct {
 	Name      string `json:"name"`
 	Pool      string `json:"pool"`
@@ -757,6 +888,8 @@ type StorageVolume struct {
 	// ParentVolume is the name of the root disk (e.g. "vm1.qcow2")
 	// that this snapshot belongs to. Empty when IsSnapshot is false.
 	ParentVolume string `json:"parent_volume,omitempty"`
+	// InUse marks a volume referenced by a VM on this storage host.
+	InUse bool `json:"in_use,omitempty"`
 }
 
 type CreateVolumeRequest struct {
@@ -908,7 +1041,7 @@ type HostInterface struct {
 type ConfigureHostInterfaceRequest struct {
 	State   *string `json:"state,omitempty"`   // "up" | "down"
 	Isolate bool    `json:"isolate,omitempty"` // If true, removes interface from master bridge
-	IPv4    *string `json:"ipv4,omitempty"`    // e.g. "192.168.1.50/24" or "" to flush
+	IPv4    *string `json:"ipv4,omitempty"`    // e.g. "192.168.50.50/24" or "" to flush
 	Gateway *string `json:"gateway,omitempty"` // e.g. "192.168.1.1" or "" to clear
 }
 
@@ -957,6 +1090,14 @@ type VMMeta struct {
 	UpdatedAt int64  `xml:"updated_at" json:"updated_at,omitempty"`
 }
 
+// SameAccessPolicy reports whether restoring this metadata would preserve
+// the current owner, group and tag access, and template sharing.
+func (m VMMeta) SameAccessPolicy(current VMMeta) bool {
+	return m.OwnerID == current.OwnerID && m.Template == current.Template &&
+		m.Shared == current.Shared && slices.Equal(m.Groups, current.Groups) &&
+		slices.Equal(m.Tags, current.Tags)
+}
+
 // VMMetaUpdate carries partial updates from the API; nil pointers mean
 // "leave unchanged". Use slice* helpers in metadata.go to apply these.
 type VMMetaUpdate struct {
@@ -983,7 +1124,7 @@ type VMMetaUpdate struct {
 // CloudInitNetworkConfig specifies static IP assignment, default gateways and DNS servers for a NIC.
 type CloudInitNetworkConfig struct {
 	Interface string   `json:"interface,omitempty"` // e.g. "eth0" or "enp1s0"
-	IPv4      string   `json:"ipv4,omitempty"`      // CIDR format, e.g. "192.168.1.50/24"
+	IPv4      string   `json:"ipv4,omitempty"`      // CIDR format, e.g. "192.168.50.50/24"
 	Gateway4  string   `json:"gateway4,omitempty"`  // IPv4 gateway, e.g. "192.168.1.1"
 	IPv6      string   `json:"ipv6,omitempty"`      // CIDR format, e.g. "2001:db8::50/64"
 	Gateway6  string   `json:"gateway6,omitempty"`  // IPv6 gateway
@@ -996,6 +1137,7 @@ type CloudInitNetworkConfig struct {
 type CloudInitRequest struct {
 	User           string                   `json:"user,omitempty"`
 	Password       string                   `json:"password,omitempty"`
+	SudoNoPassword bool                     `json:"sudo_no_password,omitempty"`
 	SSHKey         string                   `json:"ssh_key,omitempty"`
 	Hostname       string                   `json:"hostname,omitempty"`
 	Networks       []CloudInitNetworkConfig `json:"networks,omitempty"`
@@ -1225,6 +1367,7 @@ func IsCapability(perm string) bool {
 type User struct {
 	Username           string           `json:"username"`
 	PasswordHash       string           `json:"password_hash,omitempty"`
+	OIDCSubject        string           `json:"oidc_subject,omitempty"`
 	Role               string           `json:"role"`
 	CreatedAt          string           `json:"created_at"`
 	Email              string           `json:"email,omitempty"`
@@ -1370,6 +1513,7 @@ func (u *User) ToResponse() UserResponse {
 type CreateUserRequest struct {
 	Username    string           `json:"username"`
 	Password    string           `json:"password"`
+	OIDCSubject string           `json:"oidc_subject,omitempty"`
 	Role        string           `json:"role"`
 	Email       string           `json:"email,omitempty"`
 	Permissions *UserPermissions `json:"permissions,omitempty"`
@@ -1440,6 +1584,11 @@ type DownloadJob struct {
 	// "error" string and hid the text from clients, since they only
 	// read this field on failure.
 	Error string `json:"error,omitempty"`
+	// ErrorCode is a stable, machine-readable identifier for the failure
+	// class (e.g. "host_upgrade_readonly_filesystem"), set only when Status
+	// is "error". Callers returning a coded error (interface{ Code() string })
+	// have it propagated here; it lets clients react without parsing prose.
+	ErrorCode string `json:"error_code,omitempty"`
 	// Message is human-readable commentary on the current step
 	// ("Finalizing and converting image..."). Purely informational.
 	Message    string `json:"message,omitempty"`
@@ -1469,6 +1618,16 @@ type DownloadJob struct {
 	// Result carries the job's payload on success (e.g. the cloned VM
 	// or the created snapshot) for consumers that poll the job.
 	Result any `json:"result,omitempty"`
+	// Logs is a bounded progress log ring (see jobLogCap) with one line
+	// per recorded step or failure, served as text by /api/jobs/{id}/log.
+	Logs []JobLogLine `json:"logs,omitempty"`
+}
+
+// JobLogLine is one entry of a job's progress log: unix seconds plus the
+// step text. English fallback; the SPA localizes stable codes upstream.
+type JobLogLine struct {
+	Ts  int64  `json:"ts"`
+	Msg string `json:"msg"`
 }
 
 // DHCPLease is one active lease from a "nat"/"isolated" network's

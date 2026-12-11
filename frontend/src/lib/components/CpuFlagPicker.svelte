@@ -86,7 +86,7 @@
             ? 'bg-success text-white font-semibold'
             : s === 'off'
               ? 'bg-destructive text-white font-semibold'
-              : 'bg-accent text-white font-semibold'
+              : 'bg-primary-strong text-primary-foreground font-semibold'
           : 'bg-card text-muted-foreground hover:bg-muted/40'}"
       >
         {cycleLabel(s)}
@@ -146,7 +146,7 @@
         {:else}
           <span class="w-2 h-2 rounded-full bg-muted-foreground shrink-0"></span>
           <span class="text-muted-foreground">
-            Modo manual activado (sin anulaciones por ahora)
+            {t('vmDetail.cpuFlagsManualNoOverrides')}
           </span>
         {/if}
       </div>

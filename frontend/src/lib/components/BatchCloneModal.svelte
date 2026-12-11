@@ -35,7 +35,7 @@
       });
       if (res && res.job) {
         await api.waitJob(res.job, {
-          title: `Clonado en lote (${count} VMs): prefijo "${prefix.trim()}"`,
+          title: t('batchClone.taskTitle', { count, prefix: prefix.trim() }),
           kind: 'clone',
         });
       }
@@ -94,9 +94,7 @@
           >
           <div class="flex flex-wrap gap-1 max-h-24 overflow-y-auto pt-1">
             {#each namesPreview as name (name)}
-              <span
-                class="px-2 py-0.5 rounded bg-card border border-border font-mono text-[11px] text-foreground"
-              >
+              <span class="px-2 py-0.5 rounded bg-muted/40 font-mono text-[11px] text-foreground">
                 {name}
               </span>
             {/each}

@@ -28,15 +28,19 @@ func poolAllowSet(u *models.User) (map[string]bool, bool) {
 
 // poolVisibleTo reports whether pool should be shown to the caller.
 // Admins and unrestricted users see everything; a restricted user sees
-// only their allowlisted pools.
+// only their allowlisted pools. Missing store, empty user, unknown user,
+// or inactive user fail closed.
 func (h *Handler) poolVisibleTo(r *http.Request, pool string) bool {
-	user, role, _ := audit.FromRequest(r)
-	if role == models.RoleAdmin || user == "" || h.userStore == nil {
-		return true
+	user, _, _ := audit.FromRequest(r)
+	if user == "" || h.userStore == nil {
+		return false
 	}
 	u, err := h.userStore.Get(user)
-	if err != nil {
+	if err != nil || !u.Active {
 		return false
+	}
+	if u.Role == models.RoleAdmin {
+		return true
 	}
 	return assertPoolAllowed(u, pool) == nil
 }
@@ -138,7 +142,7 @@ func (h *Handler) validateDiskSourcePath(path string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("invalid source path")
 	}
-	if real, rerr := filepath.EvalSymlinks(resolved); rerr == nil {
+	if real, rerr := h.evalSymlinks(resolved); rerr == nil {
 		resolved = filepath.Clean(real)
 	}
 	pools, err := h.compute.ListStoragePools()
@@ -150,7 +154,7 @@ func (h *Handler) validateDiskSourcePath(path string) (string, error) {
 		if base == "" {
 			continue
 		}
-		if realBase, berr := filepath.EvalSymlinks(base); berr == nil {
+		if realBase, berr := h.evalSymlinks(base); berr == nil {
 			base = realBase
 		}
 		base = filepath.Clean(base)
@@ -178,7 +182,7 @@ func (h *Handler) resolveVolumeFromSource(path string) (pool, name string, ok bo
 	if err != nil {
 		return "", "", false
 	}
-	if real, rerr := filepath.EvalSymlinks(resolved); rerr == nil {
+	if real, rerr := h.evalSymlinks(resolved); rerr == nil {
 		resolved = real
 	}
 	resolved = filepath.Clean(resolved)
@@ -187,12 +191,15 @@ func (h *Handler) resolveVolumeFromSource(path string) (pool, name string, ok bo
 		return "", "", false
 	}
 	for _, p := range pools {
+		if p.Path == "" {
+			continue
+		}
 		base := filepath.Clean(p.Path)
-		if realBase, berr := filepath.EvalSymlinks(base); berr == nil {
+		if realBase, berr := h.evalSymlinks(base); berr == nil {
 			base = filepath.Clean(realBase)
 		}
 		rel, rerr := filepath.Rel(base, resolved)
-		if rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		if rerr != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			continue
 		}
 		// rel is the volume name (possibly nested); libvirt volume names
@@ -200,9 +207,12 @@ func (h *Handler) resolveVolumeFromSource(path string) (pool, name string, ok bo
 		if strings.ContainsRune(rel, filepath.Separator) {
 			continue
 		}
-		return p.Name, rel, true
+		if ok {
+			return "", "", false // multiple pools claim the same volume path
+		}
+		pool, name, ok = p.Name, rel, true
 	}
-	return "", "", false
+	return pool, name, ok
 }
 
 // sharedFolderDenylist is checked before anything else, unconditionally —
@@ -226,7 +236,7 @@ func (h *Handler) validateSharedFolderPath(path string) error {
 	if err != nil {
 		return fmt.Errorf("invalid host path")
 	}
-	if real, rerr := filepath.EvalSymlinks(resolved); rerr == nil {
+	if real, rerr := h.evalSymlinks(resolved); rerr == nil {
 		resolved = real
 	}
 	resolved = filepath.Clean(resolved)
@@ -247,7 +257,7 @@ func (h *Handler) validateSharedFolderPath(path string) error {
 		if base == "" {
 			continue
 		}
-		if realBase, berr := filepath.EvalSymlinks(base); berr == nil {
+		if realBase, berr := h.evalSymlinks(base); berr == nil {
 			base = realBase
 		}
 		base = filepath.Clean(base)

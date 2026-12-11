@@ -36,10 +36,11 @@ func submitJob(owner, name string, fn func() (any, error)) *models.DownloadJob {
 	initial := *job
 	go func() {
 		defer safego.Recover("job:" + name)
+		defer failJobOnPanic(job.ID)
 		result, err := fn()
 		if err != nil {
 			slog.Warn("job_failed", "job", job.ID, "name", name, "err", err)
-			updateJob(job.ID, 0, "error", err.Error())
+			updateJobError(job.ID, codeOf(err), err.Error())
 			return
 		}
 		jobsMu.Lock()
@@ -47,8 +48,12 @@ func submitJob(owner, name string, fn func() (any, error)) *models.DownloadJob {
 			j.Status = "done"
 			j.Result = result
 			j.UpdatedAt = time.Now().Unix()
+			appendJobLog(j, "completed")
+			snapshot := *j
+			go recordJobHistory(snapshot)
 		}
 		jobsMu.Unlock()
+		notifyJobDone(owner, name, "done", "")
 	}()
 	return &initial
 }
@@ -76,6 +81,7 @@ func submitJobWithPool(owner, name, pool string, fn func(progress func(pct float
 	initial := *job
 	go func() {
 		defer safego.Recover("job:" + name)
+		defer failJobOnPanic(job.ID)
 		progress := func(pct float64, stage string) {
 			jobsMu.Lock()
 			if j, ok := isoJobs[job.ID]; ok {
@@ -90,7 +96,7 @@ func submitJobWithPool(owner, name, pool string, fn func(progress func(pct float
 		result, err := fn(progress)
 		if err != nil {
 			slog.Warn("job_failed", "job", job.ID, "name", name, "err", err)
-			updateJob(job.ID, 0, "error", err.Error())
+			updateJobError(job.ID, codeOf(err), err.Error())
 			return
 		}
 		jobsMu.Lock()
@@ -100,8 +106,19 @@ func submitJobWithPool(owner, name, pool string, fn func(progress func(pct float
 			j.Progress = 100
 			j.Result = result
 			j.UpdatedAt = time.Now().Unix()
+			appendJobLog(j, "completed")
+			snapshot := *j
+			go recordJobHistory(snapshot)
 		}
 		jobsMu.Unlock()
+		notifyJobDone(owner, name, "done", "")
 	}()
 	return &initial
+}
+
+func failJobOnPanic(id string) {
+	if v := recover(); v != nil {
+		updateJobError(id, "internal_error", fmt.Sprintf("job panicked: %v", v))
+		panic(v)
+	}
 }

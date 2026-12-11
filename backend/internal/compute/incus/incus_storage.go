@@ -18,6 +18,13 @@ import (
 
 // --- Storage / pools / volumes / ISO ---
 
+func (b *IncusBackend) localDeviceID(path string) uint64 {
+	if b.socketPath == "" {
+		return 0
+	}
+	return fsutil.DeviceID(path)
+}
+
 func (b *IncusBackend) ListStoragePools() ([]models.StoragePool, error) {
 	if b.client == nil {
 		return nil, compute.ErrNotImplemented
@@ -45,13 +52,35 @@ func (b *IncusBackend) ListStoragePools() ([]models.StoragePool, error) {
 		}
 		if res, err := b.client.GetStoragePoolResources(p.Name); err == nil && res != nil {
 			sp.Capacity = int64(res.Space.Total)
-			sp.Allocated = int64(res.Space.Used)
 			sp.Available = int64(res.Space.Total - res.Space.Used)
+			if p.Driver != "dir" {
+				sp.Allocated, sp.UsageUnknown = poolAllocation(p.Driver, int64(res.Space.Used))
+			}
 		}
-		sp.DeviceID = fsutil.DeviceID(sp.Path)
+		// A dir pool's own content is the size of its directory, not the
+		// host filesystem's used space (which belongs to every pool).
+		if p.Driver == "dir" {
+			if used, ok := dirUsageBytes(sp.Path); ok {
+				sp.Allocated, sp.UsageUnknown = used, false
+			} else {
+				sp.Allocated, sp.UsageUnknown = 0, true
+			}
+		}
+		sp.DeviceID = b.localDeviceID(sp.Path)
 		result = append(result, sp)
 	}
 	return result, nil
+}
+
+// poolAllocation returns a pool's used bytes and whether the backend can
+// know them. Incus reports a dir pool's "used" as the host filesystem's and
+// returns a null usage per volume, so a dir pool's allocation is unknown; the
+// libvirt side sums the volumes instead.
+func poolAllocation(driver string, spaceUsed int64) (int64, bool) {
+	if driver == "dir" {
+		return 0, true
+	}
+	return spaceUsed, false
 }
 func (b *IncusBackend) CreateStoragePool(ctx context.Context, req models.CreatePoolRequest) (models.StoragePool, error) {
 	if b.client == nil {
@@ -95,7 +124,7 @@ func (b *IncusBackend) CreateStoragePool(ctx context.Context, req models.CreateP
 			Purpose:  compute.PoolPurposeContainer,
 			State:    "active",
 			Path:     req.Path,
-			DeviceID: fsutil.DeviceID(req.Path),
+			DeviceID: b.localDeviceID(req.Path),
 		}, nil
 	}
 
@@ -116,10 +145,20 @@ func (b *IncusBackend) CreateStoragePool(ctx context.Context, req models.CreateP
 	}
 	if res, err := b.client.GetStoragePoolResources(pool.Name); err == nil && res != nil {
 		sp.Capacity = int64(res.Space.Total)
-		sp.Allocated = int64(res.Space.Used)
 		sp.Available = int64(res.Space.Total - res.Space.Used)
+		if pool.Driver != "dir" {
+			sp.Allocated, sp.UsageUnknown = poolAllocation(pool.Driver, int64(res.Space.Used))
+		}
 	}
-	sp.DeviceID = fsutil.DeviceID(sp.Path)
+	if pool.Driver == "dir" {
+		forgetDirUsage(sp.Path)
+		if used, ok := dirUsageBytes(sp.Path); ok {
+			sp.Allocated, sp.UsageUnknown = used, false
+		} else {
+			sp.Allocated, sp.UsageUnknown = 0, true
+		}
+	}
+	sp.DeviceID = b.localDeviceID(sp.Path)
 	return sp, nil
 }
 func (b *IncusBackend) UpdateStoragePool(ctx context.Context, name string, req models.UpdatePoolRequest) (models.StoragePool, error) {
@@ -312,6 +351,10 @@ func (b *IncusBackend) SetIncusImagesVolume(pool, volume string) error {
 func (b *IncusBackend) VolumeExists(poolName, volName string) (bool, error) {
 	return false, compute.ErrNotImplemented
 }
+func (b *IncusBackend) StoragePathInUse(_, _, _ string) (bool, error) {
+	return false, compute.ErrNotImplemented
+}
+
 func (b *IncusBackend) FindVolumeAttachments(poolName, volName string) ([]models.VolumeAttachment, error) {
 	return nil, compute.ErrNotImplemented
 }
@@ -348,7 +391,7 @@ func (b *IncusBackend) DeleteISO(name, poolName string) error { return compute.E
 // here — unlike a libvirt VM, whose disk file cannot be copied while
 // QEMU holds it — but Incus does require it to be stopped for a local
 // pool move, so the caller is told plainly when it is not.
-func (b *IncusBackend) MoveDomainStorage(id, destPool string, onProgress func(pct float64, stage string)) error {
+func (b *IncusBackend) MoveDomainStorage(id, destPool string, onProgress func(pct float64, stage string), _ func([]models.VolumeRelocation) error) error {
 	if b.client == nil {
 		return errors.New("incus client not initialized")
 	}
@@ -502,7 +545,11 @@ func (b *IncusBackend) MoveVolume(srcPool, volName, destPool string, opts comput
 	}
 	return nil
 }
-func (b *IncusBackend) DeleteVMDiskFiles(vmName string, exact ...string) (deleted []string, skipped []string, err error) {
+func (b *IncusBackend) RemoveUnusedSeedISO(_ string) (bool, error) {
+	return false, nil // Incus does not use seed ISOs.
+}
+
+func (b *IncusBackend) DeleteVMDiskFiles(volumes []models.DiskVolumeRef) (deleted []string, skipped []string, err error) {
 	return nil, nil, compute.ErrNotImplemented
 }
 func (b *IncusBackend) RefreshCIFSSecretIfNeeded(ctx context.Context, poolName string) (*compute.SecretRef, error) {
@@ -510,4 +557,3 @@ func (b *IncusBackend) RefreshCIFSSecretIfNeeded(ctx context.Context, poolName s
 }
 
 // --- Networking ---
-

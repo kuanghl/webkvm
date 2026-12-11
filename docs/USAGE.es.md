@@ -29,7 +29,7 @@ La interfaz es una aplicación de página única con una barra lateral:
 | **Redes** | Redes NAT y bridge, bridges del host, firewall. |
 | **Backup** | Destinos, programaciones, trabajos, archivos y restauración. |
 | **Usuarios** | Cuentas, roles, grupos y tokens de API. |
-| **Estado** | Estado del backend, de libvirt y del host, y logs. |
+| **Estado** | Estado del backend, de libvirt y del host, gestión de actualizaciones y logs. |
 | **Ajustes** | Configuración del servidor (puerto, TLS, CORS, etc.). |
 
 ## 3. Máquinas virtuales
@@ -243,7 +243,7 @@ fuera del SSH.
 
 ## 6. Copias de seguridad
 
-1. Crea un **destino** de copia (carpeta local o montaje NFS/SMB/SFTP).
+1. Crea un **destino** de copia (carpeta local, montaje NFS/SMB, SFTP, S3 o Proxmox Backup Server).
 2. Crea una **programación** (expresión cron) o lanza una a mano.
 3. El runner produce un archivo por VM (`vm-<nombre>.tar.zst`) más un archivo de
    configuración (`config.tar.zst`), con verificación SHA-256 opcional y
@@ -256,6 +256,31 @@ fuera del SSH.
 
 El progreso se ve en vivo en el centro de notificaciones y en **Backup →
 Trabajos**.
+### Proxmox Backup Server como destino
+
+Un destino `pbs` sube cada ejecución a un repositorio de Proxmox Backup Server
+en vez de escribir archivos locales:
+
+1. Instala `proxmox-backup-client` en el host de WebKVM (repo `pbs` de
+   Proxmox).
+2. En PBS crea un datastore y un usuario con el rol `DatastoreAdmin`.
+3. En **Backup → Destinos** elige *Proxmox Backup Server* y rellena:
+   - **Repositorio**: `usuario@realm@host:datastore` (por ejemplo
+     `webkvm@pbs@192.0.2.10:wk-test`).
+   - **Huella** (fingerprint): la SHA-256 del datastore (panel de PBS → *Show
+     Fingerprint*). La conexión queda pinneada a ella.
+   - **Contraseña** (o un token de API y su `auth_id`) y un **Backup ID**
+     opcional (por defecto `webkvm`).
+4. Usa **Probar** antes de guardar: ejecuta `snapshot list` contra el
+   repositorio.
+
+Cada ejecución queda como un snapshot de PBS con la nota `webkvm-run=<run>`, así
+que WebKVM puede listarlo, restaurarlo (extraer) o reimportarlo como una
+instancia nueva (*restaurar como VM*). La retención borra snapshots sueltos con
+`snapshot forget`; nunca poda un grupo entero, así que otros clientes que
+compartan el datastore no se ven afectados. El modo incremental se rechaza y la
+verificación es un trabajo del servidor PBS (`Verify` devuelve 400).
+
 
 ## 7. Alertas y notificaciones
 
@@ -313,6 +338,24 @@ destino y el nombre de la VM; el despliegue se ejecuta como trabajo en segundo
 plano con progreso en vivo.
 
 ## 11. Logs y resolución de problemas
+
+### Actualización desde la aplicación (solo administradores)
+
+Los administradores pueden actualizar WebKVM directamente desde la interfaz web:
+
+1. Abre la pestaña **Estado** (`/#/status`).
+2. Cuando haya una actualización disponible, pulsa en **Actualizar** (**Update**).
+3. **Requisito**: El backend requiere `WEBKVM_ALLOW_UPDATE=1` en el entorno del servicio (configurado por defecto en instalaciones nativas de systemd).
+4. **Ejecución**: El actualizador se ejecuta en segundo plano (detached) y guarda los logs en `/var/log/webkvm/update.log`.
+5. **Modo**:
+   - **Modo `release`**: Se selecciona automáticamente cuando no se ejecuta desde un clon de git. Descarga `webkvm-<version>-linux_amd64` desde GitHub Releases y verifica `SHA256SUMS` antes de instalar.
+   - **Modo `source`**: Se selecciona automáticamente cuando se ejecuta desde un clon de git (`git pull --ff-only` + recompilación, requiriendo Go y Node.js en el host).
+6. **Reversión (rollback)**: El binario en uso se respalda en `/usr/local/bin/webkvm.previous`. Una comprobación de salud de 30 segundos prueba `/api/health`; si falla, el actualizador revierte automáticamente a `webkvm.previous`.
+7. **Verificación**: Comprueba la versión activa con `webkvm version` y consulta `curl -sk https://localhost:8080/api/health`.
+
+> [!WARNING]
+> - **Instalaciones en Docker**: NO utilices el botón de actualización dentro de Docker. Actualiza descargando la nueva imagen del contenedor (ver [DOCKER.es.md](DOCKER.es.md)).
+> - **Clústeres HA**: El botón solo actualiza el nodo que sirve el panel y reinicia su servicio local; NO lo uses como actualizador de todo el clúster. Coordina las actualizaciones nodo a nodo a través de Pacemaker (ver [HA-CLUSTER.es.md](runbooks/HA-CLUSTER.es.md)).
 
 ```bash
 systemctl status webkvm           # estado del servicio

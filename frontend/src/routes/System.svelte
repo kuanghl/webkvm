@@ -31,7 +31,10 @@
   let hostMetrics = $state(null); // Dashboard with history (lazy)
   let alerts = $state([]); // Active alerts (lazy)
   let incidents = $state([]); // Alertmanager incidents (lazy)
+  let notifyEvents = $state([]); // System notifications (SMART, RAID, ZFS…)
   let backupJobs = $state([]); // Recent backup jobs (lazy, admin-only)
+  let backupTargetNames = $state({}); // target_id → display name
+  let dashboardError = $state('');
   let processes = $state([]); // Process list (lazy, on-demand)
   let logs = $state(''); // System logs (admin-only, lazy)
   let backupsList = $state({ mounted: false, backups: [] }); // Backup files (admin-only, lazy)
@@ -83,16 +86,32 @@
 
   // Load dashboard data (lazy, for Overview tab)
   async function loadDashboard() {
-    const [hm, al, jb, inc] = await Promise.allSettled([
+    dashboardError = '';
+    // Settled, not all: a single rejection (e.g. /backup/jobs is admin-only)
+    // used to blank the other panels.
+    const [hm, al, jb, inc, ne, bt] = await Promise.allSettled([
       api.hostMetrics(),
       api.listActiveAlerts(),
       isAdmin ? api.listBackupJobs() : Promise.resolve({ jobs: [] }),
       api.listIncidents(),
+      isAdmin ? api.listNotifyEvents() : Promise.resolve({ events: [] }),
+      isAdmin ? api.listBackupTargets() : Promise.resolve({ targets: [] }),
     ]);
     if (hm.status === 'fulfilled') hostMetrics = hm.value;
     if (al.status === 'fulfilled') alerts = al.value?.alerts || [];
     if (jb.status === 'fulfilled') backupJobs = (jb.value?.jobs || []).slice(0, 5);
     if (inc.status === 'fulfilled') incidents = inc.value?.incidents || [];
+    if (ne.status === 'fulfilled') notifyEvents = ne.value?.events || [];
+    if (bt.status === 'fulfilled') {
+      const next = {};
+      for (const tgt of bt.value?.targets || []) {
+        if (tgt?.id) next[tgt.id] = tgt.name || tgt.id;
+      }
+      backupTargetNames = next;
+    }
+    if (hm.status === 'rejected' && al.status === 'rejected' && inc.status === 'rejected') {
+      dashboardError = errText(hm.reason || al.reason || inc.reason);
+    }
     dashboardLoading = false;
   }
 
@@ -290,11 +309,12 @@
   const load15 = $derived(metrics?.load?.load15 || 0);
   const cores = $derived(metrics?.cpu?.cores || 1);
   const threads = $derived(metrics?.cpu?.threads || cores);
-  
+
   // Use disk_groups for accurate aggregation (avoids counting bind mounts multiple times)
   const diskPct = $derived(
     metrics?.disk_groups?.length > 0
-      ? metrics.disk_groups.reduce((sum, g) => sum + (g.usage_percent || 0), 0) / metrics.disk_groups.length
+      ? metrics.disk_groups.reduce((sum, g) => sum + (g.usage_percent || 0), 0) /
+          metrics.disk_groups.length
       : 0
   );
   const diskUsed = $derived(
@@ -356,6 +376,13 @@
 
   {#if error}
     <Alert variant="error">{error}</Alert>
+  {:else if dashboardError}
+    <Alert variant="error">
+      <div class="flex items-center justify-between gap-3 flex-wrap">
+        <span>{t('status.dashboardLoadFailed', { error: dashboardError })}</span>
+        <Button size="sm" variant="outline" onclick={refreshAll}>{t('common.retry')}</Button>
+      </div>
+    </Alert>
   {/if}
 
   {#if actionMsg}
@@ -469,7 +496,9 @@
             {hostMetrics}
             {alerts}
             {incidents}
+            {notifyEvents}
             {backupJobs}
+            {backupTargetNames}
             {processes}
             loading={dashboardLoading}
             onLoadProcesses={loadProcesses}
@@ -483,9 +512,9 @@
             {status}
             {logs}
             {backupsList}
-            logsLoading={logsLoading}
-            backupsLoading={backupsLoading}
-            logsAuto={logsAuto}
+            {logsLoading}
+            {backupsLoading}
+            {logsAuto}
             onLoadLogs={loadLogs}
             onToggleAutoRefresh={toggleAutoRefresh}
             onLoadBackups={loadBackups}

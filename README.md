@@ -85,6 +85,28 @@ curl -fsSL https://raw.githubusercontent.com/Slaker19/webkvm/main/scripts/instal
 ```
 *(See [docs/DOCKER.md](docs/DOCKER.md) for custom volume mounts and security privileges).*
 
+### Arch Linux
+
+There is **no official Arch package**. An unofficial `webkvm-bin` AUR package is maintained by a third party, not by WebKVM; we do not control or audit it, and it may lag behind the official release. Prefer the official release binary/tarball above, or inspect the AUR `PKGBUILD` and verify its `sha256sums` against the GitHub release before installing.
+
+WebKVM itself installs on Arch with the standalone installer. The AUR package installs WebKVM only: clustering (Incus, LINSTOR, Pacemaker, Corosync, SBD) is modular and not included. See the [HA runbook](docs/runbooks/HA-CLUSTER.md) and `scripts/install-ha-stack.sh`.
+
+### Distribution support
+
+WebKVM runs on Debian/Ubuntu, the Fedora/RHEL family and Arch Linux.
+
+**HA/clustering is validated on Ubuntu LTS only.** Arch and Fedora are community-supported and experimental for clustering: packages, versions and rolling updates can break the stack. Clusters must be homogeneous (one distribution, one Incus version); mixing distributions is not supported. Use Arch/Fedora as managed standalone nodes unless you accept the risk.
+
+### Official Release Assets
+
+The [latest stable release](https://github.com/Slaker19/webkvm/releases/latest) provides prebuilt server and CLI binaries for Linux amd64, `.deb` and `.rpm` packages, a tarball, and `SHA256SUMS`.
+
+### Updating WebKVM
+
+- **Standalone (systemd):** In **System Status** (`/#/status`), review and confirm the update when a newer stable release is available. The updater verifies `SHA256SUMS`, keeps the previous binary and checks the service after restart.
+- **Source checkout:** Use **Rebuild from source** to follow the checkout’s configured upstream branch. **`.deb`, `.rpm` and Docker:** update through your package manager or pull the new image, respectively.
+- **High availability:** follow the [upgrade and rollback runbook](docs/runbooks/UPGRADE-ROLLBACK.md) to update the cluster node by node. See the [installation guide](docs/INSTALLATION.md) for standalone upgrades.
+
 ---
 
 ## Key Capabilities
@@ -116,6 +138,7 @@ curl -fsSL https://raw.githubusercontent.com/Slaker19/webkvm/main/scripts/instal
 - **Ephemeral Single-Use Tickets**: WebSockets authenticate using 30-second single-use RAM tickets. No long-lived JWTs are ever leaked in query strings.
 - **Anti-SSRF Safe Dialer**: Remote image downloads validate and block private/loopback/link-local IPv4 and IPv6 address ranges with strict redirect re-validation.
 - **Firewall Safe-Apply**: Host firewall changes include an automated 30-second rollback timer to prevent accidental lockouts.
+- **AppArmor Snapshot Compatibility**: On AppArmor hosts, WebKVM-defined domains disable the AppArmor label by default (QEMU still runs as the unprivileged `libvirt-qemu` user with DAC and seccomp) to avoid libvirt's read-only snapshot-backing deny rule. Existing VMs are migrated lazily on the next start, revert, or snapshot delete without requiring manual XML edits. Set `WEBKVM_DISABLE_APPARMOR=0` to keep AppArmor confinement; SELinux is unaffected. See [SECURITY.md](SECURITY.md).
 
 ### 7. Native Kernel Software RAID & Storage Pools
 - **Instant Discovery**: Native kernel sysfs parsing (`/sys/block/md*/md`) without subprocess overhead.
@@ -134,6 +157,10 @@ curl -fsSL https://raw.githubusercontent.com/Slaker19/webkvm/main/scripts/instal
 ### 10. Host Operating System Updates
 - **Multi-Distribution Support**: Integrated package updates for APT (Debian/Ubuntu), DNF (RHEL/Fedora), and Pacman (Arch).
 - **Security Visibility**: Security advisory badges, category filtering (Security, Regular, Held), and pending reboot detection.
+- **In-app WebKVM updates:** Administrators on standalone installations can review and confirm a stable release from **System Status**.
+
+### 11. Backups and Restore
+- Schedule full backups and, on supported local KVM targets, incremental backups. Retention keeps the files needed by any chain it retains and pauses pruning if it cannot verify those dependencies. See the [user guide](docs/USAGE.md).
 
 ---
 
@@ -179,6 +206,7 @@ webkvm-cli --json vms list | jq '.[] | select(.state=="running") | .name'
 | [**Architecture Deep Dive (ARCHITECTURE.md)**](docs/ARCHITECTURE.md) | Internal architecture: CGO libvirt bindings, Incus driver, and embedded Svelte 5 engine. |
 | [**Docker Deployment (DOCKER.md)**](docs/DOCKER.md) | Running the same binary as a container: host prerequisites, bind mounts, and the self-update exception. |
 | [**Operational Runbooks**](docs/runbooks/RUNBOOKS.md) | Daily operations, upgrade/rollback, disaster recovery, and the security model. |
+| [**Release Process (RELEASING.md)**](docs/RELEASING.md) | Maintainer checklist for tags, assets, third-party AUR notes and the in-app updater. |
 | [**Security Policy (SECURITY.md)**](SECURITY.md) | Threat model, SSRF protection, RBAC roles, and vulnerability disclosure. |
 
 ---

@@ -17,7 +17,30 @@ import (
 var (
 	isoJobs = make(map[string]*models.DownloadJob)
 	jobsMu  sync.RWMutex
+
+	jobNotifierMu sync.RWMutex
+	jobNotifier   func(owner, name, status, detail string)
 )
+
+// SetJobNotifier wires terminal-state notifications (browser push, etc.).
+// It is set once at startup; nil disables notifications.
+func SetJobNotifier(fn func(owner, name, status, detail string)) {
+	jobNotifierMu.Lock()
+	jobNotifier = fn
+	jobNotifierMu.Unlock()
+}
+
+func notifyJobDone(owner, name, status, detail string) {
+	if owner == "" {
+		return
+	}
+	jobNotifierMu.RLock()
+	fn := jobNotifier
+	jobNotifierMu.RUnlock()
+	if fn != nil {
+		fn(owner, name, status, detail)
+	}
+}
 
 // Job GC policy: finished jobs (completed/error) older than
 // jobTTL are purged by a dedicated goroutine every jobSweepInterval.
@@ -54,10 +77,53 @@ func updateJob(id string, progress float64, status string, text string) {
 	updateJobFull(id, progress, status, text, 0, 0, 0, 0)
 }
 
-func updateJobFull(id string, progress float64, status string, text string, bytesDone, bytesTotal, speedBps, etaSeconds int64) {
+// updateJobError records a failed job together with a stable error code.
+func updateJobError(id, code, text string) {
+	updateJobErrorAtProgress(id, code, text, -1)
+}
+
+func updateJobErrorAtProgress(id, code, text string, progress float64) {
+	var owner, name string
+	notify := false
 	jobsMu.Lock()
-	defer jobsMu.Unlock()
 	if j, ok := isoJobs[id]; ok {
+		wasTerminal := j.Status == "completed" || j.Status == "done" || j.Status == "error"
+		j.Status = "error"
+		j.Error = text
+		j.ErrorCode = code
+		appendJobLog(j, text)
+		if progress >= 0 {
+			j.Progress = progress
+		}
+		j.UpdatedAt = time.Now().Unix()
+		notify = !wasTerminal
+		owner, name = j.Owner, j.Name
+		if notify {
+			snapshot := *j
+			go recordJobHistory(snapshot)
+		}
+	}
+	jobsMu.Unlock()
+	if notify {
+		notifyJobDone(owner, name, "error", text)
+	}
+}
+
+// codeOf returns the error's machine-readable code if it carries one.
+func codeOf(err error) string {
+	type coder interface{ Code() string }
+	if ce, ok := err.(coder); ok && ce.Code() != "" {
+		return ce.Code()
+	}
+	return ""
+}
+
+func updateJobFull(id string, progress float64, status string, text string, bytesDone, bytesTotal, speedBps, etaSeconds int64) {
+	var owner, name string
+	notify := false
+	jobsMu.Lock()
+	if j, ok := isoJobs[id]; ok {
+		wasTerminal := j.Status == "completed" || j.Status == "done" || j.Status == "error"
 		j.Progress = progress
 		j.Status = status
 		if status == "error" {
@@ -68,6 +134,7 @@ func updateJobFull(id string, progress float64, status string, text string, byte
 			// failure that preceded it.
 			j.Error = ""
 		}
+		appendJobLog(j, text)
 		j.UpdatedAt = time.Now().Unix()
 		if bytesDone > 0 || bytesTotal > 0 {
 			j.BytesDone = bytesDone
@@ -79,6 +146,17 @@ func updateJobFull(id string, progress float64, status string, text string, byte
 		if etaSeconds >= 0 {
 			j.ETASeconds = etaSeconds
 		}
+		terminal := status == "completed" || status == "done" || status == "error"
+		notify = terminal && !wasTerminal
+		owner, name = j.Owner, j.Name
+		if notify {
+			snapshot := *j
+			go recordJobHistory(snapshot)
+		}
+	}
+	jobsMu.Unlock()
+	if notify {
+		notifyJobDone(owner, name, status, text)
 	}
 }
 

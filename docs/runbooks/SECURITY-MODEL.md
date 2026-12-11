@@ -9,9 +9,19 @@ Purpose: Document the security architecture of WebKVM, where operational activit
 ## 1. Authentication and Authorization
 
 - **Sessions**: Signed JWT (`JWT_SECRET`). Roles: `admin`, `operator`, `viewer`. Protected by `RequireRole`/`RequireAtLeast` middleware in `internal/api`.
+- **Live role**: the JWT middleware re-reads the caller's role from the user store on every request (and for console tickets), so demoting an administrator, deactivating an account or deleting it applies to the next request instead of waiting for the token to expire. `X-User`/`X-Role` are set only by that middleware; client-supplied values are dropped. A role that cannot be resolved is rejected with 401.
 - **Administrators**: Exempt from resource quotas and storage pool ACLs by design.
-- **API Tokens**: Long-lived Bearer tokens for automation; revocable instantly.
-- **Persistent Token Blacklist** (`revoked.json`, 0600 permissions): Revocations persist across daemon restarts. Uses atomic writes (tmp -> fsync -> rename) and fails open on corruption (renaming to `.corrupt-<ts>`).
+- **API Tokens**: Long-lived Bearer tokens for automation; revocable instantly. Their role is the owner's live role, not the role at mint time; a failed user lookup denies the request.
+- **Fail closed**: pool visibility and volume ownership deny when the user store, the user record or the volume registry entry cannot be read.
+- **Teams**: groups are stored in `DATA_DIR/teams.json` and managed by administrators (`/api/teams`). VM access by group resolves a real membership; the legacy free-form `AllowedGroups` lists are migrated once on first start. For a name that exists as a team, the team is authoritative (removing a member revokes access, and a restart does not restore it). Teams do not carry quotas.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:44ad71c7e2359f528ff94fc87e613ea02909e24be7455e6c0e236bceb1425815 -->
+
+- **Persistent Token Blacklist**: Revocations survive restarts. The backend reads any legacy `revoked.json` and stores new revocations as private files (0600) in `revoked.json.d/` (0700). Each record is written atomically and corrupt records are quarantined individually. Keep both paths in data directory backups. Before rolling back to a version that only reads `revoked.json`, rotate the JWT signing secret to prevent previously revoked sessions from becoming valid again.
+- **Session refresh limit**: One refresh per minute per account, regardless of credential or client IP. A rejected refresh returns HTTP 429 with `Retry-After` and leaves the current session unchanged.
+
+<!-- /coderabbit-ai-generated:v1 -->
 - **Login Rate Limiting**: Enforced by IP; trusted CIDRs configurable via `WEBKVM_TRUSTED_RATELIMIT_CIDRS`.
 
 ## 2. Password Policy
@@ -22,8 +32,9 @@ Purpose: Document the security architecture of WebKVM, where operational activit
 
 ## 3. Virtual Machine and Container Controls
 
-- **Resource Quotas**: vCPU/RAM applied to **running** VMs and containers; disk is checked **globally** across all pools. Instantiating a template charges the quota to the **instantiating user**.
+- **Resource Quotas**: vCPU/RAM applied to **running** VMs and containers; disk is checked **globally** across all pools. Instantiating a template charges the quota to the **instantiating user**. Disk is reserved in-process for the duration of a VM creation, so concurrent creations cannot both pass the same check; the quota report also exposes a read-only `unassigned` bucket for instances and disks that belong to no account.
 - **Storage Pool ACLs** (`AllowedPools`): Users receive 403 Forbidden on unassigned pools; administrators are exempt.
+- **Volume Ownership**: `DATA_DIR/volumes.json` records the owner and groups of each `pool/name` volume. Resizing, moving, attaching an existing disk and the delete-time disk sweep require the caller to own the volume or share one of its groups. Unregistered volumes fall back to the attachment rule; an unregistered detached volume is admin-only. Administrators assign owners with `PUT /api/storage/volumes/{pool}/{name}/owner`. The first start migrates ownership from VM attachments and logs how many volumes it could not attribute.
 - **Storage Pools**: Creation and deletion restricted to `admin`.
 - **Appliance Deployments**:
   - Target network is pre-validated against available bridges and networks before creating background jobs.
@@ -112,3 +123,17 @@ grep -E '"action":"(vm.appliance_deploy|appliance.deploy_cleanup|appliance.deplo
 - **Firewall applies are serialized** with a per-apply temp file; `flushTable` only ignores "table does not exist" and surfaces permission/binary errors.
 - **Disk attach policy**: one image may be attached to at most one VM (`409`), and a non-empty image requires explicit `force: true` (`409` otherwise) — enforced in `CreateDisk`, not just in the UI.
 - **Pool ACL coverage**: ISO upload/download, volume and ISO listings, and the fleet snapshot list are all scoped to `AllowedPools` / VM ACLs; `requirePermission` denies when the user store is unavailable instead of allowing.
+
+## 10. AppArmor and snapshot isolation
+
+On Debian/Ubuntu, libvirt's generated AppArmor profile marks the backing file
+of an external snapshot read-only and adds an explicit `deny ... w` rule. The
+offline block-commit used to delete or revert such a snapshot therefore fails
+with `EACCES`, silently. WebKVM disables the **AppArmor label only** for the
+domains it defines when AppArmor is active; QEMU remains the unprivileged
+`libvirt-qemu` user with DAC, seccomp and cgroups. SELinux is never disabled.
+
+Set `WEBKVM_DISABLE_APPARMOR=0` to keep the label and accept that those
+snapshot operations may fail until libvirt ships the upstream fix. Existing
+domains are migrated on the next start, revert or snapshot delete. See
+[SECURITY.md](../../SECURITY.md) section 7 for the full rationale.

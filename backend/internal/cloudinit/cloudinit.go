@@ -22,6 +22,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/tredoe/osutil/user/crypt/sha512_crypt"
 )
@@ -29,7 +30,7 @@ import (
 // NetworkConfig specifies static IP assignment, default gateways and DNS servers for a NIC.
 type NetworkConfig struct {
 	Interface string   `json:"interface,omitempty"` // e.g. "eth0" or "enp1s0" (default: "eth0")
-	IPv4      string   `json:"ipv4,omitempty"`      // CIDR format, e.g. "192.168.1.50/24"
+	IPv4      string   `json:"ipv4,omitempty"`      // CIDR format, e.g. "192.168.50.50/24"
 	Gateway4  string   `json:"gateway4,omitempty"`  // IPv4 gateway, e.g. "192.168.1.1"
 	IPv6      string   `json:"ipv6,omitempty"`      // CIDR format, e.g. "2001:db8::50/64"
 	Gateway6  string   `json:"gateway6,omitempty"`  // IPv6 gateway
@@ -39,10 +40,11 @@ type NetworkConfig struct {
 
 // Config is the operator-supplied provisioning data.
 type Config struct {
-	User     string `json:"user,omitempty"`
-	Password string `json:"password,omitempty"`
-	SSHKey   string `json:"ssh_key,omitempty"`
-	Hostname string `json:"hostname,omitempty"`
+	User           string `json:"user,omitempty"`
+	Password       string `json:"password,omitempty"`
+	SudoNoPassword bool   `json:"sudo_no_password,omitempty"`
+	SSHKey         string `json:"ssh_key,omitempty"`
+	Hostname       string `json:"hostname,omitempty"`
 	// Networks allows configuring static IP addresses, gateways and DNS servers.
 	Networks []NetworkConfig `json:"networks,omitempty"`
 	// CustomUserData allows providing a full #cloud-config YAML document
@@ -104,11 +106,12 @@ func (c Config) Validate() error {
 		return errors.New("password is required when provisioning a cloud-init user")
 	}
 	if c.Password != "" {
-		if len(c.Password) < 6 {
+		length := utf8.RuneCountInString(c.Password)
+		if length < 6 {
 			return fmt.Errorf("password must be at least 6 characters")
 		}
-		if len(c.Password) > 12 {
-			return fmt.Errorf("password must be at most 12 characters")
+		if length > 64 {
+			return fmt.Errorf("password must be at most 64 characters")
 		}
 	}
 	if c.Hostname != "" && !hostnameRe.MatchString(c.Hostname) {
@@ -124,7 +127,7 @@ func (c Config) Validate() error {
 		if n.IPv4 != "" {
 			ip, _, err := net.ParseCIDR(n.IPv4)
 			if err != nil || ip.To4() == nil {
-				return fmt.Errorf("network [%d]: invalid ipv4 CIDR %q (e.g. 192.168.1.50/24)", i, n.IPv4)
+				return fmt.Errorf("network [%d]: invalid ipv4 CIDR %q (e.g. 192.168.50.50/24)", i, n.IPv4)
 			}
 		}
 		if n.Gateway4 != "" {
@@ -338,7 +341,11 @@ func buildUserData(cfg Config) string {
 			ud.WriteString("    ssh_authorized_keys:\n")
 			fmt.Fprintf(&ud, "      - %s\n", yamlSingleQuote(cfg.SSHKey))
 		}
-		ud.WriteString("    sudo: ALL=(ALL) NOPASSWD:ALL\n")
+		if cfg.SudoNoPassword {
+			ud.WriteString("    sudo: ALL=(ALL) NOPASSWD:ALL\n")
+		} else {
+			ud.WriteString("    sudo: ALL=(ALL) ALL\n")
+		}
 		ud.WriteString("    groups: sudo,adm,wheel\n")
 		ud.WriteString("    shell: /bin/bash\n")
 	} else if cfg.Password != "" {

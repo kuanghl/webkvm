@@ -1,32 +1,34 @@
 package cloudinit
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
 	"sync"
-	"text/template"
 	"time"
 )
 
 // Snippet is a reusable Cloud-Init template snippet.
 type Snippet struct {
-	ID          string    `json:"id"`
-	Name        string    `json:"name"`
-	Description string    `json:"description,omitempty"`
-	Category    string    `json:"category,omitempty"` // containers, kubernetes, security, monitoring, networking, web, devops
-	Type        string    `json:"type"`               // user-data | meta-data | network-config
-	Content     string    `json:"content"`
-	IsPreset    bool      `json:"is_preset"`
-	Owner       string    `json:"owner,omitempty"`
-	CreatedAt   time.Time `json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	ID             string    `json:"id"`
+	Name           string    `json:"name"`
+	Description    string    `json:"description,omitempty"`
+	Category       string    `json:"category,omitempty"` // containers, kubernetes, security, monitoring, networking, web, devops
+	Type           string    `json:"type"`               // user-data | meta-data | network-config
+	Content        string    `json:"content"`
+	IsPreset       bool      `json:"is_preset"`
+	SudoNoPassword bool      `json:"-"`
+	Owner          string    `json:"owner,omitempty"`
+	CreatedAt      time.Time `json:"created_at"`
+	UpdatedAt      time.Time `json:"updated_at"`
 }
 
-// TemplateVars is the context passed to Snippet text/template evaluation.
+// TemplateVars supplies the values available to cloud-init placeholders.
 type TemplateVars struct {
 	VM struct {
 		Name     string
@@ -55,7 +57,7 @@ var builtInPresets = []Snippet{
 	{
 		ID:          "preset-docker",
 		Name:        "Docker CE & Compose Ready",
-		Description: "Installs Docker Engine, Docker Compose plugin, and configures the daemon on first boot.",
+		Description: "Ubuntu only. Installs Docker Engine and the Docker Compose plugin from Docker's Ubuntu APT repository on first boot.",
 		Category:    "containers",
 		Type:        "user-data",
 		IsPreset:    true,
@@ -353,12 +355,13 @@ packages:
 `,
 	},
 	{
-		ID:          "preset-ansible",
-		Name:        "Ansible Automation Bootstrap",
-		Description: "Configures Python 3 environment and passwordless sudo for automation.",
-		Category:    "devops",
-		Type:        "user-data",
-		IsPreset:    true,
+		ID:             "preset-ansible",
+		Name:           "Ansible Automation Bootstrap",
+		Description:    "Configures Python 3 for Ansible. Warning: the automation user can run any command as root without a password (NOPASSWD:ALL).",
+		Category:       "devops",
+		Type:           "user-data",
+		IsPreset:       true,
+		SudoNoPassword: true,
 		Content: `#cloud-config
 # Ansible Bootstrap
 package_update: true
@@ -534,18 +537,103 @@ func (s *SnippetStore) Delete(id string) error {
 	return s.save()
 }
 
-// ExpandTemplate executes text/template substitution on snippet content.
+// MaxTemplateBytes caps both the source (including combined snippets) and the
+// rendered result, matching the ordinary API request body limit.
+const MaxTemplateBytes = 1 << 20
+
+var extraPlaceholder = regexp.MustCompile(`^\.Extra(?:\.[\pL\p{Nd}_]+)+$`)
+
+// ExpandTemplate substitutes scalar placeholders in a single pass. Inserted
+// values are written verbatim and are never interpreted as template syntax.
 func ExpandTemplate(content string, vars TemplateVars) (string, error) {
-	if content == "" {
-		return "", nil
+	if len(content) > MaxTemplateBytes {
+		return "", errors.New("cloud-init template exceeds 1 MiB")
 	}
-	tmpl, err := template.New("cloudinit").Option("missingkey=zero").Parse(content)
-	if err != nil {
-		return "", fmt.Errorf("template parse error: %w", err)
+	if !strings.Contains(content, "{{") {
+		return content, nil
 	}
-	var buf bytes.Buffer
-	if err := tmpl.Execute(&buf, vars); err != nil {
-		return "", fmt.Errorf("template execution error: %w", err)
+
+	var out strings.Builder
+	appendText := func(text string) error {
+		if len(text) > MaxTemplateBytes-out.Len() {
+			return errors.New("expanded cloud-init template exceeds 1 MiB")
+		}
+		out.WriteString(text)
+		return nil
 	}
-	return buf.String(), nil
+	for {
+		literal, rest, found := strings.Cut(content, "{{")
+		if err := appendText(literal); err != nil {
+			return "", err
+		}
+		if !found {
+			return out.String(), nil
+		}
+		action, rest, closed := strings.Cut(rest, "}}")
+		if !closed {
+			return "", errors.New("unclosed cloud-init placeholder")
+		}
+		value, err := templateValue(strings.TrimSpace(action), &vars)
+		if err != nil {
+			return "", err
+		}
+		if err := appendText(value); err != nil {
+			return "", err
+		}
+		content = rest
+	}
+}
+
+func templateValue(field string, vars *TemplateVars) (string, error) {
+	switch field {
+	case ".VM.Name":
+		return vars.VM.Name, nil
+	case ".VM.Hostname":
+		return vars.VM.Hostname, nil
+	case ".VM.User":
+		return vars.VM.User, nil
+	case ".VM.IP":
+		return vars.VM.IP, nil
+	case ".VM.Gateway":
+		return vars.VM.Gateway, nil
+	case ".VM.SSHKey":
+		return vars.VM.SSHKey, nil
+	case ".Host.Hostname":
+		return vars.Host.Hostname, nil
+	case ".Host.DNS":
+		return vars.Host.DNS, nil
+	}
+	if !extraPlaceholder.MatchString(field) {
+		return "", errors.New("unsupported cloud-init placeholder (use direct VM, Host or Extra fields)")
+	}
+
+	var value any = vars.Extra
+	for path := strings.TrimPrefix(field, ".Extra."); ; {
+		key, rest, more := strings.Cut(path, ".")
+		obj, ok := value.(map[string]any)
+		if !ok {
+			return "", errors.New("cloud-init Extra placeholder must select an object field")
+		}
+		value = obj[key]
+		if value == nil {
+			return "<no value>", nil
+		}
+		if !more {
+			break
+		}
+		path = rest
+	}
+
+	// Extra comes from JSON. Accept scalar values only, without invoking
+	// general formatting or walking arbitrary objects.
+	switch v := value.(type) {
+	case string:
+		return v, nil
+	case bool:
+		return strconv.FormatBool(v), nil
+	case float64:
+		return strconv.FormatFloat(v, 'g', -1, 64), nil
+	default:
+		return "", errors.New("cloud-init Extra placeholder must select a scalar value")
+	}
 }

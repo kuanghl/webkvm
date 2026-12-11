@@ -13,7 +13,13 @@
   import { Button } from '$lib/components/ui/button';
   import { Input } from '$lib/components/ui/input';
   import { Pencil } from '@lucide/svelte';
-  import { networkLabel } from '$lib/utils/networkLabel.js';
+  import { networkOptionLabel } from '$lib/utils/networkLabel.js';
+  import {
+    ramIssue,
+    ramIssueText,
+    MIN_VM_RAM_MB,
+    LOW_RAM_FLOOR_MB,
+  } from '$lib/utils/ramValidation.js';
 
   let {
     vm = {},
@@ -27,9 +33,30 @@
   } = $props();
 
   let eName = $state('');
+  let cpuSavedWhileRunning = $state(false);
+  $effect(() => {
+    if (vm.state !== 'running') cpuSavedWhileRunning = false;
+  });
   let eVcpus = $state(2);
   let eRamMB = $state(2048);
   let eMinRamMB = $state(0);
+  // Explicit advanced override for less than 512 MB (sent as allow_low_ram).
+  let eAllowLowRam = $state(false);
+  // Same RAM rule as the wizard and the backend. Only checked when RAM or
+  // its floor changes: a VM that already has less can still be edited.
+  const ramChanged = $derived(
+    eRamMB !== vm?.ram_mb || (!isContainerVm && eMinRamMB !== (vm?.min_ram_mb || 0))
+  );
+  const eRamIssue = $derived(
+    hwEditing && ramChanged
+      ? ramIssue({
+          ramMB: eRamMB,
+          minRamMB: isContainerVm ? 0 : eMinRamMB,
+          allowLow: eAllowLowRam,
+        })
+      : ''
+  );
+  const eRamError = $derived(ramIssueText(t, eRamIssue));
   let eIOThreads = $state(0);
   let eCPUMode = $state('host-passthrough');
   let eCPUModel = $state('');
@@ -83,6 +110,9 @@
   let eAudioModel = $state('none');
   let eSerialPort = $state(true);
   let eGraphicsType = $state('both');
+  const spiceUnavailable = $derived(
+    !vm.node_id && capabilities.loaded && capabilities.parsed && !capabilities.spiceSupported
+  );
   let eAutostart = $state(false);
   let eSelectedGroups = $state([]);
   let eNetwork = $state('default');
@@ -111,12 +141,12 @@
     { value: 'pcnet', label: 'pcnet (AMD, legacy)' },
   ];
 
-  const audioModels = [
-    { value: 'none', label: 'Sin audio (Desactivado)' },
-    { value: 'ich9', label: 'Intel ICH9 HD Audio (Recomendado)' },
-    { value: 'ac97', label: 'AC97 Audio (Legacy)' },
+  const audioModels = $derived([
+    { value: 'none', label: t('vmCreate.audioModelNone') },
+    { value: 'ich9', label: t('vmCreate.audioModelIch9') },
+    { value: 'ac97', label: t('vmCreate.audioModelAc97') },
     { value: 'es1370', label: 'Ensoniq ES1370' },
-  ];
+  ]);
 
   const bootOrderOptions = $derived([
     { value: 'disk', label: t('vmCreate.bootOrderDisk') },
@@ -132,6 +162,7 @@
     eVcpus = vm.vcpus || 2;
     eRamMB = vm.ram_mb || 2048;
     eMinRamMB = vm.min_ram_mb || 0;
+    eAllowLowRam = false;
     eIOThreads = vm.iothreads || 0;
     eCPUMode = vm.cpu_mode || 'host-passthrough';
     eCPUModel = vm.cpu_model || '';
@@ -180,54 +211,67 @@
   }
 
   async function saveEdit() {
+    if (eRamIssue) {
+      toast.error(eRamError);
+      return;
+    }
     editSaving = true;
     try {
       const data = {};
       if (eName !== vm.name) data.name = eName;
       if (eVcpus !== vm.vcpus) data.vcpus = eVcpus;
-      if (eRamMB !== vm.ram_mb) data.ram_mb = eRamMB;
+      if (eRamMB !== vm.ram_mb) {
+        data.ram_mb = eRamMB;
+        if (eAllowLowRam && eRamMB < MIN_VM_RAM_MB) data.allow_low_ram = true;
+      }
+      if (eAutostart !== !!vm.autostart) data.autostart = eAutostart;
       if (!isContainerVm) {
         if (eMinRamMB !== (vm.min_ram_mb || 0)) data.min_ram_mb = eMinRamMB;
         if (eIOThreads !== (vm.iothreads || 0)) data.iothreads = eIOThreads;
+
+        if (eCPUMode !== (vm.cpu_mode || 'host-passthrough')) data.cpu_mode = eCPUMode;
+        if (eCPUMode === 'custom' && eCPUModel !== (vm.cpu_model || '')) data.cpu_model = eCPUModel;
+        if (eCPUUnits !== (vm.cpu_units || 1024)) data.cpu_units = eCPUUnits;
+        if (eKVMHidden !== !!vm.kvm_hidden) data.kvm_hidden = eKVMHidden;
+        if (JSON.stringify(eCPUFlags) !== JSON.stringify(vm.cpu_flags || []))
+          data.cpu_flags = eCPUFlags;
+        if (eVideoModel !== (vm.video_model || 'virtio')) data.video_model = eVideoModel;
+        const effAccel3D = eVideoModel === 'virtio' ? eAccel3D : false;
+        if (effAccel3D !== !!vm.accel_3d) data.accel_3d = effAccel3D;
+        if (eAudioModel !== (vm.audio_model || 'none')) data.audio_model = eAudioModel;
+        if (eSerialPort !== (vm.serial_port !== false)) data.serial_port = eSerialPort;
+        if (eGraphicsType !== (vm.graphics_type || 'both')) data.graphics_type = eGraphicsType;
+        if (eNetwork !== (vm.networks?.[0]?.network || vmNetworks[0]?.name || 'default'))
+          data.network = eNetwork;
+        if (eNetworkModel !== (vm.networks?.[0]?.model || 'virtio'))
+          data.network_model = eNetworkModel;
+        if (eOSType !== (vm.os_type || '')) data.os_type = eOSType;
+        if (eOSVersion !== (vm.os_version || '')) data.os_version = eOSVersion;
+        const effSecureBoot = eFirmware === 'uefi' ? eSecureBoot : false;
+        const effTPM = eFirmware === 'uefi' ? eTPM : false;
+        if (effSecureBoot !== !!vm.secure_boot) data.secure_boot = effSecureBoot;
+        if (effTPM !== !!vm.tpm_enabled) data.tpm_enabled = effTPM;
+        if (effTPM && eTPMVersion !== (vm.tpm_version || '2.0')) data.tpm_version = eTPMVersion;
+        if (eWatchdog !== (vm.watchdog_enabled || false)) data.watchdog_enabled = eWatchdog;
+        if (eFirmware !== (vm.chipset === 'i440fx' ? 'seabios' : vm.firmware || 'seabios'))
+          data.firmware = eFirmware;
+        if (eBootOrder !== (vm.boot_order || 'disk')) data.boot_order = eBootOrder;
+      } else {
+        if (ePrivileged !== vm.privileged) data.privileged = ePrivileged;
+        if (eNesting !== vm.nesting) data.nesting = eNesting;
+        if (eGPU !== !!vm.gpu) data.gpu = eGPU;
+        const curProfiles = JSON.stringify(vm.profiles?.length ? vm.profiles : ['default']);
+        if (JSON.stringify(eProfiles || []) !== curProfiles) data.profiles = eProfiles;
       }
-      if (eCPUMode !== (vm.cpu_mode || 'host-passthrough')) data.cpu_mode = eCPUMode;
-      if (eCPUMode === 'custom' && eCPUModel !== (vm.cpu_model || '')) data.cpu_model = eCPUModel;
-      if (eCPUUnits !== (vm.cpu_units || 1024)) data.cpu_units = eCPUUnits;
-      if (eKVMHidden !== !!vm.kvm_hidden) data.kvm_hidden = eKVMHidden;
-      if (JSON.stringify(eCPUFlags) !== JSON.stringify(vm.cpu_flags || []))
-        data.cpu_flags = eCPUFlags;
-      if (eVideoModel !== (vm.video_model || 'virtio')) data.video_model = eVideoModel;
-      const effAccel3D = eVideoModel === 'virtio' ? eAccel3D : false;
-      if (effAccel3D !== !!vm.accel_3d) data.accel_3d = effAccel3D;
-      if (eAudioModel !== (vm.audio_model || 'none')) data.audio_model = eAudioModel;
-      if (eSerialPort !== (vm.serial_port !== false)) data.serial_port = eSerialPort;
-      if (eGraphicsType !== (vm.graphics_type || 'both')) data.graphics_type = eGraphicsType;
-      if (eNetwork !== (vm.networks?.[0]?.network || vmNetworks[0]?.name || 'default'))
-        data.network = eNetwork;
-      if (eNetworkModel !== (vm.networks?.[0]?.model || 'virtio'))
-        data.network_model = eNetworkModel;
-      if (eOSType !== (vm.os_type || '')) data.os_type = eOSType;
-      if (eOSVersion !== (vm.os_version || '')) data.os_version = eOSVersion;
-      const effSecureBoot = eFirmware === 'uefi' ? eSecureBoot : false;
-      const effTPM = eFirmware === 'uefi' ? eTPM : false;
-      if (effSecureBoot !== vm.secure_boot) data.secure_boot = effSecureBoot;
-      if (effTPM !== vm.tpm_enabled) data.tpm_enabled = effTPM;
-      if (effTPM && eTPMVersion !== (vm.tpm_version || '2.0')) data.tpm_version = eTPMVersion;
-      if (eWatchdog !== (vm.watchdog_enabled || false)) data.watchdog_enabled = eWatchdog;
-      if (eFirmware !== (vm.firmware || 'uefi')) data.firmware = eFirmware;
-      if (eBootOrder !== (vm.boot_order || 'disk')) data.boot_order = eBootOrder;
-      if (eAutostart !== !!vm.autostart) data.autostart = eAutostart;
-      if (ePrivileged !== vm.privileged) data.privileged = ePrivileged;
-      if (eNesting !== vm.nesting) data.nesting = eNesting;
-      if (isContainerVm && eGPU !== !!vm.gpu) data.gpu = eGPU;
-      const curProfiles = JSON.stringify(vm.profiles || ['default']);
-      if (JSON.stringify(eProfiles || []) !== curProfiles) data.profiles = eProfiles;
 
       await api.updateVM(vmId, data);
+      if (!isContainerVm && vm.state === 'running' && data.vcpus !== undefined) {
+        cpuSavedWhileRunning = true;
+      }
 
       const oldGroups = Array.isArray(vm.groups) ? vm.groups : [];
-      if (JSON.stringify(oldGroups.sort()) !== JSON.stringify([...eSelectedGroups].sort())) {
-        await api.updateVMMeta(vmId, { groups: eSelectedGroups }).catch(() => {});
+      if (JSON.stringify([...oldGroups].sort()) !== JSON.stringify([...eSelectedGroups].sort())) {
+        await api.updateVMMeta(vmId, { groups: eSelectedGroups });
       }
 
       hwEditing = false;
@@ -287,6 +331,14 @@
 {/snippet}
 
 <BlockCard bid="hardware" title={t('vmDetail.hardware')}>
+  {#if cpuSavedWhileRunning}
+    <p
+      role="status"
+      class="mb-3 p-2.5 rounded-lg border border-warning/30 bg-warning-subtle text-warning text-xs"
+    >
+      {t('vmDetail.cpuSavedWhileRunning')}
+    </p>
+  {/if}
   {#snippet headerActions()}
     {#if auth.canMutate()}
       {#if hwEditing}
@@ -303,7 +355,7 @@
           size="sm"
           class="!h-7 !text-xs min-w-[100px]"
           onclick={saveEdit}
-          disabled={editSaving}
+          disabled={editSaving || !!eRamIssue}
         >
           {#if editSaving}
             <Spinner size="sm" color="text-white" />
@@ -338,7 +390,7 @@
       <button
         type="button"
         onclick={() => (editTab = 'general')}
-        class="flex items-center gap-1.5 px-3 py-2 text-xs font-medium border-b-2 -mb-px transition-all cursor-pointer whitespace-nowrap {editTab ===
+        class="flex items-center gap-1.5 px-3 py-2 text-xs font-medium border-b-2 -mb-px transition cursor-pointer whitespace-nowrap {editTab ===
         'general'
           ? 'border-accent text-accent'
           : 'border-transparent text-muted-foreground hover:text-foreground'}"
@@ -350,7 +402,7 @@
       <button
         type="button"
         onclick={() => (editTab = 'cpu')}
-        class="flex items-center gap-1.5 px-3 py-2 text-xs font-medium border-b-2 -mb-px transition-all cursor-pointer whitespace-nowrap {editTab ===
+        class="flex items-center gap-1.5 px-3 py-2 text-xs font-medium border-b-2 -mb-px transition cursor-pointer whitespace-nowrap {editTab ===
         'cpu'
           ? 'border-accent text-accent'
           : 'border-transparent text-muted-foreground hover:text-foreground'}"
@@ -362,7 +414,7 @@
       <button
         type="button"
         onclick={() => (editTab = 'display')}
-        class="flex items-center gap-1.5 px-3 py-2 text-xs font-medium border-b-2 -mb-px transition-all cursor-pointer whitespace-nowrap {editTab ===
+        class="flex items-center gap-1.5 px-3 py-2 text-xs font-medium border-b-2 -mb-px transition cursor-pointer whitespace-nowrap {editTab ===
         'display'
           ? 'border-accent text-accent'
           : 'border-transparent text-muted-foreground hover:text-foreground'}"
@@ -375,7 +427,7 @@
         <button
           type="button"
           onclick={() => (editTab = 'boot')}
-          class="flex items-center gap-1.5 px-3 py-2 text-xs font-medium border-b-2 -mb-px transition-all cursor-pointer whitespace-nowrap {editTab ===
+          class="flex items-center gap-1.5 px-3 py-2 text-xs font-medium border-b-2 -mb-px transition cursor-pointer whitespace-nowrap {editTab ===
           'boot'
             ? 'border-accent text-accent'
             : 'border-transparent text-muted-foreground hover:text-foreground'}"
@@ -387,7 +439,7 @@
         <button
           type="button"
           onclick={() => (editTab = 'container')}
-          class="flex items-center gap-1.5 px-3 py-2 text-xs font-medium border-b-2 -mb-px transition-all cursor-pointer whitespace-nowrap {editTab ===
+          class="flex items-center gap-1.5 px-3 py-2 text-xs font-medium border-b-2 -mb-px transition cursor-pointer whitespace-nowrap {editTab ===
           'container'
             ? 'border-accent text-accent'
             : 'border-transparent text-muted-foreground hover:text-foreground'}"
@@ -400,7 +452,7 @@
       <button
         type="button"
         onclick={() => (editTab = 'os')}
-        class="flex items-center gap-1.5 px-3 py-2 text-xs font-medium border-b-2 -mb-px transition-all cursor-pointer whitespace-nowrap {editTab ===
+        class="flex items-center gap-1.5 px-3 py-2 text-xs font-medium border-b-2 -mb-px transition cursor-pointer whitespace-nowrap {editTab ===
         'os'
           ? 'border-accent text-accent'
           : 'border-transparent text-muted-foreground hover:text-foreground'}"
@@ -420,7 +472,7 @@
 
           <SettingRow
             label={t('vmDetail.groupsLabel')}
-            helper="Organiza esta instancia asociándola a uno o varios grupos de trabajo."
+            helper={t('vmCreate.groupAssignmentHelper')}
           >
             {#if groupsList.length > 0}
               <div class="flex flex-wrap gap-1.5 max-w-sm justify-end pt-1">
@@ -435,7 +487,7 @@
                         eSelectedGroups = [...eSelectedGroups, g.name];
                       }
                     }}
-                    class="text-xs px-2.5 py-1 rounded-full border transition-all cursor-pointer font-medium select-none {active
+                    class="text-xs px-2.5 py-1 rounded-full border transition cursor-pointer font-medium select-none {active
                       ? 'border-transparent text-white shadow-sm ring-1 ring-white/20'
                       : 'hover:bg-muted/60 opacity-80 hover:opacity-100'}"
                     style={active
@@ -458,7 +510,7 @@
           <SettingRow label={t('vmDetail.networkLabel')} helper={t('vmCreate.networkHelper')}>
             <select id="edit-net" bind:value={eNetwork} class="input max-w-xs">
               {#each vmNetworks as net (net.name)}
-                <option value={net.name}>{networkLabel(net)}</option>
+                <option value={net.name}>{networkOptionLabel(t, net)}</option>
               {/each}
             </select>
           </SettingRow>
@@ -488,6 +540,7 @@
                 max="64"
                 bind:value={eVcpus}
                 class="tnum w-24 text-center font-medium"
+                aria-label={t('common.vcpu')}
               />
               <span class="text-xs text-muted-foreground">vCPU</span>
             </div>
@@ -496,9 +549,9 @@
           {#if !isContainerVm}
             <SettingRow label={t('vmDetail.cpuModeLabel')} helper={t('vmCreate.cpuModeHelper')}>
               <select id="edit-cpu" bind:value={eCPUMode} class="input max-w-xs">
-                <option value="host-passthrough">host-passthrough (Rendimiento nativo)</option>
-                <option value="host-model">host-model (Compatible con migración)</option>
-                <option value="max">max (Todas las características QEMU)</option>
+                <option value="host-passthrough">{t('vmCreate.cpuModeHostPassthrough')}</option>
+                <option value="host-model">{t('vmCreate.cpuModeHostModel')}</option>
+                <option value="max">{t('vmCreate.cpuModeMax')}</option>
                 <option value="custom">custom</option>
               </select>
             </SettingRow>
@@ -545,19 +598,21 @@
             helper={vm?.status === 'running'
               ? `${t('vmCreate.ramHelper')} • ${t('vmDetail.liveBallooningActive')}`
               : t('vmCreate.ramHelper')}
+            error={eRamError}
           >
             <div class="space-y-2 max-w-md flex flex-col items-end">
               <div class="flex flex-wrap items-center justify-end gap-2">
                 <Input
                   id="edit-ram"
                   type="number"
-                  min="256"
+                  min={eAllowLowRam ? LOW_RAM_FLOOR_MB : MIN_VM_RAM_MB}
                   step="256"
                   bind:value={eRamMB}
                   class="tnum w-32 text-center font-medium"
+                  aria-label={t('vmDetail.ramLabel')}
                 />
                 <span class="text-xs text-muted-foreground"
-                  >MB ({(eRamMB / 1024).toFixed(1)} GB)</span
+                  >MB{eRamMB >= 1024 ? ` (${(eRamMB / 1024).toFixed(1)} GB)` : ''}</span
                 >
               </div>
               <!-- Quick RAM pills -->
@@ -574,6 +629,29 @@
                   </button>
                 {/each}
               </div>
+              {#if eRamMB < MIN_VM_RAM_MB && ramChanged}
+                <label
+                  class="flex items-start gap-2 text-xs text-muted-foreground cursor-pointer select-none max-w-xs"
+                >
+                  <input
+                    id="edit-allow-low-ram"
+                    type="checkbox"
+                    bind:checked={eAllowLowRam}
+                    class="w-4 h-4 mt-0.5 rounded border-border"
+                  />
+                  <span>
+                    <span class="font-medium text-foreground"
+                      >{t('vmRam.allowLow', { min: MIN_VM_RAM_MB })}</span
+                    >
+                    <span class="block"
+                      >{t('vmRam.allowLowHelp', {
+                        min: MIN_VM_RAM_MB,
+                        floor: LOW_RAM_FLOOR_MB,
+                      })}</span
+                    >
+                  </span>
+                </label>
+              {/if}
             </div>
           </SettingRow>
 
@@ -588,10 +666,13 @@
                   step="256"
                   bind:value={eMinRamMB}
                   class="tnum w-32 text-center font-medium"
+                  aria-label={t('vmDetail.minRamLabel')}
                 />
                 <span class="text-xs text-muted-foreground">
                   {eMinRamMB > 0
-                    ? `MB (${(eMinRamMB / 1024).toFixed(1)} GB)`
+                    ? eMinRamMB >= 1024
+                      ? `MB (${(eMinRamMB / 1024).toFixed(1)} GB)`
+                      : 'MB'
                     : t('vmDetail.minRamDynamic')}
                 </span>
               </div>
@@ -625,15 +706,15 @@
             >
               <select id="edit-video" bind:value={eVideoModel} class="input max-w-xs">
                 <option value="virtio" disabled={!supports('video', 'virtio')}
-                  >VirtIO GPU (Moderno y rápido)</option
+                  >{t('vmCreate.videoVirtio')}</option
                 >
                 <option value="qxl" disabled={!supports('video', 'qxl')}
-                  >QXL (Excelente soporte SPICE/Windows){!supports('video', 'qxl')
+                  >{t('vmCreate.videoQxl')}{!supports('video', 'qxl')
                     ? ' — ' + unavailableReason('video', 'qxl')
                     : ''}</option
                 >
                 <option value="vga" disabled={!supports('video', 'vga')}
-                  >VGA Estándar (Máxima compatibilidad)</option
+                  >{t('vmCreate.videoVga')}</option
                 >
                 <option value="cirrus" disabled={!supports('video', 'cirrus')}
                   >Cirrus (Legado / SO antiguos)</option
@@ -677,14 +758,24 @@
             </SettingRow>
 
             <SettingRow
-              label="Servidores Gráficos de Consola"
-              helper="Activa o desactiva las consolas gráficas (VNC, SPICE o ambas simultáneamente)"
+              label={t('vmCreate.graphicsServerLabel')}
+              helper={t(
+                spiceUnavailable ? 'vmCreate.spiceUnavailable' : 'vmCreate.graphicsServerHelper'
+              )}
             >
-              <select bind:value={eGraphicsType} class="input max-w-xs">
-                <option value="both">Ambas activas (noVNC + SPICE)</option>
-                <option value="vnc">Solo noVNC (RFB estándar)</option>
-                <option value="spice">Solo SPICE (Alto rendimiento / Web SPICE)</option>
-                <option value="none">Desactivadas (Sin consola gráfica / Headless)</option>
+              <select
+                bind:value={eGraphicsType}
+                class="input max-w-xs"
+                aria-label={t('vmCreate.graphicsServerLabel')}
+              >
+                <option value="both" disabled={spiceUnavailable}
+                  >{t('vmCreate.graphicsBoth')}</option
+                >
+                <option value="vnc">{t('vmCreate.graphicsVNC')}</option>
+                <option value="spice" disabled={spiceUnavailable}
+                  >{t('vmCreate.graphicsSPICE')}</option
+                >
+                <option value="none">{t('vmCreate.graphicsNone')}</option>
               </select>
             </SettingRow>
 
@@ -794,10 +885,7 @@
         </div>
       {:else if editTab === 'os'}
         <div class="space-y-3 pt-1">
-          <SettingRow
-            label={t('vmDetail.osTypeLabel')}
-            helper="Familia del sistema operativo invitado para optimizar drivers e iconografía."
-          >
+          <SettingRow label={t('vmDetail.osTypeLabel')} helper={t('vmCreate.guestOSFamilyHelper')}>
             <select id="edit-ostype" bind:value={eOSType} class="input max-w-xs">
               <option value="">{t('vmDetail.auto')}</option>
               <option value="linux">{t('vmDetail.linux')}</option>
@@ -809,7 +897,7 @@
 
           <SettingRow
             label={t('vmDetail.osVersionLabel')}
-            helper="Versión específica o variante de la distribución (ej. ubuntu24.04, win11, arch)."
+            helper={t('vmCreate.guestOSVersionHelper')}
           >
             <Input
               id="edit-osver"
@@ -826,7 +914,7 @@
       <Button variant="outline" onclick={() => (hwEditing = false)} disabled={editSaving}>
         {t('common.cancel')}
       </Button>
-      <Button onclick={saveEdit} disabled={editSaving} class="min-w-[130px]">
+      <Button onclick={saveEdit} disabled={editSaving || !!eRamIssue} class="min-w-[130px]">
         {#if editSaving}
           <Spinner size="sm" color="text-white" /> {t('vmDetail.saving')}
         {:else}
@@ -857,9 +945,9 @@
           {@render hwRow(
             'activity',
             t('vmDetail.ramLabel'),
-            `${vm.ram_mb} MB (${(vm.ram_mb / 1024).toFixed(1)} GB)`,
+            `${vm.ram_mb} MB${vm.ram_mb >= 1024 ? ` (${(vm.ram_mb / 1024).toFixed(1)} GB)` : ''}`,
             'cpu',
-            `${(vm.ram_mb / 1024).toFixed(1)} GB`,
+            vm.ram_mb >= 1024 ? `${(vm.ram_mb / 1024).toFixed(1)} GB` : `${vm.ram_mb} MB`,
             true
           )}
           {#if !isContainerVm}
@@ -920,14 +1008,14 @@
             )}
             {@render hwRow(
               'tv',
-              'Consola Gráfica',
+              t('vmCreate.graphicsServerLabel'),
               vm.graphics_type === 'vnc'
-                ? 'Solo noVNC'
+                ? t('vmCreate.graphicsVNC')
                 : vm.graphics_type === 'spice'
-                  ? 'Solo SPICE'
+                  ? t('vmCreate.graphicsSPICE')
                   : vm.graphics_type === 'none'
-                    ? t('common.disabled')
-                    : 'noVNC + SPICE',
+                    ? t('vmCreate.graphicsNone')
+                    : t('vmCreate.graphicsBoth'),
               'display',
               vm.graphics_type === 'none' ? t('common.off') : vm.graphics_type || 'both',
               false,
@@ -1099,7 +1187,7 @@
           {@render hwRow(
             'power',
             t('vmCreate.startAtBoot'),
-            vm.autostart ? 'Inicio Automático con el Host' : 'Manual',
+            vm.autostart ? t('vmDetail.autostart') : t('vmDetail.manual'),
             'general',
             vm.autostart ? 'yes' : 'no',
             vm.autostart

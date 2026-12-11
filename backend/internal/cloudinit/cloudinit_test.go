@@ -9,6 +9,20 @@ import (
 	"testing"
 )
 
+func TestBuildUserDataSudoRequiresPasswordByDefault(t *testing.T) {
+	data := BuildUserData(Config{User: "deploy", Password: "secret1"})
+	if !strings.Contains(data, "    sudo: ALL=(ALL) ALL\n") || strings.Contains(data, "NOPASSWD") {
+		t.Fatal("expected a password-required sudo rule for the provisioned user")
+	}
+}
+
+func TestBuildUserDataSudoNoPasswordOptIn(t *testing.T) {
+	data := BuildUserData(Config{User: "deploy", Password: "secret1", SudoNoPassword: true})
+	if !strings.Contains(data, "    sudo: ALL=(ALL) NOPASSWD:ALL\n") || strings.Contains(data, "    sudo: ALL=(ALL) ALL\n") {
+		t.Fatal("expected passwordless sudo after explicit opt-in")
+	}
+}
+
 func TestValidate(t *testing.T) {
 	valid := []Config{
 		{User: "webkvm", Password: "secret1", Hostname: "vm1"},
@@ -18,6 +32,8 @@ func TestValidate(t *testing.T) {
 		// v1.4 Fase 4.1: root-only — password without a dedicated user.
 		{Password: "secret1", Hostname: "ct1"},
 		{Password: "secret1"},
+		{User: "webkvm", Password: strings.Repeat("x", 64)},
+		{User: "webkvm", Password: strings.Repeat("🔑", 64)},
 	}
 	for i, c := range valid {
 		if err := c.Validate(); err != nil {
@@ -30,10 +46,10 @@ func TestValidate(t *testing.T) {
 		{User: "admin"},                     // collides with a system group
 		{User: "deploy_user"},               // user without password (password required)
 		{User: "webkvm", Password: "12345"}, // password too short
-		{User: "webkvm", Password: "1234567890123"}, // password too long
-		{Hostname: "../evil"},                       // bad hostname
-		{SSHKey: "garbage key"},                     // not a key
-		{SSHKey: "ssh-ed25519 AA\nBB"},              // multiline / newline injection
+		{User: "webkvm", Password: strings.Repeat("x", 65)}, // password too long
+		{Hostname: "../evil"},                               // bad hostname
+		{SSHKey: "garbage key"},                             // not a key
+		{SSHKey: "ssh-ed25519 AA\nBB"},                      // multiline / newline injection
 	}
 	for i, c := range invalid {
 		if err := c.Validate(); err == nil {
@@ -340,7 +356,7 @@ func TestBuildNetworkConfigStatic(t *testing.T) {
 		Networks: []NetworkConfig{
 			{
 				Interface: "eth0",
-				IPv4:      "192.168.1.50/24",
+				IPv4:      "192.168.50.50/24",
 				Gateway4:  "192.168.1.1",
 				DNS:       []string{"1.1.1.1", "8.8.8.8"},
 				Search:    []string{"lan"},
@@ -348,7 +364,7 @@ func TestBuildNetworkConfigStatic(t *testing.T) {
 		},
 	}
 	nc := buildNetworkConfig(cfg)
-	if !strings.Contains(nc, "192.168.1.50/24") {
+	if !strings.Contains(nc, "192.168.50.50/24") {
 		t.Errorf("expected static IPv4 in network-config, got:\n%s", nc)
 	}
 	if !strings.Contains(nc, "gateway4: '192.168.1.1'") {
@@ -379,14 +395,14 @@ func TestValidateNetworkConfig(t *testing.T) {
 
 	// Invalid IPv4 CIDR
 	invalidCIDR := validCfg
-	invalidCIDR.Networks = []NetworkConfig{{IPv4: "192.168.1.500/24"}}
+	invalidCIDR.Networks = []NetworkConfig{{IPv4: "192.168.50.500/24"}}
 	if err := invalidCIDR.Validate(); err == nil {
 		t.Error("expected error for invalid IPv4 CIDR, got nil")
 	}
 
 	// Invalid Gateway4
 	invalidGW := validCfg
-	invalidGW.Networks = []NetworkConfig{{Gateway4: "192.168.1.500"}}
+	invalidGW.Networks = []NetworkConfig{{Gateway4: "192.168.50.500"}}
 	if err := invalidGW.Validate(); err == nil {
 		t.Error("expected error for invalid Gateway4, got nil")
 	}

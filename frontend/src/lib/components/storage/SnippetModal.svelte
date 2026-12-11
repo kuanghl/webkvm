@@ -48,8 +48,7 @@
           description: '',
           category: 'custom',
           type: 'user-data',
-          content:
-            '#cloud-config\n# Tu configuración personalizada aquí\npackage_update: true\npackages:\n  - curl\n',
+          content: `#cloud-config\n# ${t('snippets.customConfigPlaceholder')}\npackage_update: true\npackages:\n  - curl\n`,
         };
       }
     }
@@ -117,7 +116,7 @@
           ? editingSnippet.is_preset
             ? t('storage.presetSnippetDetailTitle')
             : t('storage.editSnippet')
-          : snippetForm.name?.includes('(Personalizado)') || snippetForm.name?.includes('(Copia)')
+          : snippetForm.name?.includes('(Custom)') || snippetForm.name?.includes('(Copy)')
             ? t('storage.cloneRecipeTitle')
             : t('storage.newSnippet')}
       </Dialog.Title>
@@ -268,7 +267,7 @@
               size="sm"
               variant="outline"
               class="!h-6 !text-[11px] !px-2 {previewingRender
-                ? 'bg-accent text-accent-foreground font-bold'
+                ? 'bg-primary-strong text-primary-foreground font-bold'
                 : ''}"
               onclick={testPreviewSnippet}
               disabled={previewLoading || !snippetForm.content.trim()}

@@ -544,9 +544,10 @@ install_incus() {
 prompt_settings() {
   echo ""
   confirm DEFAULT_PORT "Backend HTTP/HTTPS port" "8080"
-  # Loopback by default (new installs only): front it with a TLS reverse
-  # proxy, an SSH tunnel, or choose 0.0.0.0 / a LAN IP here on purpose.
-  confirm DEFAULT_BIND "Bind address (127.0.0.1 = local only; 0.0.0.0 = all interfaces)" "127.0.0.1"
+  # All interfaces by default: the installer enables HTTPS by default, and
+  # the backend refuses a plaintext non-loopback listener unless the
+  # operator sets WEBKVM_ALLOW_INSECURE_HTTP=1.
+  confirm DEFAULT_BIND "Bind address (127.0.0.1 = local only; 0.0.0.0 = all interfaces)" "0.0.0.0"
   # Pregunta clara: SSL (IP o dominio) vs solo IP (HTTP). Cubre el caso
   prompt_select HTTPS "How do you want to access WebKVM?" "no|IP only (plain HTTP)" "yes|With SSL — self-signed certificate (works for IP and domain names, recommended)" "yes"
   if [[ "${HTTPS}" == "yes" ]]; then
@@ -629,6 +630,27 @@ tmp = pathlib.Path(path + ".tmp")
 tmp.write_text(json.dumps(d, indent=2) + "\n")
 tmp.chmod(0o600)
 tmp.replace(path)
+PY
+}
+
+# remove_setting deletes a persisted setting (no-op when absent). Used by
+# the plain-HTTP path so a previous install's TLS config cannot survive
+# an explicit --https=no.
+remove_setting() {
+  local key="$1"
+  [[ -f "${CONFIG_PATH}" ]] || return 0
+  python3 - "${CONFIG_PATH}" "${key}" <<'PY'
+import json
+import pathlib
+import sys
+path, key = sys.argv[1], sys.argv[2]
+d = json.loads(pathlib.Path(path).read_text())
+if "values" in d and key in d["values"]:
+    del d["values"][key]
+    tmp = pathlib.Path(path + ".tmp")
+    tmp.write_text(json.dumps(d, indent=2) + "\n")
+    tmp.chmod(0o600)
+    tmp.replace(path)
 PY
 }
 
@@ -716,9 +738,7 @@ elif systemctl --no-pager cat virtqemud.service >/dev/null 2>&1; then
 else
   die "libvirt daemon service was not found after installation"
 fi
-# /etc/webkvm must exist: the unit declares it in ReadWritePaths, and a
-# missing ReadWritePaths path aborts startup with 226/NAMESPACE (the .deb
-# postinstall already creates it; the standalone path must too).
+# Create the configuration directory for features that write under /etc.
 install -d -m 0755 "${DATA_DIR}" "${DATA_DIR}/logs" "${DATA_DIR}/source" "${CERT_DIR}" /etc/webkvm
 [[ -f "${CONFIG_PATH}" ]] && CONFIG_EXISTED=1
 
@@ -855,6 +875,21 @@ if [[ -n "${BACKUP_SRC}" && -f "${BACKUP_SRC}" ]]; then
   log "backup script installed -> ${PREFIX}/bin/webkvm-backup.sh"
 fi
 
+# Deploy the optional clustering helper. It installs/checks the HA stack on
+# demand; the base install never enables or configures clustering.
+HA_HELPER=""
+if [[ -f "${REPO_DIR}/scripts/install-ha-stack.sh" ]]; then
+  HA_HELPER="${REPO_DIR}/scripts/install-ha-stack.sh"
+elif [[ -f "${SCRIPT_DIR}/scripts/install-ha-stack.sh" ]]; then
+  HA_HELPER="${SCRIPT_DIR}/scripts/install-ha-stack.sh"
+elif [[ -n "${RELEASE_DIR}" && -f "${RELEASE_DIR}/scripts/install-ha-stack.sh" ]]; then
+  HA_HELPER="${RELEASE_DIR}/scripts/install-ha-stack.sh"
+fi
+if [[ -n "${HA_HELPER}" && -f "${HA_HELPER}" ]]; then
+  install -D -m 0755 "${HA_HELPER}" "${PREFIX}/bin/webkvm-ha-stack"
+  log "HA helper installed -> ${PREFIX}/bin/webkvm-ha-stack (optional, not enabled)"
+fi
+
 # Deploy the self-updater behind the UI's "Update" button (/#/status): the
 # backend shells out to it instead of duplicating the download/verify/install
 # logic. In a checkout the script ships in-tree; a `curl | bash` install only
@@ -952,15 +987,17 @@ SyslogIdentifier=webkvm
 # Hardening (see scripts/webkvm.service for the rationale). Conservative
 # on purpose: NoNewPrivileges/ProtectKernelModules stay off (PAM /bin/login
 # for the host terminal, modprobe md_mod for mdraid) and UMask is not set
-# (storage-pool dirs must stay traversable by the qemu user).
-ProtectSystem=full
+# (storage-pool dirs must stay traversable by the qemu user). ProtectSystem
+# is off because the optional Cluster/HA module runs apt/dnf/pacman from
+# this service and must write /usr.
+ProtectSystem=off
 PrivateTmp=true
 ProtectHostname=true
 ProtectClock=true
 RestrictRealtime=true
 LockPersonality=true
 SystemCallArchitectures=native
-ReadWritePaths=${DATA_DIR} /var/lib/libvirt /var/tmp /etc/webkvm /etc/systemd/system -/etc/mdadm -/etc/netplan -/var/log/webkvm -/var/lib/incus
+ReadWritePaths=${DATA_DIR} -/var/lib/libvirt /var/tmp -/etc/webkvm /etc/systemd/system -/etc/mdadm -/etc/netplan -/var/log/webkvm -/var/lib/incus
 
 [Install]
 WantedBy=multi-user.target
@@ -996,6 +1033,20 @@ PY
   log "wrote initial settings: bind=${DEFAULT_BIND} port=${DEFAULT_PORT}"
 else
   log "preserving existing persistent server settings"
+  # A --port/--bind passed on a reinstall is silently ignored by the
+  # preserved config; say so instead of failing the health check with a
+  # mystery port mismatch.
+  if python3 - "${CONFIG_PATH}" "${DEFAULT_PORT}" <<'PY'
+import json, pathlib, sys
+try:
+    v = json.loads(pathlib.Path(sys.argv[1]).read_text()).get("values", {})
+    sys.exit(0 if int(v.get("server.port", 0)) != int(sys.argv[2]) else 1)
+except Exception:
+    sys.exit(1)
+PY
+  then
+    warn "existing config keeps its own server.port; --port=${DEFAULT_PORT} is ignored (change it in Settings or delete ${CONFIG_PATH} for a fresh install)"
+  fi
 fi
 
 # ── HTTPS ──────────────────────────────────────────────────────────────
@@ -1006,6 +1057,14 @@ if [[ "${HTTPS}" == "yes" ]]; then
   if [[ -n "${TLS_DOMAIN}" ]]; then
     persist_setting "server.tls_domain" "${TLS_DOMAIN}"
   fi
+else
+  # An explicit plain-HTTP install must also win over TLS settings a
+  # previous installation persisted: stale server.tls_cert/tls_key made
+  # the backend serve HTTPS while the health check probed HTTP (and
+  # vice versa the other way round).
+  remove_setting "server.tls_cert"
+  remove_setting "server.tls_key"
+  remove_setting "server.tls_domain"
 fi
 
 systemctl daemon-reload
@@ -1064,6 +1123,20 @@ PY
 )"
 PROTO="http"
 if [[ "${HTTPS}" == "yes" ]]; then PROTO="https"; fi
+# Prefer the protocol the persisted config actually serves: a preserved
+# tls_cert from a previous install (or this run's HTTPS block) makes the
+# backend HTTPS-only, and probing the wrong protocol wastes the whole
+# health window before a false-negative rollback.
+if python3 - "${CONFIG_PATH}" <<'PY'
+import json, pathlib, sys
+try:
+    v = json.loads(pathlib.Path(sys.argv[1]).read_text()).get("values", {})
+    cert, dom = v.get("server.tls_cert", ""), v.get("server.tls_domain", "")
+    sys.exit(0 if (cert or dom) else 1)
+except Exception:
+    sys.exit(1)
+PY
+then PROTO="https"; fi
 HEALTH_FILE="$(mktemp --tmpdir webkvm-health.XXXXXX)"
 chmod 0600 "${HEALTH_FILE}"
 ok=0

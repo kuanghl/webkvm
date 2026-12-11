@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"webkvm/internal/audit"
+	"webkvm/internal/logging"
 	"webkvm/internal/metrics"
 	"webkvm/internal/models"
 )
@@ -73,36 +74,33 @@ func (h *Handler) ListActiveAlerts(w http.ResponseWriter, r *http.Request) {
 	jsonResp(w, http.StatusOK, map[string]any{"alerts": h.filterAlertsByACL(r, h.alerter.Active())})
 }
 
-// filterAlertsByACL drops alerts whose vm_id the caller cannot see.
-// Admins get everything; host-wide alerts (empty vm_id) are kept for
-// everyone since they carry no per-VM information.
-func (h *Handler) filterAlertsByACL(r *http.Request, alerts []map[string]any) []map[string]any {
+// alertVisibility returns a predicate shared by both alert listings.
+// Admins see everything. Without inventory, other callers see only host-wide
+// entries (empty VM ID), since VM access cannot be verified.
+func (h *Handler) alertVisibility(r *http.Request) func(string) bool {
 	_, role, _ := audit.FromRequest(r)
 	if role == models.RoleAdmin {
-		return alerts
+		return func(string) bool { return true }
 	}
 
-	all, err := h.compute.ListDomains()
-	if err != nil {
-		// Fail closed: without the VM list there is no way to tell
-		// which alerts are in scope, so show only host-wide ones.
-		out := make([]map[string]any, 0, len(alerts))
-		for _, a := range alerts {
-			if vmID, _ := a["vm_id"].(string); vmID == "" {
-				out = append(out, a)
+	var visible map[string]bool
+	if h.compute != nil {
+		if all, err := h.compute.ListDomains(); err == nil {
+			visible = make(map[string]bool)
+			for _, vm := range h.filterVMsByACL(r, all) {
+				visible[vm.ID] = true
 			}
 		}
-		return out
 	}
-	visible := map[string]bool{}
-	for _, vm := range h.filterVMsByACL(r, all) {
-		visible[vm.ID] = true
-	}
+	return func(vmID string) bool { return vmID == "" || visible[vmID] }
+}
 
+func (h *Handler) filterAlertsByACL(r *http.Request, alerts []map[string]any) []map[string]any {
+	canSee := h.alertVisibility(r)
 	out := make([]map[string]any, 0, len(alerts))
 	for _, a := range alerts {
 		vmID, _ := a["vm_id"].(string)
-		if vmID == "" || visible[vmID] {
+		if canSee(vmID) {
 			out = append(out, a)
 		}
 	}
@@ -116,7 +114,7 @@ func (h *Handler) AlertmanagerWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_, _, ip := audit.FromRequest(r)
+	ip, fromHeader := logging.ClientIPInfo(r)
 	if h.jail != nil && h.jail.IsBanned(ip) {
 		jsonErr(w, http.StatusForbidden, "IP address temporarily banned")
 		return
@@ -142,7 +140,7 @@ func (h *Handler) AlertmanagerWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 		if subtle.ConstantTimeCompare([]byte(got), []byte(expectedSecret)) != 1 {
 			if h.jail != nil {
-				h.jail.RecordFailure(ip, "unauthorized alertmanager webhook")
+				h.jail.RecordFailureClient(ip, fromHeader, "unauthorized alertmanager webhook")
 			}
 			jsonErr(w, http.StatusUnauthorized, "invalid webhook secret")
 			return
@@ -183,30 +181,21 @@ func (h *Handler) AlertmanagerWebhook(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// ListIncidents returns all tracked incidents across the system.
+// ListIncidents returns tracked incidents visible to the caller.
 func (h *Handler) ListIncidents(w http.ResponseWriter, r *http.Request) {
 	if h.alerter == nil {
 		jsonResp(w, http.StatusOK, map[string]any{"incidents": []any{}})
 		return
 	}
 	incidents := h.alerter.Incidents()
-	_, role, _ := audit.FromRequest(r)
-	if role != models.RoleAdmin && h.compute != nil {
-		if all, err := h.compute.ListDomains(); err == nil {
-			visible := map[string]bool{}
-			for _, vm := range h.filterVMsByACL(r, all) {
-				visible[vm.ID] = true
-			}
-			filtered := make([]metrics.Incident, 0, len(incidents))
-			for _, inc := range incidents {
-				if inc.VMID == "" || visible[inc.VMID] {
-					filtered = append(filtered, inc)
-				}
-			}
-			incidents = filtered
+	canSee := h.alertVisibility(r)
+	filtered := incidents[:0]
+	for _, inc := range incidents {
+		if canSee(inc.VMID) {
+			filtered = append(filtered, inc)
 		}
 	}
-	jsonResp(w, http.StatusOK, map[string]any{"incidents": incidents})
+	jsonResp(w, http.StatusOK, map[string]any{"incidents": filtered})
 }
 
 // ClearResolvedIncidents clears all resolved incidents from the feed. Admin only.

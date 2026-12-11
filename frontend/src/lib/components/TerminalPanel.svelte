@@ -31,6 +31,7 @@
     setTerminalFnKeys,
   } from '$lib/stores/terminalSettings.svelte.js';
   import { t } from '$lib/i18n.svelte.js';
+  import { remoteErrorText } from '$lib/utils/remoteRoutes.js';
 
   /**
    * High-performance, full-featured embedded terminal.
@@ -39,12 +40,25 @@
    * mode: 'vm'   -> connects to /api/vms/{vmId}/serial
    * mode: 'host' -> connects to /api/host/terminal (admin)
    */
-  let { mode = 'vm', vmId = null, height = '480px', fullPage = false } = $props();
+  let {
+    mode = 'vm',
+    vmId = null,
+    height = '480px',
+    fullPage = false,
+    node = '',
+    hv = '',
+  } = $props();
 
   let container = $state(null);
   let status = $state('idle'); // idle | connecting | connected | closed | error
   let fullscreen = $state(false);
   let autoRetry = $state(true);
+  // Host terminal is /bin/login: an idle login prompt exits after 60s, the
+  // socket closes and the client used to reconnect forever, writing a
+  // connect/disconnect pair into the audit log every minute. After two
+  // short-lived host sessions, stop and let the operator reconnect.
+  let openedAt = 0;
+  let shortHostSessions = 0;
   let showThemeMenu = $state(false);
   // Text the guest asked to put on the clipboard (OSC 52). Never applied
   // automatically; the user must click "Copy" in the banner.
@@ -219,8 +233,8 @@
         const initialRows = term ? term.rows : 30;
         url = `${wsBase()}/api/host/terminal?ticket=${encodeURIComponent(r.ticket)}&cols=${initialCols}&rows=${initialRows}`;
       } else {
-        const r = await api.getConsoleTicket(vmId);
-        url = `${wsBase()}/api/vms/${encodeURIComponent(vmId)}/serial?ticket=${encodeURIComponent(r.ticket)}`;
+        const r = await api.getConsoleTicket(vmId, node, hv);
+        url = api.getSerialWsUrl(vmId, r.ticket, node, hv);
       }
       // Reset BEFORE the attempt, not after. The old code assigned
       // openedThisAttempt = true here — i.e. immediately before
@@ -237,6 +251,7 @@
       ws.binaryType = 'arraybuffer';
       ws.onopen = () => {
         openedThisAttempt = true;
+        openedAt = Date.now();
         status = 'connected';
         showedDisconnect = false;
         failedAttempts = 0;
@@ -251,14 +266,16 @@
           } else if (e.data instanceof ArrayBuffer) {
             text = new TextDecoder().decode(e.data);
           }
-          if (
-            text.includes('[console unavailable: the VM is powered off') ||
-            text.includes('[this VM has no serial console device')
-          ) {
+          const poweredOff = text.includes('[console unavailable: the VM is powered off');
+          const noSerial = text.includes('[this VM has no serial console device');
+          if (poweredOff || noSerial) {
             status = 'closed';
             autoRetry = false;
-          }
-          if (typeof e.data === 'string') {
+            // The backend sends these in English: show the translated line.
+            term.write(
+              `\r\n${t(poweredOff ? 'terminal.vmPoweredOff' : 'terminal.noSerialDevice')}\r\n`
+            );
+          } else if (typeof e.data === 'string') {
             term.write(e.data);
           } else if (e.data instanceof ArrayBuffer) {
             term.write(new Uint8Array(e.data));
@@ -271,7 +288,7 @@
         if (event.code === 4409) {
           status = 'closed';
           initTerm();
-          appendLine('[Console opened in another tab/window — click Restart to reclaim]');
+          appendLine(t('terminal.openedElsewhere'));
           return;
         }
         if (!openedThisAttempt) {
@@ -279,16 +296,24 @@
           if (failedAttempts >= 2) {
             status = 'error';
             initTerm();
-            appendLine(
-              '[Could not open console: is the host or VM available? Click Restart to retry]'
-            );
+            appendLine(t('terminal.errOpen'));
             return;
           }
         }
         if (status !== 'error') status = 'closed';
         if (!showedDisconnect) {
-          appendLine('\r\n[Disconnected — reconnecting...]');
+          appendLine('\r\n' + t('terminal.reconnecting'));
           showedDisconnect = true;
+        }
+        if (mode === 'host') {
+          const lived = openedAt ? Date.now() - openedAt : 0;
+          shortHostSessions = lived > 0 && lived < 90000 ? shortHostSessions + 1 : 0;
+          if (shortHostSessions >= 2) {
+            autoRetry = false;
+            status = 'closed';
+            appendLine('\r\n' + t('terminal.hostLoginTimeout'));
+            return;
+          }
         }
         if (autoRetry && status !== 'error') {
           const wait = Math.min(2000 * Math.pow(2, failedAttempts), 10000);
@@ -299,7 +324,8 @@
     } catch (e) {
       status = 'error';
       initTerm();
-      appendLine('[Error obtaining ticket: ' + e.message + ']');
+      // Not t() params: the terminal is not HTML (no entity escaping).
+      appendLine(`[${t('terminal.errTicket')} ${remoteErrorText(t, e)}]`);
     }
   }
 
@@ -723,7 +749,7 @@
           type="button"
           onclick={() => sendKey('CTRL_C')}
           class="px-2 py-0.5 rounded bg-background border border-border hover:bg-destructive/10 hover:text-destructive hover:border-destructive/40 text-foreground transition-colors font-semibold shadow-2xs"
-          title="Enviar Ctrl+C (Interrumpir proceso)"
+          title={t('terminal.sendCtrlC')}
         >
           ^C
         </button>
@@ -731,7 +757,7 @@
           type="button"
           onclick={() => sendKey('CTRL_Z')}
           class="px-2 py-0.5 rounded bg-background border border-border hover:bg-muted hover:border-foreground/30 text-foreground transition-colors font-semibold shadow-2xs"
-          title="Enviar Ctrl+Z (Suspender proceso)"
+          title={t('terminal.sendCtrlZ')}
         >
           ^Z
         </button>
@@ -739,7 +765,7 @@
           type="button"
           onclick={() => sendKey('CTRL_D')}
           class="px-2 py-0.5 rounded bg-background border border-border hover:bg-muted hover:border-foreground/30 text-foreground transition-colors font-semibold shadow-2xs"
-          title="Enviar Ctrl+D (EOF / Salir)"
+          title={t('terminal.sendCtrlD')}
         >
           ^D
         </button>
@@ -747,7 +773,7 @@
           type="button"
           onclick={() => sendKey('CTRL_L')}
           class="px-2 py-0.5 rounded bg-background border border-border hover:bg-muted hover:border-foreground/30 text-foreground transition-colors font-semibold shadow-2xs"
-          title="Enviar Ctrl+L (Limpiar pantalla)"
+          title={t('terminal.sendCtrlL')}
         >
           ^L (Clear)
         </button>

@@ -1,8 +1,10 @@
 <script>
+  import { onMount } from 'svelte';
   import { auth, api } from '../lib/stores/auth.svelte.js';
   import { navigate, getRoute } from '../lib/router.svelte.js';
   import { t } from '../lib/i18n.svelte.js';
   import { SITE_NAME } from '../lib/brand.js';
+  import { branding } from '../lib/stores/branding.svelte.js';
   import Icon from '$lib/components/Icon.svelte';
   import { Button } from '$lib/components/ui/button';
   import { Input } from '$lib/components/ui/input';
@@ -23,6 +25,16 @@
   let totpCode = $state('');
 
   let sessionExpired = $derived(getRoute()?.query?.reason === 'session_expired');
+  let oidc = $state({ enabled: false, button_label: 'SSO', disable_local_login: false });
+  let oidcError = $derived(getRoute()?.query?.oidc_error);
+
+  onMount(async () => {
+    try {
+      oidc = await api.getOIDCStatus();
+    } catch {
+      // Local login stays available when the status endpoint is unreachable.
+    }
+  });
 
   async function handlePasskeyLogin() {
     if (loading || passkeyLoading) return;
@@ -137,7 +149,15 @@
     >
       <div class="text-center mb-8">
         <div class="w-12 h-12 rounded-xl overflow-hidden mx-auto mb-4 shadow-sm">
-          <img src="/favicon.png" alt="WebKVM" class="w-full h-full object-cover" />
+          <img
+            src={branding.logo || '/favicon.png'}
+            alt={SITE_NAME}
+            class="w-full h-full object-contain"
+            onerror={(e) => {
+              if (!e.currentTarget.src.endsWith('/favicon.png'))
+                e.currentTarget.src = '/favicon.png';
+            }}
+          />
         </div>
         <h1 class="text-xl font-semibold tracking-tight">{SITE_NAME}</h1>
         <p class="text-muted-foreground text-sm mt-1">
@@ -145,7 +165,7 @@
         </p>
       </div>
 
-      {#if error}
+      {#if error || oidcError}
         <div
           role="alert"
           aria-live="assertive"
@@ -153,11 +173,11 @@
         >
           <div class="flex items-center gap-2">
             <Icon name="error" size={16} class="shrink-0" />
-            {error}
+            {error || t('login.oidcFailed')}
           </div>
         </div>
       {/if}
-      {#if sessionExpired && !mfaRequired && !error}
+      {#if sessionExpired && !mfaRequired && !error && !oidcError}
         <div
           class="rounded-md border border-warning/30 bg-warning-subtle px-3 py-2 text-sm text-warning mb-4"
         >
@@ -254,7 +274,7 @@
             <div class="absolute inset-0 flex items-center">
               <span class="w-full border-t border-border"></span>
             </div>
-            <div class="relative flex justify-center text-[10px] uppercase">
+            <div class="relative flex justify-center text-[11px] uppercase">
               <span class="bg-card px-2 text-muted-foreground">{t('login.orSignInWith')}</span>
             </div>
           </div>
@@ -274,6 +294,19 @@
               {t('login.signInPasskey')}
             {/if}
           </Button>
+
+          {#if oidc.enabled}
+            <Button
+              type="button"
+              variant="outline"
+              disabled={loading || passkeyLoading}
+              onclick={() => window.location.assign('/api/auth/oidc/login')}
+              class="w-full border-border/80 hover:border-accent/50 hover:bg-accent/5 text-foreground"
+            >
+              <Icon name="shield" size={16} class="mr-2 text-accent" />
+              {t('login.oidcButton', { provider: oidc.button_label || 'SSO' })}
+            </Button>
+          {/if}
         {/if}
 
         {#if mfaRequired}

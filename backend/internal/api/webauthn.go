@@ -10,6 +10,7 @@ import (
 
 	"webkvm/internal/audit"
 	"webkvm/internal/auth"
+	"webkvm/internal/logging"
 	"webkvm/internal/models"
 
 	"github.com/go-chi/chi/v5"
@@ -98,7 +99,7 @@ func (h *Handler) WebAuthnRegisterFinish(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	cred, err := h.webauthn.FinishRegistration(u, sessionID, credName, credBytes, r)
+	cred, err := h.webauthn.FinishRegistration(u, sessionID, credName, credBytes)
 	if err != nil {
 		jsonErr(w, http.StatusBadRequest, "registration failed: "+err.Error())
 		return
@@ -213,33 +214,7 @@ func (h *Handler) WebAuthnLoginBegin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var req struct {
-		Username string `json:"username"`
-	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
-
-	if req.Username != "" && h.loginLimiter != nil {
-		if ok, retry := h.loginLimiter.Allow(r, req.Username); !ok {
-			auth.WriteRateLimited(w, retry)
-			return
-		}
-	}
-
-	var u *models.User
-	if req.Username != "" {
-		var err error
-		u, err = h.userStore.Get(req.Username)
-		if err != nil || !u.Active {
-			jsonErr(w, http.StatusNotFound, "user not found or inactive")
-			return
-		}
-		if len(u.WebAuthnCredentials) == 0 {
-			jsonErr(w, http.StatusBadRequest, "no passkeys registered for this user")
-			return
-		}
-	}
-
-	assertion, sessionID, err := h.webauthn.BeginLogin(u, r)
+	assertion, sessionID, err := h.webauthn.BeginLogin(nil, r)
 	if err != nil {
 		jsonErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -253,6 +228,10 @@ func (h *Handler) WebAuthnLoginBegin(w http.ResponseWriter, r *http.Request) {
 
 // WebAuthnLoginFinish completes authentication via Passkey.
 func (h *Handler) WebAuthnLoginFinish(w http.ResponseWriter, r *http.Request) {
+	if !h.requireLoginRequest(w, r) {
+		return
+	}
+
 	if h.webauthn == nil {
 		jsonErr(w, http.StatusServiceUnavailable, "webauthn not initialized")
 		return
@@ -307,9 +286,19 @@ func (h *Handler) WebAuthnLoginFinish(w http.ResponseWriter, r *http.Request) {
 		return u, nil
 	}
 
-	u, cred, err := h.webauthn.FinishLogin(sessionID, findUser, credBytes, r)
+	u, cred, err := h.webauthn.FinishLogin(sessionID, findUser, credBytes)
+	if err == nil && u != nil && u.Active {
+		recorded, saveErr := h.userStore.RecordWebAuthnUsage(u.Username, cred.ID, cred.SignCount)
+		if saveErr != nil {
+			jsonErr(w, http.StatusInternalServerError, "failed to record passkey usage")
+			return
+		}
+		if !recorded {
+			err = errors.New("passkey no longer valid or sign counter did not advance")
+		}
+	}
 	if err != nil {
-		_, _, ip := audit.FromRequest(r)
+		ip, fromHeader := logging.ClientIPInfo(r)
 		if h.loginLimiter != nil {
 			userKey := "passkey"
 			if u != nil && u.Username != "" {
@@ -318,7 +307,7 @@ func (h *Handler) WebAuthnLoginFinish(w http.ResponseWriter, r *http.Request) {
 			h.loginLimiter.RecordFailure(r, userKey)
 		}
 		if h.jail != nil {
-			h.jail.RecordFailure(ip, "failed passkey login: "+err.Error())
+			h.jail.RecordFailureClient(ip, fromHeader, "failed passkey login: "+err.Error())
 		}
 		if h.audit != nil {
 			h.audit.Log(audit.Entry{
@@ -333,10 +322,6 @@ func (h *Handler) WebAuthnLoginFinish(w http.ResponseWriter, r *http.Request) {
 	if !u.Active {
 		jsonErr(w, http.StatusForbidden, "user not active")
 		return
-	}
-
-	if cred != nil {
-		_ = h.userStore.RecordWebAuthnUsage(u.Username, cred.ID, cred.SignCount)
 	}
 
 	if h.loginLimiter != nil {

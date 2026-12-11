@@ -25,6 +25,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/robfig/cron/v3"
 )
@@ -40,7 +41,8 @@ const (
 	// TargetS3 is any S3-compatible object store (AWS S3, MinIO, Cloudflare
 	// R2, Backblaze B2). Bucket is required; Endpoint selects a compatible
 	// store (empty = AWS). Path is the object-key prefix ("directory").
-	TargetS3 TargetType = "s3"
+	TargetS3  TargetType = "s3"
+	TargetPBS TargetType = "pbs"
 )
 
 // TargetOptions carries the connection details for remote targets
@@ -48,12 +50,18 @@ const (
 // the Store's secrets file keyed by target ID. The API request model
 // maps onto this before calling the store.
 type TargetOptions struct {
-	Host        string
-	Port        int
-	Username    string
-	Password    string // stored in the secrets file, never serialized
-	SSHKeyPath  string // optional absolute path to an SSH private key on the host
-	ClearSecret bool   // when true, removes the stored secret (explicit clear)
+	Repository    string
+	Namespace     string
+	Fingerprint   string
+	AuthID        string
+	BackupID      string
+	EncryptionKey string
+	Host          string
+	Port          int
+	Username      string
+	Password      string // stored in the secrets file, never serialized
+	SSHKeyPath    string // optional absolute path to an SSH private key on the host
+	ClearSecret   bool   // when true, removes the stored secret (explicit clear)
 	// SourceDir, for TargetNFS/TargetSMB, is the REMOTE export path
 	// (NFS) or share name (SMB) on Host — Path stays the local
 	// mountpoint. When Host is set for these types, WebKVM mounts the
@@ -131,8 +139,9 @@ func archiveExt(compression string) string {
 // serialized ONLY to the secrets file; Target.Secret is json:"-" so it
 // never reaches the API responses, memory dumps or request logs.
 type TargetSecret struct {
-	Password   string `json:"password,omitempty"`
-	SSHKeyPath string `json:"ssh_key_path,omitempty"`
+	Password      string `json:"password,omitempty"`
+	EncryptionKey string `json:"encryption_key,omitempty"`
+	SSHKeyPath    string `json:"ssh_key_path,omitempty"`
 	// S3 credential material.
 	AccessKey string `json:"access_key,omitempty"`
 	SecretKey string `json:"secret_key,omitempty"`
@@ -140,9 +149,14 @@ type TargetSecret struct {
 
 // Target describes one backup destination.
 type Target struct {
-	ID   string     `json:"id"`
-	Name string     `json:"name"`
-	Type TargetType `json:"type"`
+	ID          string     `json:"id"`
+	Name        string     `json:"name"`
+	Type        TargetType `json:"type"`
+	Repository  string     `json:"repository,omitempty"`
+	Namespace   string     `json:"namespace,omitempty"`
+	Fingerprint string     `json:"fingerprint,omitempty"`
+	AuthID      string     `json:"auth_id,omitempty"`
+	BackupID    string     `json:"backup_id,omitempty"`
 	// Path is the local directory under which backups are written.
 	// For NFS/SMB the operator is expected to have the mount set
 	// up in /etc/fstab (e.g. via the storage netfs pool); the
@@ -306,6 +320,7 @@ type Job struct {
 	// counts them against the target's fleet-wide runs, so backing up
 	// one VM can never prune another VM's backups.
 	ScopeVMID string `json:"scope_vm_id,omitempty"`
+	RunSuffix string `json:"run_suffix,omitempty"`
 }
 
 // JobFile is one archive in a multi-file backup run. The Kind
@@ -321,10 +336,12 @@ type JobFile struct {
 // Store is the on-disk + in-memory registry for targets, schedules, and jobs.
 type Store struct {
 	mu        sync.RWMutex
+	targetIO  sync.Map // target ID -> *sync.Mutex, serializes writes, restores and pruning
 	dataDir   string
 	targets   map[string]*Target
 	schedules map[string]*Schedule
 	jobs      map[string]*Job
+	runScopes map[string]map[string]string // target ID -> run suffix -> VM ID (empty for fleet)
 	secrets   map[string]TargetSecret
 	// verified maps "<targetID>/<filename>" to the most recent
 	// sha256 verification outcome (V13-BCK-04), persisted to
@@ -333,6 +350,49 @@ type Store struct {
 	// target/schedule/job mutex.
 	verifiedMu sync.RWMutex
 	verified   map[string]verifiedInfo
+}
+
+// LockTarget protects a target's files and chain catalog as one operation.
+func (s *Store) LockTarget(id string) func() {
+	value, _ := s.targetIO.LoadOrStore(id, &sync.Mutex{})
+	mu := value.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
+func (s *Store) RemoveBackupRun(tgt Target, suffix string) (int, error) {
+	defer s.LockTarget(tgt.ID)()
+	if err := s.checkBackupRunUnused(tgt, suffix); err != nil {
+		return 0, err
+	}
+	removed, err := DeleteBackupRun(tgt, suffix)
+	if err == nil && removed > 0 {
+		err = s.forgetRunScopes(tgt.ID, []string{suffix})
+	}
+	return removed, err
+}
+
+func (s *Store) RemoveBackupFile(tgt Target, filename string) error {
+	defer s.LockTarget(tgt.ID)()
+	if suffix := runSuffixFromFilename(filename); suffix != "" {
+		if err := s.checkBackupRunUnused(tgt, suffix); err != nil {
+			return err
+		}
+	}
+	return DeleteBackupFile(tgt, filename)
+}
+
+func (s *Store) checkBackupRunUnused(tgt Target, suffix string) error {
+	chains, err := s.backupChainRuns(NewChainStore(s.dataDir, tgt.ID))
+	if err != nil {
+		return fmt.Errorf("cannot verify backup chain dependencies: %w", err)
+	}
+	for _, runs := range chains {
+		if runs[suffix] {
+			return fmt.Errorf("backup run %s belongs to an incremental chain", suffix)
+		}
+	}
+	return nil
 }
 
 // File is the on-disk shape. The store is split into three files so
@@ -366,6 +426,9 @@ func New(dataDir string) (*Store, error) {
 		verified:  map[string]verifiedInfo{},
 	}
 	if err := s.load(); err != nil {
+		return nil, err
+	}
+	if err := s.loadRunScopes(); err != nil {
 		return nil, err
 	}
 	sweepStuckJobs(s)
@@ -445,6 +508,11 @@ func (s *Store) load() error {
 		switch v := ptr.(type) {
 		case *fileTargets:
 			for _, t := range v.Targets {
+				if t.Type == TargetPBS {
+					if err := validatePBS(t); err != nil {
+						return fmt.Errorf("invalid PBS target: %w", err)
+					}
+				}
 				s.targets[t.ID] = t
 			}
 		case *fileSchedules:
@@ -456,6 +524,31 @@ func (s *Store) load() error {
 				s.jobs[j.ID] = j
 			}
 		}
+	}
+	for _, sc := range s.schedules {
+		if t := s.targets[sc.TargetID]; t != nil && t.Type == TargetPBS && sc.Mode == "incremental" {
+			return fmt.Errorf("%w: incremental mode is not supported", ErrInvalidPBS)
+		}
+	}
+	return nil
+}
+
+var pbsBackupID = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+var pbsFingerprint = regexp.MustCompile(`^(?:[0-9a-fA-F]{64}|[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){31})$`)
+var ErrInvalidPBS = errors.New("invalid PBS configuration")
+
+func validatePBS(t *Target) error {
+	if t.Repository == "" || strings.IndexFunc(t.Repository, unicode.IsSpace) >= 0 {
+		return fmt.Errorf("%w: repository is required and must not contain whitespace", ErrInvalidPBS)
+	}
+	if t.BackupID == "" {
+		t.BackupID = "webkvm"
+	}
+	if !pbsBackupID.MatchString(t.BackupID) {
+		return fmt.Errorf("%w: invalid backup ID", ErrInvalidPBS)
+	}
+	if t.Fingerprint != "" && !pbsFingerprint.MatchString(t.Fingerprint) {
+		return fmt.Errorf("%w: invalid fingerprint", ErrInvalidPBS)
 	}
 	return nil
 }
@@ -578,16 +671,6 @@ func (s *Store) SetTargetSecret(id string, sec TargetSecret) error {
 	return s.saveSecrets()
 }
 
-// getSecret returns the credentials for a remote target. Used by
-// the SFTP sink when dialing; the caller is expected to hold a
-// copy of the Target already.
-func (s *Store) getSecret(id string) (TargetSecret, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	sec, ok := s.secrets[id]
-	return sec, ok
-}
-
 // firstNonEmpty returns a when non-empty, otherwise b. Used by
 // UpdateTarget's credential merge so a blank incoming field
 // preserves the stored secret (V13-BCK-06).
@@ -644,40 +727,71 @@ func (s *Store) loadVerified() error {
 	return nil
 }
 
-func (s *Store) saveVerified() error {
-	// Snapshot the map, not the reference: json.Marshal runs outside
-	// the lock, so handing it the live map let a concurrent
-	// RecordVerification write while the encoder was ranging over it.
-	// That is `fatal error: concurrent map read and map write`, which
-	// no recover() can catch — the whole backend dies, aborting any
-	// backup in flight. AttachVerified below already copies properly.
-	s.verifiedMu.RLock()
-	snapshot := make(map[string]verifiedInfo, len(s.verified))
-	for k, v := range s.verified {
-		snapshot[k] = v
-	}
-	s.verifiedMu.RUnlock()
+// RecordVerification persists the result without replacing the last known
+// good checksum on failure.
+func (s *Store) RecordVerification(targetID, filename, sha string, ok bool, errMsg string) error {
+	return s.recordVerification(targetID, filename, sha, ok, errMsg, false)
+}
 
+func (s *Store) recordVerification(targetID, filename, sha string, ok bool, errMsg string, compare bool) error {
+	s.verifiedMu.Lock()
+	defer s.verifiedMu.Unlock()
+	key := s.verifiedKey(targetID, filename)
+	previous := s.verified[key]
+	var mismatch error
+	if compare && ok && previous.Sha256 != "" && previous.Sha256 != sha {
+		mismatch = fmt.Errorf("checksum mismatch for %s", filename)
+		ok = false
+		errMsg = mismatch.Error()
+	}
+	if !ok {
+		sha = previous.Sha256
+	}
+	s.verified[key] = verifiedInfo{At: time.Now().UTC(), Sha256: sha, Ok: ok, Error: errMsg}
 	file := struct {
 		Version  int                     `json:"version"`
 		Verified map[string]verifiedInfo `json:"verified"`
-	}{Version: 1, Verified: snapshot}
-	return saveJSON(s.verifiedPath(), file)
+	}{Version: 1, Verified: s.verified}
+	if err := saveJSON(s.verifiedPath(), file); err != nil {
+		if previous == (verifiedInfo{}) {
+			delete(s.verified, key)
+		} else {
+			s.verified[key] = previous
+		}
+		return errors.Join(mismatch, err)
+	}
+	return mismatch
 }
 
-// RecordVerification persists the outcome of a sha256 verification of
-// one archive. ok=true stores the hash and clears the error; ok=false
-// stores the failure reason so the Files tab can show it.
-func (s *Store) RecordVerification(targetID, filename, sha string, ok bool, errMsg string) error {
-	s.verifiedMu.Lock()
-	s.verified[s.verifiedKey(targetID, filename)] = verifiedInfo{
-		At:     time.Now().UTC(),
-		Sha256: sha,
-		Ok:     ok,
-		Error:  errMsg,
+// VerifyAndRecordBackup compares a fresh digest with the saved baseline,
+// or records the first digest when the archive has no baseline yet.
+func (s *Store) VerifyAndRecordBackup(tgt Target, filename string) error {
+	file, err := VerifyBackup(tgt, filename)
+	if err != nil {
+		return errors.Join(err, s.RecordVerification(tgt.ID, filename, "", false, err.Error()))
 	}
-	s.verifiedMu.Unlock()
-	return s.saveVerified()
+	// This alias deliberately points at a different archive after each run.
+	compare := filepath.Clean(filename) != configGlobalRel && filename != filepath.Base(configGlobalRel)
+	return s.recordVerification(tgt.ID, filename, file.Sha256, true, "", compare)
+}
+
+// CheckRestoreChecksum checks the actual file that will be imported, which
+// may be a staged copy. Older unverified archives have no saved baseline.
+func (s *Store) CheckRestoreChecksum(targetID, filename, localPath string) error {
+	s.verifiedMu.RLock()
+	expected := s.verified[s.verifiedKey(targetID, filename)].Sha256
+	s.verifiedMu.RUnlock()
+	if expected == "" {
+		return nil
+	}
+	actual, err := sha256LocalFile(localPath)
+	if err != nil {
+		return fmt.Errorf("read checksum for %s: %w", filename, err)
+	}
+	if actual != expected {
+		return fmt.Errorf("checksum mismatch for %s", filename)
+	}
+	return nil
 }
 
 // AttachVerified copies each archive's most recent verification
@@ -761,12 +875,18 @@ func (s *Store) CreateTargetOpts(name, path string, ttype TargetType, vmFilter s
 	if name == "" {
 		return Target{}, errors.New("name is required")
 	}
-	if path == "" && ttype != TargetS3 {
+	if path == "" && ttype != TargetS3 && ttype != TargetPBS {
 		// S3 treats Path as an optional object-key prefix; every other
 		// type requires a real location.
 		return Target{}, errors.New("path is required")
 	}
 	switch ttype {
+	case TargetPBS:
+		check := Target{Repository: opts.Repository, BackupID: opts.BackupID, Fingerprint: opts.Fingerprint}
+		if err := validatePBS(&check); err != nil {
+			return Target{}, err
+		}
+		opts.BackupID = check.BackupID
 	case TargetSFTP:
 		// The path for an SFTP target is a remote directory, not a
 		// local one — skip the local deny-list/creation checks.
@@ -872,24 +992,29 @@ func (s *Store) CreateTargetOpts(name, path string, ttype TargetType, vmFilter s
 		port = 22
 	}
 	t := &Target{
-		ID:        id,
-		Name:      name,
-		Type:      ttype,
-		Path:      path,
-		VMFilter:  filter,
-		VMIDs:     vmIDs,
-		VMTags:    opts.VMTags,
-		Enabled:   true,
-		Host:      opts.Host,
-		Port:      port,
-		Username:  opts.Username,
-		SourceDir: opts.SourceDir,
-		Bucket:    opts.Bucket,
-		Region:    opts.Region,
-		Endpoint:  opts.Endpoint,
-		Retention: opts.Retention,
-		CreatedAt: time.Now().UTC(),
-		UpdatedAt: time.Now().UTC(),
+		ID:          id,
+		Name:        name,
+		Type:        ttype,
+		Path:        path,
+		VMFilter:    filter,
+		VMIDs:       vmIDs,
+		VMTags:      opts.VMTags,
+		Enabled:     true,
+		Host:        opts.Host,
+		Port:        port,
+		Username:    opts.Username,
+		SourceDir:   opts.SourceDir,
+		Bucket:      opts.Bucket,
+		Region:      opts.Region,
+		Endpoint:    opts.Endpoint,
+		Repository:  opts.Repository,
+		Namespace:   opts.Namespace,
+		Fingerprint: opts.Fingerprint,
+		AuthID:      opts.AuthID,
+		BackupID:    opts.BackupID,
+		Retention:   opts.Retention,
+		CreatedAt:   time.Now().UTC(),
+		UpdatedAt:   time.Now().UTC(),
 	}
 	t.Compression = normalizeCompression(opts.Compression)
 	t.ZstdLevel = normalizeZstdLevel(opts.ZstdLevel)
@@ -898,6 +1023,10 @@ func (s *Store) CreateTargetOpts(name, path string, ttype TargetType, vmFilter s
 	}
 	if opts.VerifyOnWrite != nil {
 		t.VerifyOnWrite = *opts.VerifyOnWrite
+	}
+	if t.Type == TargetPBS && t.VerifyOnWrite {
+		slog.Warn("pbs_verify_on_write_unsupported", "target", t.ID)
+		t.VerifyOnWrite = false
 	}
 	// unwindMount cleans up a self-managed NFS/SMB mount on any failure
 	// path from here on, so a broken create never leaves an orphaned
@@ -909,6 +1038,12 @@ func (s *Store) CreateTargetOpts(name, path string, ttype TargetType, vmFilter s
 	}
 	s.targets[id] = t
 	switch ttype {
+	case TargetPBS:
+		s.secrets[id] = TargetSecret{Password: opts.Password, EncryptionKey: opts.EncryptionKey}
+		if err := s.saveSecrets(); err != nil {
+			delete(s.targets, id)
+			return Target{}, err
+		}
 	case TargetSFTP:
 		if opts.Password != "" || opts.SSHKeyPath != "" {
 			s.secrets[id] = TargetSecret{Password: opts.Password, SSHKeyPath: opts.SSHKeyPath}
@@ -1014,11 +1149,29 @@ func (s *Store) UpdateTarget(
 	if id == "default" && path != nil && *path != t.Path {
 		return Target{}, errors.New("cannot change the path of the default target")
 	}
+	next := *t
+	if ttype != nil {
+		next.Type = *ttype
+	}
+	if next.Type == TargetPBS {
+		if opts != nil {
+			next.Repository, next.Namespace, next.Fingerprint, next.AuthID, next.BackupID = opts.Repository, opts.Namespace, opts.Fingerprint, opts.AuthID, opts.BackupID
+		}
+		if err := validatePBS(&next); err != nil {
+			return Target{}, err
+		}
+		for _, sc := range s.schedules {
+			if sc.TargetID == id && sc.Mode == "incremental" {
+				return Target{}, fmt.Errorf("%w: incremental mode is not supported", ErrInvalidPBS)
+			}
+		}
+		t.Repository, t.Namespace, t.Fingerprint, t.AuthID, t.BackupID = next.Repository, next.Namespace, next.Fingerprint, next.AuthID, next.BackupID
+	}
 	if name != nil {
 		t.Name = strings.TrimSpace(*name)
 	}
 	if path != nil {
-		if t.Type == TargetSFTP || t.Type == TargetS3 {
+		if t.Type == TargetSFTP || t.Type == TargetS3 || next.Type == TargetPBS {
 			// Remote targets: the path is a remote dir / object prefix,
 			// never a local path to validate or create.
 			t.Path = *path
@@ -1069,6 +1222,8 @@ func (s *Store) UpdateTarget(
 		existing := s.secrets[id]
 		var secret TargetSecret
 		switch t.Type {
+		case TargetPBS:
+			secret = TargetSecret{Password: firstNonEmpty(opts.Password, existing.Password), EncryptionKey: firstNonEmpty(opts.EncryptionKey, existing.EncryptionKey)}
 		case TargetSFTP:
 			secret = TargetSecret{
 				Password:   firstNonEmpty(opts.Password, existing.Password),
@@ -1098,6 +1253,10 @@ func (s *Store) UpdateTarget(
 		// V13-BCK-04: per-target verify-on-write toggle.
 		if opts.VerifyOnWrite != nil {
 			t.VerifyOnWrite = *opts.VerifyOnWrite
+		}
+		if t.Type == TargetPBS && t.VerifyOnWrite {
+			slog.Warn("pbs_verify_on_write_unsupported", "target", t.ID)
+			t.VerifyOnWrite = false
 		}
 		t.Retention = opts.Retention
 	}
@@ -1166,44 +1325,31 @@ func (s *Store) DeleteTarget(id string) error {
 // <UTC timestamp>.tar.gz) to prevent path traversal — without this
 // guard a caller could pass "../../etc/passwd" and we'd happily
 // delete whatever the backend user can reach.
-//
-// This is the ONLY way backups get cleaned up now: the runner
-// never auto-deletes. Operators are expected to manage disk usage
-// by hand from the Files tab on the Backup page.
 func DeleteBackupFile(tgt Target, filename string) error {
 	if !ValidBackupFilename(filename) {
 		return fmt.Errorf("invalid filename %q: expected webkvm-<host>-<UTC>.tar.gz", filename)
 	}
 	switch tgt.Type {
+	case TargetPBS:
+		return errors.New("delete PBS backups by run")
 	case TargetSFTP:
 		return sftpDelete(tgt, filename)
 	case TargetS3:
 		return s3Delete(tgt, filename)
 	}
-	path := filepath.Join(tgt.Path, filename)
-	// Resolve symlinks and confirm we still live under tgt.Path.
-	// filepath.EvalSymlinks returns an error if the file doesn't
-	// exist, which is the right thing — we shouldn't be removing
-	// things that aren't there.
-	real, err := filepath.EvalSymlinks(path)
+	root, err := os.OpenRoot(tgt.Path)
 	if err != nil {
 		return err
 	}
-	realTgt, err := filepath.EvalSymlinks(tgt.Path)
+	defer root.Close()
+	info, err := root.Lstat(filename)
 	if err != nil {
-		// Target path may not exist if no backup has ever run.
-		// We treat that as "file not found" rather than a hard
-		// error, matching ListBackupsOnTarget's behaviour.
-		return os.ErrNotExist
+		return err
 	}
-	if !strings.HasPrefix(real, realTgt+string(os.PathSeparator)) && real != realTgt {
-		return fmt.Errorf("file %q escapes target path", filename)
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("backup %q is not a regular file", filename)
 	}
-	// Check the resolved path is not a symlink (TOCTOU protection).
-	if fi, err := os.Lstat(real); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("refusing to remove symlink: %s", real)
-	}
-	return os.Remove(real)
+	return root.Remove(filename)
 }
 
 // DeleteBackupRun removes every archive in a single backup run from
@@ -1215,6 +1361,8 @@ func DeleteBackupRun(tgt Target, runSuffix string) (int, error) {
 		return 0, fmt.Errorf("invalid run suffix %q", runSuffix)
 	}
 	switch tgt.Type {
+	case TargetPBS:
+		return pbsDeleteRun(tgt, runSuffix)
 	case TargetSFTP:
 		return sftpDeleteRun(tgt, runSuffix)
 	case TargetS3:
@@ -1228,18 +1376,18 @@ func DeleteBackupRun(tgt Target, runSuffix string) (int, error) {
 		return 0, err
 	}
 	removed := 0
+	var deleteErr error
 	for _, e := range entries {
-		if e.IsDir() || !strings.Contains(e.Name(), runSuffix) {
-			continue
-		}
-		if !ValidBackupFilename(e.Name()) {
+		if e.IsDir() || runSuffixFromFilename(e.Name()) != runSuffix {
 			continue
 		}
 		if err := DeleteBackupFile(tgt, e.Name()); err == nil {
 			removed++
+		} else if !os.IsNotExist(err) {
+			deleteErr = errors.Join(deleteErr, fmt.Errorf("delete %s: %w", e.Name(), err))
 		}
 	}
-	return removed, nil
+	return removed, deleteErr
 }
 
 // ValidBackupFilename enforces the shape used by Runner.writeBackup.
@@ -1309,25 +1457,6 @@ var validFilenameRegexes = []*regexp.Regexp{
 	regexp.MustCompile(`^webkvm-restore-\d{8}T\d{6}(\.\d{9})?Z-[0-9a-f]{4,12}(-[A-Za-z0-9._-]+)?\.qcow2$`),
 }
 
-// isSafeName is kept around because it's a useful guard
-// elsewhere in the package (sanitizeVMName relies on the
-// same character set). The filename validator uses the
-// regex above; this helper is the "should I let this
-// string become a filename component" check for callers
-// that don't want to round-trip the full regex.
-func isSafeName(s string) bool {
-	if s == "" || strings.Contains(s, "..") {
-		return false
-	}
-	for _, c := range s {
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-			(c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') {
-			return false
-		}
-	}
-	return true
-}
-
 func isRandomSuffix(s string) bool {
 	if len(s) != 6 && len(s) != 12 {
 		return false
@@ -1356,30 +1485,6 @@ func isNanoTimestamp(s string) bool {
 				return false
 			}
 		case 25:
-			if c != 'Z' {
-				return false
-			}
-		default:
-			if c < '0' || c > '9' {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-func isLegacyTimestamp(s string) bool {
-	// YYYYMMDDTHHMMSSZ is 16 chars: 8 + 1 + 6 + 1.
-	if len(s) != 16 || !strings.Contains(s, "T") {
-		return false
-	}
-	for i, c := range s {
-		switch i {
-		case 8:
-			if c != 'T' {
-				return false
-			}
-		case 15:
 			if c != 'Z' {
 				return false
 			}
@@ -1437,6 +1542,9 @@ func (s *Store) CreateSchedule(name, cronExpr, targetID string, mode ...string) 
 	if _, ok := s.targets[targetID]; !ok {
 		return Schedule{}, ErrTargetNotFound
 	}
+	if s.targets[targetID].Type == TargetPBS && schedMode == "incremental" {
+		return Schedule{}, fmt.Errorf("%w: incremental mode is not supported", ErrInvalidPBS)
+	}
 	for _, sc := range s.schedules {
 		if sc.Name == name {
 			return Schedule{}, fmt.Errorf("schedule %q already exists", name)
@@ -1479,6 +1587,16 @@ func (s *Store) UpdateSchedule(
 	sc, ok := s.schedules[id]
 	if !ok {
 		return Schedule{}, ErrScheduleNotFound
+	}
+	nextTarget, nextMode := sc.TargetID, sc.Mode
+	if targetID != nil {
+		nextTarget = *targetID
+	}
+	if len(mode) > 0 && mode[0] != nil {
+		nextMode = *mode[0]
+	}
+	if target := s.targets[nextTarget]; target != nil && target.Type == TargetPBS && nextMode == "incremental" {
+		return Schedule{}, fmt.Errorf("%w: incremental mode is not supported", ErrInvalidPBS)
 	}
 	if name != nil {
 		sc.Name = strings.TrimSpace(*name)
@@ -1571,6 +1689,23 @@ func (s *Store) ListJobs(limit int) []Job {
 		all = all[:limit]
 	}
 	return all
+}
+
+func (s *Store) FailJobOnPanic(id string) {
+	if v := recover(); v != nil {
+		if job, ok := s.GetJob(id); ok {
+			job.Status = "error"
+			job.Error = fmt.Sprintf("job panicked: %v", v)
+			job.Progress = 100
+			job.Stage = "failed"
+			job.StageVars = nil
+			job.EndedAt = time.Now().UTC()
+			if err := s.UpdateJob(job); err != nil {
+				slog.Error("backup_panic_update_failed", "job", id, "err", err)
+			}
+		}
+		panic(v)
+	}
 }
 
 func (s *Store) GetJob(id string) (Job, bool) {

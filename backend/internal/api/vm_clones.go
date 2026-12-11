@@ -2,7 +2,6 @@ package api
 
 import (
 	"fmt"
-	"log/slog"
 	"net/http"
 	"strings"
 
@@ -14,43 +13,60 @@ import (
 )
 
 func (h *Handler) CloneVM(w http.ResponseWriter, r *http.Request) {
+	if h.isRemote() {
+		jsonErr(w, http.StatusNotImplemented, "KVM cloning must be run on the WebKVM server managing the source disks")
+		return
+	}
 	id := chi.URLParam(r, "id")
 	var req models.CloneVMRequest
 	if err := decodeBody(r, &req); err != nil {
 		jsonErr(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
+	if h.rejectDrainingPlacement(w, "") {
+		return
+	}
 	if err := validateVMName(req.Name); err != nil {
 		jsonErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	// The clone's disks must land in a pool that holds disks. A clone of
-	// a container is routed to Incus, which owns its own pools, so only
-	// the KVM side is constrained here.
-	if src, serr := h.compute.GetDomain(id); serr != nil || !isContainerVM(src) {
-		if err := h.assertPoolPurpose(req.Pool, compute.PoolPurposeDisk); err != nil {
-			jsonErr(w, http.StatusBadRequest, err.Error())
-			return
-		}
+	// Report existing names before queuing the job. The KVM backend also
+	// reserves the name while running the clone.
+	if exists, derr := h.compute.DomainExists(req.Name); derr != nil {
+		jsonErr(w, http.StatusServiceUnavailable, "cannot verify clone target: "+derr.Error())
+		return
+	} else if exists {
+		jsonErr(w, http.StatusConflict, "a VM named "+req.Name+" already exists")
+		return
 	}
-	// Quota: a clone counts against the source VM's owner (an admin
-	// cloning their own infra stays exempt). All checks stay synchronous
+	src, serr := h.compute.GetDomain(id)
+	if serr != nil {
+		jsonErr(w, http.StatusServiceUnavailable, "cannot verify clone source: "+serr.Error())
+		return
+	}
+	isContainer := isContainerVM(src)
+	if isContainer && req.Linked {
+		jsonErr(w, http.StatusBadRequest, "linked clones are only available for KVM VMs")
+		return
+	}
+	// The clone's disks must land in a pool that holds disks. A clone of
+	// an Incus instance needs its own container pool.
+	poolPurpose := compute.PoolPurposeDisk
+	if isContainer {
+		poolPurpose = compute.PoolPurposeContainer
+	}
+	if err := h.assertPoolPurpose(req.Pool, poolPurpose); err != nil {
+		jsonErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	// Quota: a clone is charged to whoever asks for it (an admin stays
+	// exempt); charging the source owner let a user without quota clone
+	// a shared VM and dodge their own limits. All checks stay synchronous
 	// so a quota/ACL violation fails fast with 4xx; only the actual
 	// (slow) clone runs in the background job.
-	owner, role, _ := audit.FromRequest(r)
+	caller, role, _ := audit.FromRequest(r)
+	owner := caller
 	if role != models.RoleAdmin {
-		if o := h.ownerOf(id); o != "" {
-			owner = o
-		}
-		// Estimate the clone's size from the source before cloning.
-		src, err := h.compute.GetDomain(id)
-		if err != nil {
-			// M-04: fail closed — a failed lookup used to skip quota/ACL
-			// entirely and let the clone through.
-			slog.Error("clone_quota_check_failed", "err", err, "src", id)
-			jsonErr(w, http.StatusServiceUnavailable, "cannot verify quota: "+err.Error())
-			return
-		}
 		diskGB := vmTotalDiskGB(src)
 		if err := h.checkQuota(owner, 1, int64(src.VCPUs), src.RAMMB, diskGB); err != nil {
 			jsonErr(w, http.StatusConflict, err.Error())
@@ -58,9 +74,22 @@ func (h *Handler) CloneVM(w http.ResponseWriter, r *http.Request) {
 		}
 		clonePool := req.Pool
 		if clonePool == "" {
-			clonePool = h.defaultPool()
+			if isContainer {
+				clonePool = vmRootPool(src)
+				if clonePool == "" {
+					jsonErr(w, http.StatusServiceUnavailable, "cannot resolve the Incus source root pool")
+					return
+				}
+			} else {
+				clonePool = h.defaultPool()
+			}
 		}
-		u, uerr := h.userStore.Get(owner)
+		if err := h.assertPoolPurpose(clonePool, poolPurpose); err != nil {
+			jsonErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		// Source access does not grant the owner's placement permissions.
+		u, uerr := h.userStore.Get(caller)
 		if uerr != nil {
 			jsonErr(w, http.StatusUnauthorized, "user not found")
 			return
@@ -79,6 +108,7 @@ func (h *Handler) CloneVM(w http.ResponseWriter, r *http.Request) {
 			jsonErr(w, http.StatusConflict, err.Error())
 			return
 		}
+		req.Pool = clonePool
 	}
 	job := submitJob(jobOwner(r), "clone:"+req.Name, func() (any, error) {
 		vm, err := h.compute.CloneDomain(id, req)
@@ -99,8 +129,21 @@ func (h *Handler) CloneVM(w http.ResponseWriter, r *http.Request) {
 	jsonResp(w, http.StatusAccepted, map[string]string{"job": job.ID})
 }
 
+func vmRootPool(vm models.VM) string {
+	for _, disk := range vm.Disks {
+		if disk.Pool != "" && (disk.Target == "root" || disk.Target == "/") {
+			return disk.Pool
+		}
+	}
+	return ""
+}
+
 // BatchCloneVM initiates parallel or batch cloning of a source VM into N replicas.
 func (h *Handler) BatchCloneVM(w http.ResponseWriter, r *http.Request) {
+	if h.isRemote() {
+		jsonErr(w, http.StatusNotImplemented, "KVM cloning must be run on the WebKVM server managing the source disks")
+		return
+	}
 	id := chi.URLParam(r, "id")
 	var req struct {
 		BaseName string `json:"base_name"`
@@ -113,6 +156,9 @@ func (h *Handler) BatchCloneVM(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := decodeBody(r, &req); err != nil {
 		jsonErr(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if h.rejectDrainingPlacement(w, "") {
 		return
 	}
 	if req.BaseName == "" && req.Prefix != "" {
@@ -131,13 +177,27 @@ func (h *Handler) BatchCloneVM(w http.ResponseWriter, r *http.Request) {
 		req.Start = 1
 	}
 
+	src, serr := h.compute.GetDomain(id)
+	if serr != nil {
+		jsonErr(w, http.StatusServiceUnavailable, "cannot verify clone source: "+serr.Error())
+		return
+	}
+	isContainer := isContainerVM(src)
+	if isContainer && req.Linked {
+		jsonErr(w, http.StatusBadRequest, "linked clones are only available for KVM VMs")
+		return
+	}
+	poolPurpose := compute.PoolPurposeDisk
+	if isContainer {
+		poolPurpose = compute.PoolPurposeContainer
+	}
+	if err := h.assertPoolPurpose(req.Pool, poolPurpose); err != nil {
+		jsonErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
 	owner, role, ip := audit.FromRequest(r)
 	if role != models.RoleAdmin {
-		src, err := h.compute.GetDomain(id)
-		if err != nil {
-			jsonErr(w, http.StatusServiceUnavailable, "cannot verify quota: "+err.Error())
-			return
-		}
 		u, uerr := h.userStore.Get(owner)
 		if uerr != nil {
 			jsonErr(w, http.StatusUnauthorized, "user not found")
@@ -145,7 +205,15 @@ func (h *Handler) BatchCloneVM(w http.ResponseWriter, r *http.Request) {
 		}
 		clonePool := req.Pool
 		if clonePool == "" {
-			clonePool = h.defaultPool()
+			if isContainer {
+				clonePool = vmRootPool(src)
+				if clonePool == "" {
+					jsonErr(w, http.StatusServiceUnavailable, "cannot resolve the Incus source root pool")
+					return
+				}
+			} else {
+				clonePool = h.defaultPool()
+			}
 		}
 		if err := assertPoolAllowed(u, clonePool); err != nil {
 			jsonErr(w, http.StatusForbidden, err.Error())
@@ -157,10 +225,11 @@ func (h *Handler) BatchCloneVM(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		if err := h.assertPoolPurpose(clonePool, compute.PoolPurposeDisk); err != nil {
+		if err := h.assertPoolPurpose(clonePool, poolPurpose); err != nil {
 			jsonErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		req.Pool = clonePool
 
 		diskGB := vmTotalDiskGB(src)
 		totalDisk := diskGB * int64(req.Count)
@@ -170,6 +239,24 @@ func (h *Handler) BatchCloneVM(w http.ResponseWriter, r *http.Request) {
 		}
 		if err := h.checkDiskQuota(owner, map[string]int64{clonePool: totalDisk}); err != nil {
 			jsonErr(w, http.StatusConflict, err.Error())
+			return
+		}
+	}
+
+	// Check every generated name before queuing a potentially partial batch.
+	for i := 0; i < req.Count; i++ {
+		instanceName := fmt.Sprintf("%s-%02d", req.BaseName, req.Start+i)
+		if err := validateVMName(instanceName); err != nil {
+			jsonErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		exists, derr := h.compute.DomainExists(instanceName)
+		if derr != nil {
+			jsonErr(w, http.StatusServiceUnavailable, "cannot verify clone target: "+derr.Error())
+			return
+		}
+		if exists {
+			jsonErr(w, http.StatusConflict, "a VM named "+instanceName+" already exists")
 			return
 		}
 	}

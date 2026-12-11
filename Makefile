@@ -1,4 +1,4 @@
-.PHONY: all install-deps build build-cli run dev stop clean install uninstall update status logs install-systemd install-systemd-force install-caddy install-all regen-cert rollback docker-build
+.PHONY: all install-deps build build-cli run dev stop clean install uninstall update status logs install-systemd install-systemd-force install-caddy install-all regen-cert rollback docker-build release-check
 
 # F12-02: recipes below use bash-only syntax (`read ... <<< "$$(...)"`,
 # a here-string). make(1) runs recipes with /bin/sh regardless of the
@@ -77,8 +77,8 @@ install-deps:
 
 build-frontend:
 	cd frontend && npm ci 2>/dev/null || npm install
-	cd frontend && npm run build
-	@echo "Frontend built -> frontend/dist/"
+	cd frontend && WEBKVM_VERSION=$(VERSION) npm run build
+	@echo "Frontend built -> frontend/dist/ (v$(VERSION))"
 
 build-backend: build-frontend
 	cd backend && \
@@ -136,6 +136,7 @@ dist: binary
 		scripts/webkvm.service \
 		scripts/Caddyfile scripts/generate-self-signed.sh \
 		scripts/install-caddy-systemd.sh scripts/install-webkvm.sh \
+		scripts/install-ha-stack.sh \
 		scripts/smoke.sh \
 		Makefile
 	@cd dist && sha256sum webkvm-$(VERSION)-linux_amd64 webkvm-cli-$(VERSION)-linux_amd64 webkvm-$(VERSION).tar.gz > SHA256SUMS
@@ -150,11 +151,13 @@ dist: binary
 
 # ---- Native packages (.deb/.rpm via nfpm) ----
 # Version mapping (git tag stays v0.0.1):
-#   deb: 0.0.1           (no prerelease suffix, no tilde needed)
+#   deb: 0.0.1, 0.1.17.fix01 (hyphens become dots, the same mapping the
+#        release workflow uses; nfpm would otherwise turn "-fix01" into
+#        "~fix01", which sorts BEFORE 0.1.18 and blocks the upgrade)
 #   rpm: 0.0.1 + release 1 (dash is illegal in rpm Version)
 NFPM ?= nfpm
 # Strip a leading "v" (git describe tags): package versions never carry it.
-DEB_VER ?= $(shell echo "$(VERSION)" | sed 's/^v//; s/-beta$$/~beta/')
+DEB_VER ?= $(shell echo "$(VERSION)" | sed 's/^v//; s/-/./g')
 RPM_VER ?= $(shell echo "$(VERSION)" | sed 's/^v//; s/-.*//')
 RPM_REL ?= $(shell if echo "$(VERSION)" | grep -q -- '-'; then echo "$(VERSION)" | sed 's/^[^-]*-/0./'; else echo 1; fi)
 
@@ -191,6 +194,7 @@ install: build
 	sudo install -d $(BINDIR)
 	sudo install -d $(DATADIR)
 	sudo install -d $(LOGDIR)
+	sudo mkdir -p -m 0755 /etc/webkvm
 	# Put the user in the libvirt group so manual 'virsh' / 'virt-manager'
 	# works after they re-login. The service itself runs as root.
 	@if ! id -nG "$$USER" 2>/dev/null | tr ' ' '\n' | grep -qx libvirt; then \
@@ -211,6 +215,7 @@ install: build
 
 install-systemd: build-backend
 	@echo "Installing webkvm backend (with health-check + auto-rollback)..."
+	sudo mkdir -p -m 0755 /etc/webkvm
 	sudo install -d $(BINDIR)
 	# Move the currently-running binary aside BEFORE we install the
 	# new one. If anything goes wrong (service fails to start,
@@ -248,6 +253,7 @@ install-systemd: build-backend
 # (e.g. the binary binds to a different port for some reason).
 install-systemd-force: build-backend
 	@echo "Installing webkvm backend (FORCE — no health check)..."
+	sudo mkdir -p -m 0755 /etc/webkvm
 	sudo install -d $(BINDIR)
 	if [ -f $(BINDIR)/webkvm ] && [ ! -f $(BINDIR)/webkvm.previous ]; then \
 		sudo cp -a $(BINDIR)/webkvm $(BINDIR)/webkvm.previous; \
@@ -317,6 +323,11 @@ uninstall:
 	@echo "Note: data in $(DATADIR) and logs in $(LOGDIR) were kept. Remove manually if desired."
 
 # ---- Service management ----
+
+# Run before tagging: refuses the release when the HA runbook has no §10 entry
+# citing this version (docs/RELEASING.md §8). release.yml runs the same check.
+release-check:
+	@bash scripts/check-ha-evidence.sh "$$(git describe --tags --always 2>/dev/null || echo dev)"
 
 status:
 	@systemctl status webkvm --no-pager || true

@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"compress/gzip"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -45,6 +46,16 @@ func NewCombined(primary, secondary Backend) *Combined {
 // used by status/platform reporting to query the engine version
 // without adding a ServerInfo() method to the Backend interface itself.
 func (c *Combined) Secondary() Backend { return c.secondary }
+
+// Cluster returns the secondary's cluster capabilities when it has them
+// (Incus). The bool is false for KVM-only setups or non-cluster secondaries.
+func (c *Combined) Cluster() (ClusterBackend, bool) {
+	if c == nil || c.secondary == nil {
+		return nil, false
+	}
+	cb, ok := c.secondary.(ClusterBackend)
+	return cb, ok
+}
 
 // remember caches which backend owns an instance.
 func (c *Combined) remember(id string, b Backend) {
@@ -98,25 +109,76 @@ func (c *Combined) ListDomains() ([]models.VM, error) {
 	return append(primary, extra...), nil
 }
 
-// GetDomain searches the primary first, then the secondary.
+// GetDomain searches the primary first, then the secondary, and updates the
+// routing hint for callers of the legacy unscoped methods.
 func (c *Combined) GetDomain(id string) (models.VM, error) {
-	vm, err := c.Backend.GetDomain(id)
+	backend, vm, err := c.ResolveDomain(id, "")
 	if err == nil {
-		c.remember(id, c.Backend)
-		return vm, nil
-	}
-	if c.secondary == nil {
-		return vm, err
-	}
-	extra, lerr := c.secondary.GetDomain(id)
-	if lerr == nil {
-		c.remember(id, c.secondary)
-		return extra, nil
+		c.remember(id, backend)
 	}
 	return vm, err
 }
 
+// ResolveDomain returns the concrete backend and its canonical domain record
+// without using the routing cache. An explicit hypervisor never falls back
+// to the other backend. Callers authorizing a request must use the returned
+// backend and VM ID for all operations on that target.
+func (c *Combined) ResolveDomain(id, hv string) (Backend, models.VM, error) {
+	switch hv {
+	case "kvm":
+		vm, err := c.Backend.GetDomain(id)
+		return c.Backend, vm, err
+	case "incus":
+		if c.secondary == nil {
+			return nil, models.VM{}, ErrNotFound
+		}
+		vm, err := c.secondary.GetDomain(id)
+		return c.secondary, vm, err
+	case "":
+	default:
+		return nil, models.VM{}, fmt.Errorf("unsupported hypervisor %q", hv)
+	}
+
+	vm, err := c.Backend.GetDomain(id)
+	if err == nil {
+		return c.Backend, vm, nil
+	}
+	if c.secondary == nil || hv == "kvm" {
+		if isNotFound(err) {
+			return nil, models.VM{}, errors.Join(ErrNotFound, err)
+		}
+		return nil, vm, err
+	}
+	extra, lerr := c.secondary.GetDomain(id)
+	if lerr == nil {
+		return c.secondary, extra, nil
+	}
+	if isNotFound(err) || isNotFound(lerr) {
+		return nil, models.VM{}, errors.Join(ErrNotFound, err, lerr)
+	}
+	return nil, vm, err
+}
+
+// isNotFound reports whether a backend error means "no such instance".
+// Both libvirt ("Domain not found") and Incus ("Instance not found") use
+// this wording; a real outage keeps its original 500 instead of becoming a
+// misleading 404.
+func isNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "not found") ||
+		strings.Contains(msg, "no such") ||
+		strings.Contains(msg, "does not exist")
+}
+
 // --- Instance-scoped operations: routed to the owning backend ---
+
+// HasContainerBackend reports whether the Incus secondary is wired. The
+// Settings flag alone is not proof: if the daemon socket is unreachable,
+// main.go keeps the KVM-only backend and libvirt would ignore Type.
+func (c *Combined) HasContainerBackend() bool { return c.secondary != nil }
 
 // CreateDomain routes to the secondary backend when the request names
 // an LXD image (or an explicit container type) — a container has no
@@ -138,6 +200,16 @@ func (c *Combined) CreateDomain(req models.CreateVMRequest) (models.VM, error) {
 func (c *Combined) DomainExists(name string) (bool, error) {
 	return c.route(name).DomainExists(name)
 }
+
+// ResolveDomainForUpdate returns the routed backend and its domain snapshot.
+// Callers must authorize and update the canonical ID on the returned backend;
+// another call through Combined could select a different backend for the ID.
+func (c *Combined) ResolveDomainForUpdate(id string) (Backend, models.VM, error) {
+	b := c.route(id)
+	vm, err := b.GetDomain(id)
+	return b, vm, err
+}
+
 func (c *Combined) UpdateDomain(id string, req models.UpdateVMRequest) (models.VM, error) {
 	return c.route(id).UpdateDomain(id, req)
 }
@@ -174,11 +246,14 @@ func (c *Combined) AttachDisk(id string, req models.AttachDiskRequest) error {
 	return c.route(id).AttachDisk(id, req)
 }
 func (c *Combined) DetachDisk(id, target string) error { return c.route(id).DetachDisk(id, target) }
+func (c *Combined) DetachDiskConfigOnly(id, target string) error {
+	return c.route(id).DetachDiskConfigOnly(id, target)
+}
 func (c *Combined) ChangeDiskBus(id, target, newBus string) error {
 	return c.route(id).ChangeDiskBus(id, target, newBus)
 }
-func (c *Combined) UpdateDiskSource(id, target, source string) error {
-	return c.route(id).UpdateDiskSource(id, target, source)
+func (c *Combined) UpdateDiskSource(id, target, source string, mediaOnly bool) error {
+	return c.route(id).UpdateDiskSource(id, target, source, mediaOnly)
 }
 func (c *Combined) ResizeDomainDisk(ctx context.Context, id, target string, newSizeGB int64) (int64, error) {
 	return c.route(id).ResizeDomainDisk(ctx, id, target, newSizeGB)
@@ -191,6 +266,9 @@ func (c *Combined) AttachNetworkIface(id string, req models.AttachNetRequest) er
 }
 func (c *Combined) DetachNetworkIface(id, mac string) error {
 	return c.route(id).DetachNetworkIface(id, mac)
+}
+func (c *Combined) DetachNetworkIfaceConfigOnly(id, mac string) error {
+	return c.route(id).DetachNetworkIfaceConfigOnly(id, mac)
 }
 func (c *Combined) UpdateNetworkIface(id, oldMAC string, req models.UpdateNetIfaceRequest) error {
 	return c.route(id).UpdateNetworkIface(id, oldMAC, req)
@@ -207,17 +285,32 @@ func (c *Combined) AttachPCIDevice(id string, addresses []string) error {
 func (c *Combined) DetachPCIDevice(id, address string) error {
 	return c.route(id).DetachPCIDevice(id, address)
 }
-func (c *Combined) AttachSharedFolder(id, hostPath, tag string, readOnly bool) error {
-	return c.route(id).AttachSharedFolder(id, hostPath, tag, readOnly)
+func (c *Combined) AttachSharedFolder(id, hostPath, tag string, readOnly, shift bool) error {
+	return c.route(id).AttachSharedFolder(id, hostPath, tag, readOnly, shift)
 }
 func (c *Combined) DetachSharedFolder(id, tag string) error {
 	return c.route(id).DetachSharedFolder(id, tag)
+}
+func (c *Combined) AttachProxyDevice(id string, req models.AttachProxyRequest) error {
+	return c.route(id).AttachProxyDevice(id, req)
+}
+func (c *Combined) DetachProxyDevice(id, name string) error {
+	return c.route(id).DetachProxyDevice(id, name)
 }
 
 // ListHostPCIDevices is intentionally NOT overridden here: it's a
 // host-level enumeration (not scoped to any one VM/instance), so it
 // delegates through the embedded Backend to the primary (KVM) backend —
 // same reasoning as ListHostUSBDevices above it.
+
+func (c *Combined) CanonicalDomainID(id string) (string, error) {
+	if backend, ok := c.route(id).(interface {
+		CanonicalDomainID(string) (string, error)
+	}); ok {
+		return backend.CanonicalDomainID(id)
+	}
+	return id, nil
+}
 
 func (c *Combined) ListSnapshots(domainID string) ([]models.Snapshot, error) {
 	return c.route(domainID).ListSnapshots(domainID)
@@ -227,6 +320,9 @@ func (c *Combined) CreateSnapshot(domainID string, req models.CreateSnapshotRequ
 }
 func (c *Combined) DeleteSnapshot(domainID, snapID string) (int64, error) {
 	return c.route(domainID).DeleteSnapshot(domainID, snapID)
+}
+func (c *Combined) SnapshotDiskVolumes(domainID string) ([]models.DiskVolumeRef, error) {
+	return c.route(domainID).SnapshotDiskVolumes(domainID)
 }
 func (c *Combined) RevertSnapshot(domainID, snapID string) error {
 	return c.route(domainID).RevertSnapshot(domainID, snapID)
@@ -298,8 +394,12 @@ func (c *Combined) EstimateExportSize(ctx context.Context, id string, compress b
 func (c *Combined) EstimateOVASize(ctx context.Context, id string, target OVATarget) (int64, error) {
 	return c.route(id).EstimateOVASize(ctx, id, target)
 }
-func (c *Combined) DeleteVMDiskFiles(vmName string, exact ...string) (deleted []string, skipped []string, err error) {
-	return c.route(vmName).DeleteVMDiskFiles(vmName, exact...)
+func (c *Combined) RemoveUnusedSeedISO(path string) (bool, error) {
+	return c.Backend.RemoveUnusedSeedISO(path) // the local primary backend owns seed media
+}
+
+func (c *Combined) DeleteVMDiskFiles(volumes []models.DiskVolumeRef) (deleted []string, skipped []string, err error) {
+	return c.Backend.DeleteVMDiskFiles(volumes)
 }
 
 func (c *Combined) ListIncusProfiles() ([]string, error) {
@@ -538,12 +638,12 @@ func (c *Combined) poolLivesIn(b Backend, name string) bool {
 // libvirt disk pool; without the check the backend would be handed a
 // pool name it has never heard of and would fail deep inside the move,
 // possibly after copying gigabytes.
-func (c *Combined) MoveDomainStorage(id, destPool string, onProgress func(pct float64, stage string)) error {
+func (c *Combined) MoveDomainStorage(id, destPool string, onProgress func(pct float64, stage string), commit func([]models.VolumeRelocation) error) error {
 	owner := c.route(id)
 	if !c.poolLivesIn(owner, destPool) {
 		return fmt.Errorf("%w: pool %q belongs to a different hypervisor", ErrCrossBackendMove, destPool)
 	}
-	return owner.MoveDomainStorage(id, destPool, onProgress)
+	return owner.MoveDomainStorage(id, destPool, onProgress, commit)
 }
 
 // MoveVolume routes by pool, requiring BOTH pools to live in the same
@@ -594,33 +694,56 @@ func (c *Combined) GetPoolPath(name string) (string, error) {
 	return c.Backend.GetPoolPath(name)
 }
 
-func isIncusBackupArchive(tarPath string) bool {
+func openArchiveLayers(tarPath string) (io.Reader, func(), error) {
 	f, err := os.Open(tarPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	closers := []func(){func() { _ = f.Close() }}
+	cleanup := func() {
+		for i := len(closers) - 1; i >= 0; i-- {
+			closers[i]()
+		}
+	}
+	var reader io.Reader = f
+	for layers := 0; ; layers++ {
+		br := bufio.NewReader(reader)
+		head, _ := br.Peek(4)
+		isGzip := len(head) >= 2 && head[0] == 0x1f && head[1] == 0x8b
+		isZstd := len(head) >= 4 && head[0] == 0x28 && head[1] == 0xb5 && head[2] == 0x2f && head[3] == 0xfd
+		if !isGzip && !isZstd {
+			return br, cleanup, nil
+		}
+		if layers == 3 {
+			cleanup()
+			return nil, nil, errors.New("too many archive compression layers")
+		}
+		if isGzip {
+			gz, err := gzip.NewReader(br)
+			if err != nil {
+				cleanup()
+				return nil, nil, err
+			}
+			closers = append(closers, func() { _ = gz.Close() })
+			reader = gz
+		} else {
+			dec, err := zstd.NewReader(br)
+			if err != nil {
+				cleanup()
+				return nil, nil, err
+			}
+			closers = append(closers, dec.Close)
+			reader = dec
+		}
+	}
+}
+
+func isIncusBackupArchive(tarPath string) bool {
+	r, cleanup, err := openArchiveLayers(tarPath)
 	if err != nil {
 		return false
 	}
-	defer f.Close()
-
-	br := bufio.NewReader(f)
-	head, _ := br.Peek(4)
-	var r io.Reader = br
-
-	if len(head) >= 2 && head[0] == 0x1f && head[1] == 0x8b {
-		gz, err := gzip.NewReader(br)
-		if err != nil {
-			return false
-		}
-		defer gz.Close()
-		r = gz
-	} else if len(head) >= 4 && head[0] == 0x28 && head[1] == 0xb5 && head[2] == 0x2f && head[3] == 0xfd {
-		dec, err := zstd.NewReader(br)
-		if err != nil {
-			return false
-		}
-		defer dec.Close()
-		r = dec
-	}
-
+	defer cleanup()
 	tr := tar.NewReader(r)
 	for i := 0; i < 20; i++ {
 		hdr, err := tr.Next()

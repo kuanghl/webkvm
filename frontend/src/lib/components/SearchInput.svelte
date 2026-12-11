@@ -17,6 +17,7 @@
   let {
     value = $bindable(''),
     placeholder = t('common.search'),
+    ariaLabel = '',
     autofocus = false,
     debounce = 0, // ms; 0 = no debounce, calls onInput synchronously
     onInput = () => {},
@@ -58,6 +59,7 @@
     stroke="currentColor"
     stroke-width="2"
     viewBox="0 0 24 24"
+    aria-hidden="true"
   >
     <circle cx="11" cy="11" r="7" />
     <line x1="21" y1="21" x2="16.65" y2="16.65" />
@@ -66,6 +68,7 @@
     type="search"
     bind:value
     {placeholder}
+    aria-label={ariaLabel || placeholder}
     {autofocus}
     oninput={fire}
     class="pl-8 pr-8 [&::-webkit-search-cancel-button]:appearance-none [&::-webkit-search-cancel-button]:hidden"
@@ -83,6 +86,7 @@
         stroke="currentColor"
         stroke-width="2"
         viewBox="0 0 24 24"
+        aria-hidden="true"
       >
         <line x1="18" y1="6" x2="6" y2="18" />
         <line x1="6" y1="6" x2="18" y2="18" />

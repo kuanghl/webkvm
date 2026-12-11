@@ -169,6 +169,17 @@ después en **Ajustes → Servidor → Certificado TLS / Dominio TLS** y luego
 autenticación centralizada. En ese caso instala con `WEBKVM_HTTPS=no` y apunta tu
 vhost a `http://127.0.0.1:8080`.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:59fc812d66b1705f6ec9ccd04300dd37cd2d335fd7e5a0d50592a63432a4a3f7 -->
+
+Si el proxy sirve WebKVM por HTTPS, configura `WEBKVM_COOKIE_SECURE=true` en
+el entorno del servicio o en el archivo `.env` de su directorio de trabajo y
+reinicia WebKVM. Así las cookies de sesión y CSRF solo se envían por HTTPS,
+aunque la conexión del proxy a WebKVM use HTTP.
+
+<!-- /coderabbit-ai-generated:v1 -->
+
 ### 6. Red de las máquinas virtuales
 
 WebKVM usa **un único modelo: bridges Linux reales a nivel de sistema operativo**
@@ -265,15 +276,92 @@ bajo `/var/tmp` y se imprime su ruta.
 
 ### 9. Actualización
 
-Vuelve a ejecutar el instalador con el código o el binario nuevo. El instalador:
+Si una instalación existente no arranca y `systemctl status webkvm` muestra
+`226/NAMESPACE` por la ausencia de `/etc/webkvm`, un administrador puede
+recuperar el servicio sin reinstalar ni borrar datos:
 
-1. Respalda el binario y el fichero de unidad actuales (`*.previous`).
-2. Instala los nuevos.
-3. Reinicia el servicio y comprueba `/api/health`.
-4. **Revierte todo automáticamente si algún paso falla.**
+```bash
+sudo mkdir -p -m 0755 /etc/webkvm
+sudo systemctl restart webkvm
+sudo systemctl status webkvm --no-pager
+```
 
-Todo lo que hay bajo `/opt/webkvm` (configuración, discos, ISOs, usuarios) se
-conserva.
+Si continúa fallando, consulta `journalctl -u webkvm -n 50 --no-pager`.
+
+Las actualizaciones se pueden realizar directamente desde la interfaz web o mediante la línea de comandos. Todos los datos bajo `/opt/webkvm` (configuración, discos, ISOs, usuarios, registros de auditoría) se conservan intactos.
+
+Si instalaste WebKVM mediante `.deb`, `.rpm` o Pacman, actualízalo con el gestor de paquetes. El actualizador standalone rechaza los archivos gestionados por un paquete.
+
+#### Transición desde el actualizador standalone anterior
+
+Si instalaste `v0.1.16-fix01` o una release standalone anterior, reemplaza el actualizador **antes** de usarlo para actualizar el servidor. Elige una release publicada que incluya `webkvm-update` y `SHA256SUMS` entre sus archivos y escribe su etiqueta exacta abajo.
+
+Esta transición también es necesaria para que una instalación `v0.1.17` con
+el actualizador anterior reciba la reparación de `/etc/webkvm`: el script
+antiguo no la aplica en su propia ejecución. Si el servicio está caído, usa
+primero la recuperación manual indicada arriba y realiza la transición por SSH.
+
+```bash
+(
+  set -euo pipefail
+  TAG='<etiqueta-exacta>'
+  BASE="https://github.com/Slaker19/webkvm/releases/download/$TAG"
+  work=$(mktemp -d)
+  trap 'rm -rf -- "$work"' EXIT
+  cd "$work"
+  curl -fsSL --proto '=https' -o SHA256SUMS "$BASE/SHA256SUMS"
+  curl -fsSL --proto '=https' -o webkvm-update "$BASE/webkvm-update"
+  awk '$2 == "webkvm-update"' SHA256SUMS | sha256sum --strict --check
+  sudo bash ./webkvm-update --install-updater
+)
+```
+
+El servicio sigue en marcha y el script anterior queda guardado como `webkvm-update.previous` junto al instalado. Después, actualiza desde el panel o con `sudo webkvm-update`. En futuras actualizaciones por release, el actualizador instalado verifica el script con el mismo `SHA256SUMS` del binario y solo se reemplaza tras comprobar la salud del nuevo servidor.
+
+#### Opción 1: Actualización desde la Web UI (instalaciones nativas)
+
+Los administradores pueden iniciar la actualización desde el panel:
+
+1. Ve a la pestaña **Estado** (`/#/status`) y pulsa en **Actualizar** (**Update**).
+2. **Requisito de entorno**: El backend requiere `WEBKVM_ALLOW_UPDATE=1` en las variables de entorno del servicio (el instalador nativo lo configura por defecto en `webkvm.service`).
+3. **Ejecución**: El actualizador se ejecuta en segundo plano (detached) e informa de su progreso en `/var/log/webkvm/update.log`.
+4. **Selección de modo**:
+   - **Modo `release`**: Se elige automáticamente cuando `REPO_DIR` no es un repositorio git. Descarga el binario independiente oficial de GitHub (`webkvm-<version>-linux_amd64`) y valida su checksum frente a `SHA256SUMS` antes de reemplazar `/usr/local/bin/webkvm`.
+   - **Modo `source`**: Se elige automáticamente cuando `REPO_DIR` es un clon de git. Ejecuta `git pull --ff-only` y recompila tanto el frontend como el backend (requiere Go ≥ 1.26 y Node.js ≥ 20 en el host).
+5. **Reversión automática**: El actualizador conserva `/usr/local/bin/webkvm.previous`. Si falla la instalación, el arranque o la comprobación de `/api/health`, intenta restaurar el servicio anterior y comprueba su salud antes de informar de la recuperación.
+6. **Validación**: Comprueba la versión activa con `webkvm version` y consulta `curl -sk https://localhost:8080/api/health`.
+
+#### Opción 2: Reejecutar el instalador o mediante CLI
+
+También puedes actualizar ejecutando el instalador standalone o la utilidad de línea de comandos:
+
+```bash
+# Con la utilidad de actualización instalada:
+sudo webkvm-update            # modo release (descarga el binario verificado)
+sudo webkvm-update --source   # modo source (recompila el repositorio local)
+
+# O reejecutando el instalador con un binario descargado:
+sudo WEBKVM_BINARY=/ruta/a/webkvm-0.1.13-linux_amd64 bash packaging/standalone/install.sh --yes
+```
+
+Los artefactos oficiales de la release **v0.1.19** se publican en GitHub Releases:
+- `webkvm-0.1.13-linux_amd64` (binario del servidor independiente)
+- `webkvm-cli-0.1.13-linux_amd64` (binario de CLI independiente)
+- `webkvm-0.1.13.tar.gz` (código fuente y binario empaquetado)
+- Paquetes para distribuciones `.deb` (Debian/Ubuntu) y `.rpm` (RHEL/Fedora)
+- `SHA256SUMS` (sumas de verificación criptográfica)
+
+#### Restricciones de despliegue
+
+> [!WARNING]
+> - **Despliegues en Docker**: **NO** utilices el actualizador integrado dentro de un contenedor Docker. En entornos de contenedores, actualiza descargando la imagen más reciente (`docker compose pull && docker compose up -d`). Consulta [DOCKER.es.md](DOCKER.es.md).
+> - **Clústeres HA (Pacemaker)**: El botón de actualización de la UI solo actualiza el nodo local que sirve el panel y reinicia su servicio local; **NO** lo utilices como actualizador para todo el clúster. Las actualizaciones en clústeres HA deben coordinarse nodo a nodo a través de Pacemaker durante una ventana de mantenimiento. Consulta [HA-CLUSTER.es.md](runbooks/HA-CLUSTER.es.md).
+
+#### Comportamiento de AppArmor tras la actualización
+
+En hosts con AppArmor, WebKVM asigna `<seclabel type='none' model='apparmor'/>` para evitar que libvirt deniegue el acceso de solo lectura al archivo base del snapshot. Las máquinas virtuales existentes se migran de forma **diferida (lazy)** en el siguiente arranque, reversión o eliminación de snapshot, sin requerir edición manual de XML. Define `WEBKVM_DISABLE_APPARMOR=0` para conservar el confinamiento de AppArmor. Los hosts con SELinux no se ven afectados. Consulta [SECURITY.es.md](../SECURITY.es.md).
+
+Para el procedimiento detallado paso a paso y rollback, consulta el [Runbook de Actualización y Rollback](runbooks/UPGRADE-ROLLBACK.es.md).
 
 ### 10. Desinstalación
 
@@ -385,7 +473,16 @@ Tres planos:
 | Variable | Por defecto | Notas |
 |----------|-------------|-------|
 | `PORT` | `8080` | Puerto HTTP/HTTPS del backend. |
-| `BIND_ADDR` | `127.0.0.1` → `0.0.0.0` en instalaciones nuevas | Persiste como `server.bind_addr` en `config.json`. |
+| `BIND_ADDR` | `0.0.0.0` | Persiste como `server.bind_addr`. Sin TLS, el servidor cae a `127.0.0.1` salvo que uses `WEBKVM_ALLOW_INSECURE_HTTP=1`. |
+| `WEBKVM_ALLOW_INSECURE_HTTP` | sin definir | Permite escuchar sin TLS en una interfaz de red (solo lab). |
+| `WEBKVM_OIDC_ENABLED` | sin definir | Activa el login SSO/OIDC. Consulta `.env.example` para el resto. |
+| `WEBKVM_OIDC_ISSUER` | — | URL del emisor OIDC. |
+| `WEBKVM_OIDC_CLIENT_ID` | — | Client ID de OIDC. |
+| `WEBKVM_OIDC_CLIENT_SECRET` | — | Client secret de OIDC (solo entorno; la API nunca lo devuelve). |
+| `WEBKVM_OIDC_REDIRECT_URL` | — | URL de callback registrada. |
+| `WEBKVM_OIDC_AUTO_PROVISION` | `false` | Crea usuarios SSO desconocidos con el rol por defecto. |
+| `WEBKVM_OIDC_DISABLE_LOCAL_LOGIN` | `false` | Desactiva el login local salvo para `admin`. |
+| `WEBKVM_VAPID_SUBJECT` | `mailto:webkvm@localhost` | Contacto usado en los tokens VAPID de notificaciones push. |
 | `LIBVIRT_URI` | `qemu:///system` | URI de libvirt. |
 | `DATA_DIR` | `/opt/webkvm` | Directorio de datos persistentes. |
 | `JWT_SECRET` | autogenerado | Se guarda en `{DATA_DIR}/jwt.key` (0600); los secretos débiles se rechazan. |
@@ -397,6 +494,8 @@ Tres planos:
 | `WEBKVM_ADMIN_PASSWORD` | — | Contraseña inicial de administrador (si no, se genera aleatoria). |
 | `WEBKVM_INCUS_ENABLED` | `0` | Activa el módulo de contenedores Incus/LXD (requiere el daemon en el host). |
 | `INCUS_SOCKET` | automático | Sobrescribe el socket unix del daemon de contenedores (primero Incus: `/var/lib/incus/unix.socket`, `/run/incus/*`; luego las rutas de LXD por snap y por apt). |
+| `WEBKVM_ALLOW_UPDATE` | `1` (instalador nativo) | Activa `POST /api/system/update` (actualizador de la UI). Pon `0` para desactivar las actualizaciones desde la UI. |
+| `WEBKVM_DISABLE_APPARMOR` | `1` | Workaround de AppArmor para snapshots externos; solo se aplica si AppArmor está activo. Pon `0` para mantener la confinación. Ver SECURITY.es.md. |
 
 El fichero `.env` del directorio de trabajo se carga como respaldo (godotenv);
 las variables de entorno reales siempre ganan.

@@ -10,7 +10,7 @@
    *  - Filter by All / Running / Success / Error.
    *  - Full XSS protection (pure text/escaped log lines).
    */
-  import { onDestroy, onMount } from 'svelte';
+  import { onDestroy, onMount, untrack } from 'svelte';
   import {
     Activity,
     CheckCircle2,
@@ -36,9 +36,58 @@
     clearFinished,
   } from '$lib/stores/tasks.svelte.js';
   import { events } from '$lib/stores/events.svelte.js';
+  import { api } from '$lib/stores/auth.svelte.js';
   import { t } from '$lib/i18n.svelte.js';
   import { progressLabel } from '$lib/progress.js';
   import EmptyState from '$lib/components/EmptyState.svelte';
+  import { Download } from '@lucide/svelte';
+  import { toast } from '$lib/components/ui/toast';
+
+  // Recent finished jobs from the persisted backend history (survives a
+  // server restart); refreshed whenever the drawer opens.
+  let history = $state([]);
+  let historyLoading = $state(false);
+  let historyFailed = $state(false);
+  async function loadHistory() {
+    if (historyLoading) return;
+    historyLoading = true;
+    historyFailed = false;
+    try {
+      const res = await api.getJobHistory(10);
+      history = res.jobs || [];
+    } catch {
+      historyFailed = true;
+    } finally {
+      historyLoading = false;
+    }
+  }
+
+  function historyTitle(name) {
+    if (!name) return t('taskCenter.backgroundDefault');
+    if (name.startsWith('clone:')) return t('taskCenter.cloningVM', { name: name.slice(6) });
+    if (name.startsWith('batch-clone:'))
+      return t('taskCenter.batchCloning', { name: name.slice(12) });
+    if (name.startsWith('snapshot:'))
+      return t('taskCenter.creatingSnapshot', { name: name.slice(9) });
+    if (name.startsWith('move ')) return t('taskCenter.movingDisk', { name: name.slice(5) });
+    if (name.startsWith('evacuate:'))
+      return t('taskCenter.evacuatingNode', { name: name.slice(9) });
+    return name;
+  }
+
+  async function downloadLog(job) {
+    try {
+      const text = await api.getJobLogText(job.id);
+      const blob = new Blob([text], { type: 'text/plain' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `webkvm-${job.id}-log.txt`;
+      a.click();
+      URL.revokeObjectURL(a.href);
+    } catch (e) {
+      toast.error(e.message);
+    }
+  }
 
   let activeCount = $derived(getActiveCount());
   let runningTask = $derived(tasks.find((t) => t.status === 'running') || null);
@@ -126,6 +175,10 @@
     return () => window.removeEventListener('keydown', handleKeydown);
   });
 
+  $effect(() => {
+    if (taskDrawer.open) untrack(loadHistory);
+  });
+
   function formatDuration(startedAt, endedAt) {
     if (!startedAt) return '';
     const end = endedAt || Date.now();
@@ -139,20 +192,21 @@
 
 <!-- Docked Bottom Bar -->
 <div
-  class="shrink-0 border-t border-border bg-card text-card-foreground select-none transition-all duration-150 z-30"
+  class="shrink-0 border-t border-border bg-card text-card-foreground select-none transition duration-150 z-30"
   style="height: {taskDrawer.open ? `${taskDrawer.height}px` : '32px'}"
 >
   <!-- Collapsed / Header Bar (32px) -->
   <div
-    class="h-8 px-3 flex items-center justify-between gap-3 text-xs bg-card border-b border-border/50"
+    class="h-8 px-3 flex items-center justify-between gap-3 text-xs bg-muted/40 border-b border-border/50"
   >
     <!-- Left: Status pill & active task summary -->
     <div class="flex items-center gap-2.5 min-w-0">
       <button
         type="button"
         onclick={toggleTaskDrawer}
-        class="flex items-center gap-1.5 font-medium hover:text-accent transition-colors focus:outline-none"
+        class="flex items-center gap-1.5 font-medium hover:text-accent transition-colors rounded focus-visible:outline-2 focus-visible:outline-ring"
         aria-label={t('taskDrawer.toggle')}
+        aria-expanded={taskDrawer.open}
       >
         {#if activeCount > 0}
           <span class="flex h-2 w-2 relative">
@@ -176,7 +230,7 @@
           <span class="truncate font-mono text-[11px] text-foreground">{runningTask.title}</span>
           <div class="w-16 h-1.5 bg-muted rounded-full overflow-hidden shrink-0">
             <div
-              class="h-full bg-accent transition-all duration-300 rounded-full"
+              class="h-full bg-accent transition duration-300 rounded-full"
               style="width: {runningTask.pct}%"
             ></div>
           </div>
@@ -205,6 +259,8 @@
       <button
         type="button"
         onclick={toggleTaskDrawer}
+        aria-label={taskDrawer.open ? t('taskDrawer.hide') : t('taskDrawer.show')}
+        aria-expanded={taskDrawer.open}
         class="flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground transition-colors px-1.5 py-0.5 rounded hover:bg-muted"
         title="{t('taskDrawer.shortcut')} (Ctrl+J / ⌘J)"
       >
@@ -256,7 +312,7 @@
               onclick={() => (taskDrawer.filter = key)}
               class="px-2 py-0.5 rounded text-[11px] font-medium transition-colors shrink-0 {taskDrawer.filter ===
               key
-                ? 'bg-accent text-accent-foreground shadow-sm'
+                ? 'bg-primary-strong text-primary-foreground shadow-sm'
                 : 'text-muted-foreground hover:text-foreground hover:bg-muted'}"
             >
               {label}
@@ -269,6 +325,7 @@
             <button
               type="button"
               onclick={clearFinished}
+              aria-label={t('taskDrawer.clearFinished')}
               class="flex items-center gap-1 text-[11px] text-muted-foreground hover:text-destructive transition-colors px-1.5 py-0.5 rounded hover:bg-muted"
             >
               <Trash2 size={12} />
@@ -292,7 +349,7 @@
         <div
           class="w-full md:w-[45%] lg:w-[40%] overflow-y-auto divide-y divide-border/40 shrink-0"
         >
-          {#if filteredTasks.length === 0}
+          {#if filteredTasks.length === 0 && history.length === 0 && !historyLoading && !historyFailed}
             <EmptyState compact icon="activity" title={t('taskDrawer.noTasks')} />
           {:else}
             {#each filteredTasks as task (task.id)}
@@ -300,7 +357,11 @@
                 role="button"
                 tabindex="0"
                 onclick={() => selectTask(task.id)}
-                onkeydown={(e) => e.key === 'Enter' && selectTask(task.id)}
+                onkeydown={(e) => {
+                  if (e.target !== e.currentTarget || (e.key !== 'Enter' && e.key !== ' ')) return;
+                  e.preventDefault();
+                  selectTask(task.id);
+                }}
                 class="p-2.5 flex items-start gap-2.5 cursor-pointer text-xs transition-colors hover:bg-muted/40 {selectedTask?.id ===
                 task.id
                   ? 'bg-accent/10 border-l-2 border-accent'
@@ -331,7 +392,7 @@
                   {#if task.status === 'running'}
                     <div class="w-full bg-muted h-1.5 rounded-full overflow-hidden mb-1">
                       <div
-                        class="bg-accent h-full transition-all duration-300 rounded-full"
+                        class="bg-accent h-full transition duration-300 rounded-full"
                         style="width: {task.pct}%"
                       ></div>
                     </div>
@@ -370,10 +431,68 @@
                     }}
                     class="p-1 text-muted-foreground hover:text-foreground rounded hover:bg-muted shrink-0"
                     title={t('common.dismiss')}
+                    aria-label={t('common.dismiss')}
                   >
                     <X size={12} />
                   </button>
                 {/if}
+              </div>
+            {/each}
+          {/if}
+
+          {#if historyLoading}
+            <p role="status" class="p-2.5 text-xs text-muted-foreground">
+              {t('common.loading')}
+            </p>
+          {:else if historyFailed}
+            <div role="alert" class="p-2.5 text-xs">
+              <p class="text-destructive">{t('taskDrawer.historyFailed')}</p>
+              <button
+                type="button"
+                onclick={loadHistory}
+                class="mt-2 px-2 py-1 rounded border border-border hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring"
+              >
+                {t('layout.retry')}
+              </button>
+            </div>
+          {/if}
+          {#if history.length > 0}
+            <div class="px-2.5 pt-2 pb-1">
+              <p class="text-[10px] font-semibold text-muted-foreground uppercase tracking-wide">
+                {t('taskCenter.history')}
+              </p>
+            </div>
+            {#each history as job (job.id)}
+              <div class="p-2.5 flex items-start gap-2.5 text-xs">
+                <div class="mt-0.5 shrink-0">
+                  {#if job.status === 'error'}
+                    <XCircle size={15} class="text-destructive" />
+                  {:else}
+                    <CheckCircle2 size={15} class="text-success" />
+                  {/if}
+                </div>
+                <div class="flex-1 min-w-0">
+                  <div class="flex items-center justify-between gap-1 mb-1">
+                    <span class="font-medium text-foreground truncate font-mono text-[11px]"
+                      >{historyTitle(job.name)}</span
+                    >
+                    <span class="text-[10px] text-muted-foreground font-mono shrink-0"
+                      >{new Date(job.updated_at * 1000).toLocaleString()}</span
+                    >
+                  </div>
+                  <div class="flex items-center justify-between gap-2 text-[10px]">
+                    <span class="truncate text-muted-foreground">{job.id}</span>
+                    <button
+                      type="button"
+                      class="flex items-center gap-1 text-muted-foreground hover:text-foreground transition-colors"
+                      title={t('taskCenter.downloadLog')}
+                      aria-label={t('taskCenter.downloadLog')}
+                      onclick={() => downloadLog(job)}
+                    >
+                      <Download size={11} />
+                    </button>
+                  </div>
+                </div>
               </div>
             {/each}
           {/if}

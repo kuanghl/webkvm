@@ -200,12 +200,13 @@
     upsertTask({
       id: taskId,
       kind: 'storage',
-      title: `Inicializando disco: ${initDiskPath} (${initDiskName.trim()})`,
+      title: t('storage.initializingDisk', {
+        path: initDiskPath,
+        name: initDiskName.trim(),
+      }),
       pct: 25,
       message:
-        initDiskMode === 'format'
-          ? 'Formateando y preparando punto de montaje...'
-          : 'Montando y preparando punto de montaje...',
+        initDiskMode === 'format' ? t('storage.formattingMount') : t('storage.mountingMount'),
       status: 'running',
     });
     try {
@@ -230,7 +231,7 @@
       });
       updateTask(taskId, {
         pct: 85,
-        message: 'Registrando pools de almacenamiento y persistencia...',
+        message: t('storage.registeringPools'),
       });
       const createdPools = res?.pools || [];
       const failed = createdPools.filter((p) => p.status === 'error');
@@ -251,11 +252,11 @@
       } else {
         toast.success(t('storage.diskInitialized'));
       }
-      finishTask(taskId, 'success', 'Disco inicializado y montado con éxito', 100);
+      finishTask(taskId, 'success', t('storage.diskInitialized'), 100);
       open = false;
       onInitialized();
     } catch (e) {
-      finishTask(taskId, 'error', e.message || 'Error al inicializar disco', 25);
+      finishTask(taskId, 'error', e.message || t('storage.diskInitializeError'), 25);
       toast.error(e.message);
     } finally {
       initDiskBusy = false;
@@ -486,7 +487,7 @@
                   type="button"
                   onclick={() => togglePreset(preset.opt)}
                   title={t(preset.descKey)}
-                  class="group inline-flex items-center gap-1 px-2 py-1 rounded-full border text-[11px] font-mono transition-all duration-150 active:scale-95 {active
+                  class="group inline-flex items-center gap-1 px-2 py-1 rounded-full border text-[11px] font-mono transition duration-150 active:scale-95 {active
                     ? 'border-accent bg-accent/15 text-accent font-semibold'
                     : 'border-border text-muted-foreground hover:text-foreground hover:border-foreground/30 hover:bg-muted/40'}"
                 >

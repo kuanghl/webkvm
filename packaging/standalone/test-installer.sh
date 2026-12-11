@@ -8,6 +8,12 @@ INSTALL="${ROOT}/packaging/standalone/install.sh"
 bash -n "${INSTALL}"
 bash -n "${ROOT}/scripts/install-webkvm.sh"
 
+# Missing optional configuration must not prevent systemd from starting.
+grep -Eq '^ReadWritePaths=.* -/etc/webkvm([[:space:]]|$)' "${ROOT}/scripts/webkvm.service"
+grep -Eq '^ReadWritePaths=.* -/etc/webkvm([[:space:]]|$)' "${INSTALL}"
+grep -Eq '^ReadWritePaths=.* -/var/lib/libvirt([[:space:]]|$)' "${ROOT}/scripts/webkvm.service"
+grep -Eq '^ReadWritePaths=.* -/var/lib/libvirt([[:space:]]|$)' "${INSTALL}"
+
 # Legacy invariants that must survive.
 grep -F 'WEBKVM_BINARY_SHA256' "${INSTALL}" >/dev/null
 grep -F 'HEALTH_FILE' "${INSTALL}" >/dev/null
@@ -44,6 +50,23 @@ grep -F 'setup-network.sh' "${INSTALL}" >/dev/null
 grep -F 'NETWORK_MODE' "${INSTALL}" >/dev/null
 grep -F -e '--bridge' "${INSTALL}" >/dev/null
 grep -F -e '--nat' "${INSTALL}" >/dev/null
+
+# OMV bridge preflight (Council r7): on OpenMediaVault the physical bridge
+# must be an OMV-managed br0 — reuse it or stop BEFORE any network mutation.
+# WebKVM never writes a foreign netplan file or creates vmbr0 there.
+SETUP_NET="${ROOT}/scripts/setup-network.sh"
+bash -n "${SETUP_NET}"
+grep -F 'omv_detected()' "${SETUP_NET}" >/dev/null
+grep -F 'omv_bridge_managed()' "${SETUP_NET}" >/dev/null
+grep -F 'omv_bridge_preflight' "${SETUP_NET}" >/dev/null
+grep -F 'OMV detected and no usable br0 exists. No changes were made.' "${SETUP_NET}" >/dev/null
+grep -F 'Do not create vmbr0' "${SETUP_NET}" >/dev/null
+# The preflight must run before the first mutation (step "5. Apply"), not inside it.
+if [ "$(grep -n 'omv_bridge_preflight' "${SETUP_NET}" | head -1 | cut -d: -f1)" -ge \
+     "$(grep -n '5. Apply configuration based on mode' "${SETUP_NET}" | head -1 | cut -d: -f1)" ]; then
+  echo "OMV preflight must be invoked after mode resolution but before apply" >&2
+  exit 1
+fi
 
 # One-liner bootstrap guards (piped runs go strictly unattended).
 grep -F 'WEBKVM_INSTALL_REPO' "${ROOT}/scripts/install-webkvm.sh" >/dev/null
@@ -107,16 +130,24 @@ done
 
 # ...and every unit template must set the gate the backend enforces,
 # otherwise the button answers 403 no matter how the binary was installed.
-grep -F 'WEBKVM_ALLOW_UPDATE=1' "${ROOT}/scripts/webkvm.service" >/dev/null
 grep -F 'WEBKVM_ALLOW_UPDATE=1' "${ROOT}/packaging/standalone/install.sh" >/dev/null
+
+# The optional Cluster/HA module installs apt/dnf/pacman packages from the
+# service. ProtectSystem=full makes /usr read-only and every install fails
+# with "Read-only file system", so both unit templates must keep it off.
+grep -F 'ProtectSystem=off' "${ROOT}/scripts/webkvm.service" >/dev/null
+grep -F 'ProtectSystem=off' "${ROOT}/packaging/standalone/install.sh" >/dev/null
+if grep -qE '^[[:space:]]*ProtectSystem=full' "${ROOT}/scripts/webkvm.service" "${ROOT}/packaging/standalone/install.sh"; then
+  printf 'error: ProtectSystem=full breaks the Cluster/HA installer\n' >&2
+  exit 1
+fi
 
 # update.sh replaces the binary it is running under: the guards below are the
 # difference between a failed update and a host left with no service at all.
 # A single instance (two runs race over backup/stop/rename)...
 grep -F 'flock -n 9' "${ROOT}/packaging/standalone/update.sh" >/dev/null
-# ...a rollback that cannot abort under `set -e` before it restarts the
-# service (a bare `install` there used to exit silently, leaving it down)...
-grep -F 'restored=1' "${ROOT}/packaging/standalone/update.sh" >/dev/null
+# ...verified rollback and updater replacement with mocked system commands...
+bash "${ROOT}/packaging/standalone/test-updater.sh"
 # ...and cleanup of the downloaded binary on every exit path, not just the
 # happy one.
 grep -F 'trap cleanup EXIT' "${ROOT}/packaging/standalone/update.sh" >/dev/null

@@ -1,6 +1,5 @@
 <script>
   import { onMount, onDestroy } from 'svelte';
-  import { fade, scale as scaleTransition } from 'svelte/transition';
   import { navigate } from '$lib/router.svelte.js';
   import { api, auth } from '$lib/stores/auth.svelte.js';
   import { t } from '../i18n.svelte.js';
@@ -86,6 +85,15 @@
       path: '/networks',
       icon: 'network',
       keywords: 'net bridge nat isolated dhcp leases',
+    },
+    {
+      id: 'nav-migration',
+      category: 'nav',
+      roles: ['admin'],
+      label: () => t('nav.migration'),
+      path: '/migration',
+      icon: 'server',
+      keywords: 'proxmox pve migrate import vm lxc',
     },
     {
       id: 'nav-firewall',
@@ -239,7 +247,7 @@
               id: `action-stop-${v.id}`,
               category: 'actions',
               label: () => `${t('common.stop')}: ${v.name}`,
-              action: () => api.shutdownVM(v.id).catch(() => {}),
+              action: () => api.shutdownVM(v.id, v.node).catch(() => {}),
               icon: 'stop',
               keywords: `stop shutdown ${v.name}`,
             });
@@ -248,7 +256,7 @@
               id: `action-start-${v.id}`,
               category: 'actions',
               label: () => `${t('common.start')}: ${v.name}`,
-              action: () => api.startVM(v.id).catch(() => {}),
+              action: () => api.startVM(v.id, v.node).catch(() => {}),
               icon: 'play',
               keywords: `start boot ${v.name}`,
             });
@@ -295,6 +303,7 @@
   });
 
   function runCommand(cmd) {
+    commandRan = true;
     if (cmd.action) {
       cmd.action();
     } else if (cmd.path) {
@@ -302,6 +311,29 @@
     }
     open = false;
   }
+
+  // Focus handling of this custom overlay: remember what had focus when it
+  // opened and give it back on close (Esc, click outside or a command).
+  let returnFocusEl = null;
+  let wasOpen = false;
+  let commandRan = false;
+
+  $effect(() => {
+    if (open && !wasOpen) {
+      wasOpen = true;
+      returnFocusEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    } else if (!open && wasOpen) {
+      wasOpen = false;
+      const el = returnFocusEl;
+      returnFocusEl = null;
+      const skip = commandRan;
+      commandRan = false;
+      // A command navigates or opens its own dialog: that target owns focus.
+      queueMicrotask(() => {
+        if (!skip && el?.isConnected) el.focus();
+      });
+    }
+  });
 
   $effect(() => {
     if (open) {
@@ -389,14 +421,13 @@
     class="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-start justify-center pt-[12vh] cursor-default"
     role="presentation"
     onclick={() => (open = false)}
-    transition:fade={{ duration: 120 }}
   >
     <div
       role="dialog"
+      aria-modal="true"
       aria-label={t('layout.openPalette')}
       tabindex="-1"
       class="bg-popover text-popover-foreground border border-border rounded-xl shadow-2xl w-full max-w-xl mx-4 overflow-hidden"
-      transition:scaleTransition={{ start: 0.97, duration: 150 }}
       onclick={(e) => e.stopPropagation()}
       onkeydown={(e) => {
         // Handle the palette keys here: stopping propagation (so page-level
@@ -436,7 +467,7 @@
             onmouseenter={() => (selectedIndex = i)}
             class="w-full flex items-center gap-3 px-3 py-2 rounded-lg text-sm text-left transition-colors {i ===
             selectedIndex
-              ? 'bg-accent text-accent-foreground shadow-sm'
+              ? 'bg-primary-strong text-primary-foreground shadow-sm'
               : 'text-foreground hover:bg-muted/60'}"
           >
             <div

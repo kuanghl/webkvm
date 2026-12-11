@@ -2,8 +2,8 @@ package api
 
 import (
 	"errors"
-	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
 
 	"github.com/go-chi/chi/v5"
@@ -20,12 +20,38 @@ type SnapshotWithVM struct {
 	VMName string `json:"vm_name"`
 }
 
+// Serialize policy edits and snapshot replacement with restore's check
+// and mutation. The deployment lock table is shared with node handlers;
+// use a separate key space from VM names.
+func (h *Handler) lockSnapshotPolicy(id string) (func(), error) {
+	if backend, ok := h.compute.(interface {
+		CanonicalDomainID(string) (string, error)
+	}); ok {
+		canonical, err := backend.CanonicalDomainID(id)
+		if err != nil {
+			return nil, err
+		}
+		id = canonical
+	}
+	return h.acquireDeployLock("\x00snapshot-policy:" + id), nil
+}
+
 func (h *Handler) ListSnapshots(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
-	snaps, err := h.compute.ListSnapshots(id)
+	op, release, err := h.operatorFor(r.URL.Query().Get("node"))
+	if err != nil {
+		jsonErr(w, http.StatusNotFound, err.Error())
+		return
+	}
+	defer release()
+	snaps, err := op.ListSnapshots(id)
 	if err != nil {
 		if errors.Is(err, compute.ErrNotImplemented) {
 			jsonResp(w, http.StatusOK, []models.Snapshot{})
+			return
+		}
+		if isNotFoundError(err) {
+			jsonErr(w, http.StatusNotFound, err.Error())
 			return
 		}
 		jsonErr(w, http.StatusInternalServerError, err.Error())
@@ -106,6 +132,11 @@ func (h *Handler) CreateSnapshot(w http.ResponseWriter, r *http.Request) {
 	// as a background job so the request returns immediately (202) and
 	// the client polls /api/jobs/{id}.
 	job := submitJob(jobOwner(r), "snapshot:"+req.Name, func() (any, error) {
+		unlock, err := h.lockSnapshotPolicy(id)
+		if err != nil {
+			return nil, err
+		}
+		defer unlock()
 		snap, err := h.compute.CreateSnapshot(id, req)
 		if err != nil {
 			return nil, err
@@ -126,8 +157,27 @@ func (h *Handler) DeleteSnapshot(w http.ResponseWriter, r *http.Request) {
 	}
 	id := chi.URLParam(r, "id")
 	sid := chi.URLParam(r, "sid")
+	unlock, err := h.lockSnapshotPolicy(id)
+	if err != nil {
+		h.vmActionErr(w, err, nil)
+		return
+	}
+	defer unlock()
 	allocated, err := h.compute.DeleteSnapshot(id, sid)
 	if err != nil {
+		if errors.Is(err, compute.ErrSnapshotHasChildren) {
+			jsonErr(w, http.StatusConflict, "this snapshot has newer snapshots; delete the newest ones first")
+			return
+		}
+		if errors.Is(err, compute.ErrInvalidInput) {
+			jsonErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		low := strings.ToLower(err.Error())
+		if strings.Contains(low, "block-commit") || strings.Contains(low, "permission denied") {
+			jsonErr(w, http.StatusConflict, "cannot delete this snapshot: "+err.Error())
+			return
+		}
 		h.vmActionErr(w, err, nil)
 		return
 	}
@@ -145,22 +195,25 @@ func (h *Handler) RevertSnapshot(w http.ResponseWriter, r *http.Request) {
 	}
 	id := chi.URLParam(r, "id")
 	sid := chi.URLParam(r, "sid")
-	// A revert restores the snapshot's domain XML, <metadata> included,
-	// so it would also roll back the admin-only Shared flag (re-sharing
-	// a template an admin since unshared). Keep the current value. An
-	// unreadable meta fails safe to "not shared".
-	prevShared := false
-	if m, merr := h.compute.GetVMMeta(id); merr == nil {
-		prevShared = m.Shared
-	}
-	if err := h.compute.RevertSnapshot(id, sid); err != nil {
+	unlock, err := h.lockSnapshotPolicy(id)
+	if err != nil {
 		h.vmActionErr(w, err, nil)
 		return
 	}
-	if m, merr := h.compute.GetVMMeta(id); merr != nil || m.Shared != prevShared {
-		if _, uerr := h.compute.UpdateVMMeta(id, models.VMMetaUpdate{Shared: &prevShared}); uerr != nil {
-			slog.Warn("snapshot_revert_shared_restore_failed", "id", id, "err", uerr)
+	defer unlock()
+	// The route checked access before acquiring the lock. Ownership or
+	// access labels may have changed while this request was waiting.
+	if err := h.requireVMAccess(r, id); err != nil {
+		jsonErr(w, http.StatusForbidden, err.Error())
+		return
+	}
+	if err := h.compute.RevertSnapshot(id, sid); err != nil {
+		if errors.Is(err, compute.ErrSnapshotAccessPolicy) {
+			jsonErr(w, http.StatusConflict, err.Error())
+			return
 		}
+		h.vmActionErr(w, err, nil)
+		return
 	}
 	h.audit.Log(auditFor(r, "vm.snapshot_revert", id, map[string]interface{}{"snap": sid}))
 	jsonResp(w, http.StatusOK, map[string]string{"status": "reverted"})

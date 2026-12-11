@@ -297,17 +297,22 @@
           kind: 'network',
           title: `Desvinculando interfaz: ${iface.name}`,
           pct: 30,
-          message: `Extrayendo de ${iface.master || 'bridge'}...`,
+          message: t('networks.isolatingIfaceProgress', { master: iface.master || 'bridge' }),
           status: 'running',
         });
         try {
           await api.configureHostInterface(iface.name, { isolate: true });
-          finishTask(taskId, 'success', `Interfaz ${iface.name} aislada correctamente`, 100);
+          finishTask(
+            taskId,
+            'success',
+            t('networks.isolateIfaceSuccess', { name: iface.name }),
+            100
+          );
           confirmState.open = false;
           toast.success(t('networks.isolateIfaceSuccess', { name: iface.name }));
           await Promise.all([load(), loadHostInterfaces()]);
         } catch (e) {
-          finishTask(taskId, 'error', e.message || 'Error al aislar interfaz', 30);
+          finishTask(taskId, 'error', e.message || t('networks.isolateIfaceError'), 30);
           toast.error(e.message, { duration: 0 });
         } finally {
           confirmState.loading = false;
@@ -350,9 +355,9 @@
     upsertTask({
       id: taskId,
       kind: 'network',
-      title: `Configurando enlace Bond: ${bondN} (${bondMode})`,
+      title: t('networks.bondCreatingTitle', { name: bondN, mode: bondMode }),
       pct: 30,
-      message: 'Aplicando configuración Netplan y esclavos...',
+      message: t('networks.bondCreatingMessage'),
       status: 'running',
     });
     try {
@@ -364,13 +369,13 @@
         ipv4: !bondBridge && bondIPv4.trim() ? bondIPv4.trim() : undefined,
         gateway: !bondBridge && bondGateway.trim() ? bondGateway.trim() : undefined,
       });
-      finishTask(taskId, 'success', `Enlace Bond ${bondN} creado con éxito`, 100);
+      finishTask(taskId, 'success', t('networks.bondCreatedSuccess', { name: bondN }), 100);
       toast.success(t('networks.bondCreatedSuccess', { name: bondName }));
       showBondModal = false;
       bondSlaves = [];
       await Promise.all([load(), loadHostInterfaces()]);
     } catch (e) {
-      finishTask(taskId, 'error', e.message || 'Error al crear enlace Bond', 30);
+      finishTask(taskId, 'error', e.message || t('networks.bondCreateError'), 30);
       toast.error(e.message, { duration: 0 });
     } finally {
       savingBond = false;
@@ -383,18 +388,18 @@
     upsertTask({
       id: taskId,
       kind: 'network',
-      title: `Eliminando enlace Bond: ${name}`,
+      title: t('networks.bondDeletingTitle', { name }),
       pct: 30,
-      message: 'Liberando interfaces y actualizando Netplan...',
+      message: t('networks.bondDeletingMessage'),
       status: 'running',
     });
     try {
       await api.deleteHostBond(name);
-      finishTask(taskId, 'success', `Enlace Bond ${name} eliminado con éxito`, 100);
+      finishTask(taskId, 'success', t('networks.bondDeletedSuccess', { name }), 100);
       toast.success(t('networks.bondDeletedSuccess', { name }));
       await Promise.all([load(), loadHostInterfaces()]);
     } catch (e) {
-      finishTask(taskId, 'error', e.message || 'Error al eliminar enlace Bond', 30);
+      finishTask(taskId, 'error', e.message || t('networks.bondDeleteError'), 30);
       toast.error(e.message, { duration: 0 });
     }
   }
@@ -406,9 +411,12 @@
     upsertTask({
       id: taskId,
       kind: 'network',
-      title: `Asociando ${attachingIface.name} a ${targetBridge}`,
+      title: t('networks.attachProgressTitle', {
+        name: attachingIface.name,
+        bridge: targetBridge,
+      }),
       pct: 30,
-      message: 'Vinculando interfaz al puente...',
+      message: t('networks.attachProgressMessage'),
       status: 'running',
     });
     try {
@@ -420,7 +428,7 @@
       attachingIface = null;
       await Promise.all([load(), loadHostInterfaces()]);
     } catch (e) {
-      finishTask(taskId, 'error', e.message || 'Error al asociar a puente', 30);
+      finishTask(taskId, 'error', e.message || t('networks.attachError'), 30);
       toast.error(e.message, { duration: 0 });
     } finally {
       savingAttach = false;
@@ -556,15 +564,15 @@
     upsertTask({
       id: taskId,
       kind: 'network',
-      title: `Creando red virtual: ${name.trim()}`,
+      title: t('networks.creatingNetworkTitle', { name: name.trim() }),
       pct: 30,
-      message: 'Definiendo puente, DHCP y reglas de aislamiento...',
+      message: t('networks.creatingNetworkMessage'),
       status: 'running',
     });
     try {
       const created = await api.createNetwork(payload);
       const label = (created && created.name) || name;
-      finishTask(taskId, 'success', `Red virtual ${label} creada con éxito`, 100);
+      finishTask(taskId, 'success', t('networks.networkCreated', { label }), 100);
       toast.success(t('networks.networkCreated', { label }), { duration: 6000 });
       resetForm();
       await load();
@@ -572,7 +580,7 @@
         .getElementById('networks-table-anchor')
         ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     } catch (e) {
-      finishTask(taskId, 'error', e.message || 'Error al crear red virtual', 30);
+      finishTask(taskId, 'error', e.message || t('networks.networkCreateError'), 30);
       console.error('[Networks] create failed', { payload, error: e });
       error = e.message;
       toast.error(e.message, { duration: 0 });
@@ -767,7 +775,7 @@
                 <option value={iface.name}
                   >{iface.name}
                   {iface.type !== 'other' ? `(${iface.type})` : ''}
-                  {iface.master ? `[en ${iface.master}]` : ''} — {iface.state}</option
+                  {iface.master ? `[${t('networks.inMaster', { master: iface.master })}]` : ''} — {iface.state}</option
                 >
               {/each}
             </select>
@@ -795,7 +803,7 @@
                 <Input
                   id="net-direct-cidr"
                   bind:value={cidr}
-                  placeholder="192.168.1.50/24"
+                  placeholder="192.168.50.50/24"
                   class="tnum"
                 />
                 <p class="text-xs text-muted-foreground mt-1">{t('networks.directCidrHelp')}</p>
@@ -1321,7 +1329,7 @@
             <div class="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs pt-1">
               <div>
                 <span class="text-muted-foreground font-medium block mb-1"
-                  >Interfaces Físicas / Enlaces:</span
+                  >{t('networks.physicalInterfacesTitle')}</span
                 >
                 {#if boundPhysical.length > 0}
                   <div class="space-y-1">
@@ -1339,13 +1347,14 @@
                   </div>
                 {:else}
                   <span class="text-muted-foreground/70 italic text-[11px]"
-                    >Puente virtual interno (sin tarjeta física asignada)</span
+                    >{t('networks.internalBridgeNoPhysical')}</span
                   >
                 {/if}
               </div>
 
               <div>
-                <span class="text-muted-foreground font-medium block mb-1">Propiedades de Red:</span
+                <span class="text-muted-foreground font-medium block mb-1"
+                  >{t('networks.propertiesTitle')}</span
                 >
                 <div class="space-y-1 font-mono text-[11px] text-muted-foreground">
                   {#if net.gateway}
@@ -1355,7 +1364,7 @@
                     DHCP: <span class="text-foreground"
                       >{net.dhcp
                         ? `${net.dhcp_start || ''} — ${net.dhcp_end || ''}`
-                        : 'Desactivado'}</span
+                        : t('common.disabled')}</span
                     >
                   </div>
                 </div>
@@ -1384,18 +1393,21 @@
             </p>
           </div>
         </div>
-        <div class="flex items-center gap-2">
+        <div class="flex flex-wrap items-center gap-2">
           {#if auth.isAdmin()}
             <Button
               size="xs"
               variant="outline"
+              class="h-auto max-w-full py-1"
               onclick={() => {
                 bondSlaves = [];
                 showBondModal = true;
               }}
             >
-              <Icon name="plus" size={12} class="mr-1" />
-              {t('networks.createBondTitle')}
+              <Icon name="plus" size={12} class="mr-1 shrink-0" />
+              <span class="min-w-0 whitespace-normal text-left"
+                >{t('networks.createBondTitle')}</span
+              >
             </Button>
           {/if}
           <span class="text-xs font-mono px-2 py-0.5 rounded-full bg-muted text-muted-foreground">
@@ -1408,7 +1420,7 @@
       <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 pt-1">
         {#each hostInterfaces as iface (iface.name)}
           <div
-            class="p-4 rounded-xl border border-border/80 bg-background/50 hover:border-border transition-all flex flex-col justify-between space-y-3"
+            class="p-4 rounded-xl border border-border/80 bg-background/50 hover:border-border transition flex flex-col justify-between space-y-3"
           >
             <div>
               <div class="flex items-center justify-between gap-2 mb-2">
@@ -1418,8 +1430,9 @@
                       ? 'bg-success'
                       : 'bg-muted-foreground/40'}"
                   ></span>
-                  <span class="font-mono font-semibold text-sm text-foreground truncate"
-                    >{iface.name}</span
+                  <span
+                    class="font-mono font-semibold text-sm text-foreground truncate"
+                    title={iface.name}>{iface.name}</span
                   >
                 </div>
                 <div class="flex items-center gap-1.5 shrink-0">
@@ -1446,6 +1459,13 @@
               </div>
 
               <div class="space-y-1.5 text-xs text-muted-foreground">
+                <div>
+                  {iface.state === 'up'
+                    ? t('networks.linkStateUp')
+                    : iface.state === 'down'
+                      ? t('networks.linkStateDown')
+                      : t('networks.linkStateOther', { state: iface.state })}
+                </div>
                 <div class="flex items-center justify-between">
                   <span>MAC:</span>
                   <span class="font-mono text-foreground text-[11px]">{iface.mac || '—'}</span>
@@ -1502,7 +1522,11 @@
                       size={12}
                       class={iface.state === 'up' ? 'text-warning' : 'text-success'}
                     />
-                    <span class="ml-1">{iface.state === 'up' ? 'Down' : 'Up'}</span>
+                    <span class="ml-1">
+                      {iface.state === 'up'
+                        ? t('networks.toggleStateDown')
+                        : t('networks.toggleStateUp')}
+                    </span>
                   </Button>
 
                   <Button
@@ -1519,7 +1543,7 @@
               {/if}
 
               {#if iface.type === 'bond' && auth.isAdmin()}
-                <div class="flex items-center gap-1.5 ml-auto">
+                <div class="flex flex-wrap items-center gap-1.5 ml-auto">
                   {#if iface.master}
                     <span class="text-[11px] text-muted-foreground flex items-center gap-1">
                       <Icon name="check" size={12} class="text-success" />
@@ -1530,15 +1554,17 @@
                     size="xs"
                     variant="outline"
                     onclick={() => deleteBond(iface.name)}
-                    class="text-[11px] h-7 px-2 text-destructive hover:bg-destructive/10"
+                    class="text-[11px] h-auto py-1 px-2 max-w-full text-destructive hover:bg-destructive/10"
                     title={t('networks.deleteBond')}
                   >
-                    <Icon name="trash" size={12} class="mr-1" />
-                    {t('networks.deleteBond')}
+                    <Icon name="trash" size={12} class="mr-1 shrink-0" />
+                    <span class="min-w-0 whitespace-normal text-left"
+                      >{t('networks.deleteBond')}</span
+                    >
                   </Button>
                 </div>
               {:else if iface.master}
-                <div class="flex items-center gap-1 ml-auto">
+                <div class="flex flex-wrap items-center gap-1 ml-auto">
                   <span class="text-[11px] text-muted-foreground flex items-center gap-1">
                     <Icon name="check" size={12} class="text-success" />
                     {iface.master}
@@ -1557,7 +1583,7 @@
                   {/if}
                 </div>
               {:else if auth.isAdmin()}
-                <div class="flex items-center gap-1.5 ml-auto">
+                <div class="flex flex-wrap items-center gap-1.5 ml-auto">
                   <Button
                     size="xs"
                     variant="outline"
@@ -1653,11 +1679,11 @@
             <Input
               id="iface-ip-input"
               bind:value={ifaceIPv4}
-              placeholder="192.168.1.100/24 (o vacío para limpiar)"
+              placeholder={t('networks.ipInputPlaceholder')}
               class="tnum font-mono"
             />
             <p class="text-xs text-muted-foreground mt-1">
-              Introduce una dirección CIDR o déjalo vacío para limpiar IPs en esta tarjeta.
+              {t('networks.ipInputHelper')}
             </p>
           </div>
 
@@ -1668,7 +1694,7 @@
             <Input
               id="iface-gw-input"
               bind:value={ifaceGateway}
-              placeholder="192.168.1.1 (opcional)"
+              placeholder={`192.168.1.1 (${t('common.optional')})`}
               class="tnum font-mono"
             />
           </div>
@@ -1800,7 +1826,7 @@
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label for="bond-ip-input" class="block font-medium mb-1">
-                  {t('networks.ipSubnet')} (Opcional)
+                  {t('networks.ipSubnet')} ({t('common.optional')})
                 </label>
                 <Input
                   id="bond-ip-input"
@@ -1811,7 +1837,7 @@
               </div>
               <div>
                 <label for="bond-gw-input" class="block font-medium mb-1">
-                  {t('networks.gateway')} (Opcional)
+                  {t('networks.gateway')} ({t('common.optional')})
                 </label>
                 <Input
                   id="bond-gw-input"
@@ -1871,21 +1897,17 @@
               {/each}
             </select>
             <p class="text-xs text-muted-foreground mt-1.5">
-              La interfaz física se incorporará como puerto esclavo del puente seleccionado (ej. {targetBridge}).
+              {t('networks.attachBridgeHelper', { bridge: targetBridge })}
             </p>
             <div
               class="mt-2.5 p-2.5 rounded border border-amber-500/30 bg-amber-500/10 text-amber-500 text-xs space-y-1"
             >
               <span class="font-semibold flex items-center gap-1.5">
                 <Icon name="warning" size={13} />
-                <span>Advertencia de Bucles / STP:</span>
+                <span>{t('networks.stpWarningTitle')}</span>
               </span>
               <p>
-                Si ambas tarjetas van conectadas al mismo switch o router, se activará Spanning Tree
-                (STP) para evitar bucles. Para balanceo de carga real o tolerancia a fallos
-                (failover), la opción recomendada es utilizar <strong
-                  >"Crear Enlace Agregado / Bond"</strong
-                > y asociarlo al puente.
+                {t('networks.stpWarningDesc')}
               </p>
             </div>
           </div>
@@ -1919,7 +1941,7 @@
       <Icon name="network" size={16} />
     </div>
     <div class="min-w-0">
-      <div class="font-medium truncate flex items-center gap-2">
+      <div class="font-medium truncate flex items-center gap-2" title={row.name}>
         {row.name}
         {#if row.protected}
           <span class="shrink-0" title={t('networks.managedTooltip')}>

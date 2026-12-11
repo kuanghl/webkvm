@@ -28,7 +28,7 @@ The UI is a single-page app with a sidebar:
 | **Networking** | NAT/bridge networks, host bridges, firewall. |
 | **Backup** | Targets, schedules, jobs, archives and restore. |
 | **Users** | Accounts, roles, groups, API tokens. |
-| **Status** | Backend, libvirt, host status and logs. |
+| **Status** | Backend, libvirt, host status, update management, and logs. |
 | **Settings** | Server configuration (port, TLS, CORS, etc.). |
 
 ## 3. Virtual machines
@@ -224,7 +224,7 @@ Rules apply atomically with safeguards that prevent locking yourself out of SSH.
 
 ## 6. Backups
 
-1. Create a backup **target** (local folder or NFS/SMB/SFTP mount).
+1. Create a backup **target** (local folder, NFS/SMB mount, SFTP, S3 or Proxmox Backup Server).
 2. Create a **schedule** (cron expression) or run one manually.
 3. The runner produces one archive per VM (`vm-<name>.tar.zst`) plus a config
    archive (`config.tar.zst`), optional SHA-256 verification and automatic
@@ -234,6 +234,29 @@ Rules apply atomically with safeguards that prevent locking yourself out of SSH.
 5. Secrets (webhooks, SMTP, SFTP, CIFS) are never included in config backups.
 
 Progress shows live in the notification center and under **Backup → Jobs**.
+### Proxmox Backup Server as a target
+
+A `pbs` target uploads each run to a Proxmox Backup Server repository instead of
+writing local archives:
+
+1. Install `proxmox-backup-client` on the WebKVM host (Proxmox's `pbs` repo).
+2. On the PBS side create a datastore and a user with the `DatastoreAdmin` role.
+3. In **Backup → Targets** choose *Proxmox Backup Server* and fill in:
+   - **Repository**: `user@realm@host:datastore` (for example
+     `webkvm@pbs@192.0.2.10:wk-test`).
+   - **Fingerprint**: the datastore's SHA-256 fingerprint (PBS dashboard →
+     *Show Fingerprint*). The connection is pinned to it.
+   - **Password** (or an API token plus its `auth_id`) and an optional
+     **Backup ID** (default `webkvm`).
+4. Use **Test** before saving: it runs `snapshot list` against the repository.
+
+Each run becomes one PBS snapshot tagged with `webkvm-run=<run>`, so WebKVM can
+list it, restore it (extract) or re-import it as a new instance
+(*restore as VM*). Retention deletes individual snapshots with
+`snapshot forget`; it never prunes a whole group, so other clients sharing the
+datastore are untouched. Incremental mode is rejected and verification is a PBS
+server job (`Verify` returns 400).
+
 
 ## 7. Alerts and notifications
 
@@ -287,6 +310,24 @@ Pick username/password (required for cloud-init images), target network and VM
 name; deployment runs as a background job with live progress.
 
 ## 11. Logs and troubleshooting
+
+### In-app updates (admin only)
+
+Administrators can update WebKVM directly from the web interface:
+
+1. Open the **Status** tab (`/#/status`).
+2. When an update is available, click **Update**.
+3. **Requirement**: The backend requires `WEBKVM_ALLOW_UPDATE=1` in the service environment (configured by default in native systemd installs).
+4. **Execution**: The updater runs detached in the background and writes logs to `/var/log/webkvm/update.log`.
+5. **Mode**:
+   - **`release` mode**: Automatically chosen when not running from a git checkout. Downloads `webkvm-<version>-linux_amd64` from GitHub Releases and verifies `SHA256SUMS` before installing.
+   - **`source` mode**: Automatically chosen when running from a git checkout (`git pull --ff-only` + rebuild, requiring Go and Node.js on the host).
+6. **Rollback**: The current binary is backed up to `/usr/local/bin/webkvm.previous`. A 30-second health check tests `/api/health`; if the check fails, the updater automatically rolls back to `webkvm.previous`.
+7. **Verification**: Verify the active version with `webkvm version` and `curl -sk https://localhost:8080/api/health`.
+
+> [!WARNING]
+> - **Docker installs**: Do NOT use the in-app update button inside Docker. Pull the updated container image instead (see [DOCKER.md](DOCKER.md)).
+> - **HA clusters**: The button only updates the node serving the panel and restarts its local service; do NOT use it for cluster-wide updates. Coordinate node updates through Pacemaker (see [HA-CLUSTER.md](runbooks/HA-CLUSTER.md)).
 
 ```bash
 systemctl status webkvm           # service status

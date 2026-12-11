@@ -208,6 +208,9 @@
             bind:value={poolPath}
             placeholder={t('storage.incusPathPlaceholder')}
           />
+          {#if poolKind === 'dir'}
+            <LocalFolderBrowser onSelect={(p) => (poolPath = p)} />
+          {/if}
           <p class="text-[11px] text-muted-foreground mt-1">
             {t('storage.incusPathHint', { kind: poolKind })}
           </p>
@@ -295,7 +298,7 @@
               <Input
                 id="create-iscsi-host"
                 bind:value={poolSourceHost}
-                placeholder="192.168.1.50"
+                placeholder="192.168.50.50"
               />
             </div>
             <div>
@@ -374,7 +377,7 @@
               <Input
                 id="create-source-host"
                 bind:value={poolSourceHost}
-                placeholder="192.168.1.50"
+                placeholder="192.168.50.50"
               />
             </div>
           </div>
@@ -417,7 +420,7 @@
               </div>
               <div>
                 <label for="create-cifs-pass" class="block text-xs font-semibold mb-1"
-                  >Contraseña</label
+                  >{t('common.password')}</label
                 >
                 <Input
                   id="create-cifs-pass"

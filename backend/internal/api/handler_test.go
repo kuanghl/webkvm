@@ -1,20 +1,53 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"webkvm/internal/config"
+	"webkvm/internal/ha"
+	"webkvm/internal/sysutil"
 
 	"go.uber.org/goleak"
 )
 
 func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "webkvm-api-test-pve-*")
+	if err != nil {
+		panic(err)
+	}
+	defer os.RemoveAll(dir)
+	mounts := filepath.Join(dir, "proc-mounts")
+	_ = os.WriteFile(mounts, []byte("sysfs /sys sysfs rw 0 0\n"), 0o600)
+	inactiveRunner := &sysutil.MockCommandRunner{Handler: func(_ context.Context, name string, args ...string) ([]byte, error) {
+		if name == "systemctl" {
+			return []byte("inactive\n"), errors.New("exit 3")
+		}
+		return nil, nil
+	}}
+	pveEnvTweak = func(e ha.PVEEnv) ha.PVEEnv {
+		e.ProcMounts = mounts
+		e.PVEMountPoint = "/etc/pve"
+		e.PVECorosync = filepath.Join(dir, "etc", "pve", "corosync.conf")
+		e.CorosyncConf = filepath.Join(dir, "etc", "corosync", "corosync.conf")
+		e.LookPath = func(string) (string, error) { return "", exec.ErrNotFound }
+		e.Runner = inactiveRunner
+		return e
+	}
+	clusterServicesRunnerTweak = func(r sysutil.CommandRunner) sysutil.CommandRunner {
+		if _, isOS := r.(*sysutil.OSCommandRunner); isOS || r == nil {
+			return inactiveRunner
+		}
+		return r
+	}
 	goleak.VerifyTestMain(m, goleak.IgnoreCurrent())
 }
 
@@ -69,6 +102,9 @@ func TestHealth_NilLibvirtReturns503(t *testing.T) {
 	}
 	if _, ok := body["uptime"]; !ok {
 		t.Errorf("uptime missing: %v", body)
+	}
+	if _, ok := body["host_uptime_sec"]; !ok {
+		t.Errorf("health body has no host_uptime_sec: %v", body)
 	}
 	if up, ok := body["uptime"].(float64); !ok || up < 30 {
 		t.Errorf("uptime = %v, want >= 30", body["uptime"])
@@ -147,6 +183,22 @@ func TestHealth_RegularFileAsDataDir(t *testing.T) {
 	}
 	if _, ok := body["disk_free"]; !ok {
 		t.Errorf("disk_free missing on regular-file path: %v", body)
+	}
+}
+
+func TestJSONErrCodeIncludesStableCodeAndMessage(t *testing.T) {
+	rr := httptest.NewRecorder()
+	jsonErrCode(rr, http.StatusUnauthorized, "invalid_password", "incorrect password")
+
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want %d", rr.Code, http.StatusUnauthorized)
+	}
+	var body map[string]string
+	if err := json.Unmarshal(rr.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if body["code"] != "invalid_password" || body["error"] != "incorrect password" {
+		t.Fatalf("error response = %#v, want stable code and compatible message", body)
 	}
 }
 

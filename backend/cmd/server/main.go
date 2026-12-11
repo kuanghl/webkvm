@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"sort"
 	"strings"
 	"syscall"
@@ -24,6 +26,9 @@ import (
 	"webkvm/internal/configstore"
 	"webkvm/internal/events"
 	"webkvm/internal/firewall"
+	"webkvm/internal/ha"
+	"webkvm/internal/hostsched"
+	"webkvm/internal/incusremote"
 	"webkvm/internal/libvirt"
 	"webkvm/internal/libvirtbackup"
 	"webkvm/internal/logging"
@@ -33,16 +38,18 @@ import (
 	"webkvm/internal/netstore"
 	"webkvm/internal/nodes"
 	"webkvm/internal/notify"
+	"webkvm/internal/oidc"
 	"webkvm/internal/smart"
 	"webkvm/internal/tokens"
 	"webkvm/internal/user"
 	"webkvm/internal/vmsched"
+	"webkvm/internal/webpush"
 	"webkvm/internal/zvol"
 )
 
 // Set by -ldflags at build time. Defaults are used for `go run`.
 var (
-	Version   = "0.1.12"
+	Version   = "0.1.19"
 	BuildTime = "unknown"
 	Commit    = ""
 )
@@ -126,6 +133,11 @@ func main() {
 		logger.Error("config_load_failed", "err", err)
 		os.Exit(1)
 	}
+	if cfg.DisableAppArmor && libvirt.AppArmorActive() {
+		logger.Warn("apparmor_disabled_for_webkvm_domains",
+			"reason", "libvirt marks external snapshot backing files read-only under AppArmor",
+			"reenable_with", "WEBKVM_DISABLE_APPARMOR=0")
+	}
 	// Build-time -ldflags Version takes precedence; only fall back to the
 	// env var if the binary was built without one.
 	if Version != "dev" {
@@ -198,12 +210,20 @@ func main() {
 	}
 	logger.Info("configstore_loaded", "path", settingsStore.Path(), "pending_restart", settingsStore.PendingRestart())
 
-	// Honor the persisted server.bind_addr / server.port from the
-	// store. Env-var wins on first boot (we never overwrite a value
-	// the operator explicitly set in the systemd unit file), but on
-	// a subsequent restart the operator's UI change sticks — which
-	// is the whole point of Settings being more than
-	// a vanity screen.
+	// SEG-2: the audit log, request log and jail must resolve the client IP
+	// exactly like the rate limiters (live settings, not env vars). Without
+	// this, a proxied request is attributed to NPM's IP and never banned.
+	logging.SetClientIPResolver(func(r *http.Request) (net.IP, bool) {
+		return auth.ResolveClientIP(r, settingsStore)
+	})
+
+	// Apply server.bind_addr / server.port from the settings store. NOTE:
+	// the store always answers (its schema defaults are 0.0.0.0 and 8080),
+	// so these values WIN over the BIND_ADDR and PORT environment variables,
+	// even on the very first start; the env vars only matter when the store
+	// returns nothing. Change the address/port in Settings (or config.json),
+	// not in the unit file. The override is logged below; see docs/DOCKER.md
+	// ("Environment variables") and docs/runbooks/HA-CLUSTER.md (Section 10).
 	bindAddr := cfg.BindAddr
 	if v := settingsStore.GetString("server.bind_addr"); v != "" {
 		bindAddr = v
@@ -240,10 +260,19 @@ func main() {
 	// so the installer (or the Settings page) can persist it and the
 	// backend picks it up on the next restart.
 	tlsConfig, tlsMode := configureTLS(settingsStore, cfg.DataDir, logger)
-	if tlsConfig == nil && !isLoopbackBind(cfg.BindAddr) {
-		logger.Warn("insecure_listener",
-			"bind_addr", cfg.BindAddr,
-			"msg", "listening on a non-loopback address without TLS: passwords and session cookies travel in clear text; enable server.tls_cert/tls_key or put a TLS reverse proxy in front")
+	if tlsConfig == nil {
+		allowInsecure := os.Getenv("WEBKVM_ALLOW_INSECURE_HTTP") == "1"
+		if effective := effectiveBindAddr(cfg.BindAddr, false, allowInsecure); effective != cfg.BindAddr {
+			logger.Error("insecure_listener_refused",
+				"bind_addr", cfg.BindAddr,
+				"fallback", effective,
+				"msg", "refusing a plaintext listener on a non-loopback address; set WEBKVM_ALLOW_INSECURE_HTTP=1 to override in a lab")
+			cfg.BindAddr = effective
+		} else if !isLoopbackBind(cfg.BindAddr) {
+			logger.Warn("insecure_listener",
+				"bind_addr", cfg.BindAddr,
+				"msg", "listening on a non-loopback address without TLS: passwords and session cookies travel in clear text; enable server.tls_cert/tls_key or put a TLS reverse proxy in front")
+		}
 	}
 
 	// Also re-apply the log level from the store so the operator's
@@ -338,11 +367,11 @@ func main() {
 	// Cookie security: without TLS the Secure flag makes browsers drop the
 	// session cookie on plain HTTP and logins bounce straight back to the
 	// login page (GitHub issue #5) — see cookiesSecure.
-	effectiveSecureCookies := cookiesSecure(cfg.SecureCookies, tlsMode, os.Getenv("WEBKVM_COOKIE_SECURE") != "")
+	effectiveSecureCookies := cookiesSecure(cfg.SecureCookies, tlsMode, cfg.SecureCookiesSet)
 	if !effectiveSecureCookies && cfg.SecureCookies {
 		logger.Info("plain_http_cookies",
 			"secure", false,
-			"msg", "TLS is off; cookies written without the Secure flag so LAN HTTP login works (set WEBKVM_COOKIE_SECURE=true to force it back)")
+			"msg", "Backend TLS is off; cookies omit the Secure flag for direct HTTP login. Set WEBKVM_COOKIE_SECURE=true if a proxy serves WebKVM over HTTPS.")
 	}
 	authMgr.SetSecureCookies(effectiveSecureCookies)
 
@@ -352,6 +381,11 @@ func main() {
 	globalRateLimiter := auth.NewGlobalRateLimiter(settingsStore)
 	defer globalRateLimiter.Close()
 	loginLimiter := auth.NewLoginRateLimiterWithSettings(settingsStore)
+	// F-B: login counters live on the shared DRBD volume (DATADIR) so a
+	// control-plane failover does not hand an attacker a clean slate.
+	if err := loginLimiter.EnablePersistence(filepath.Join(cfg.DataDir, "ratelimit.json")); err != nil {
+		logger.Warn("ratelimit_persistence_load_failed", "err", err)
+	}
 
 	// Created before the tokens store because the API-token validator
 	// below reads the owner's live role and session epoch from it.
@@ -360,6 +394,17 @@ func main() {
 		logger.Error("user_store_init_failed", "err", err)
 		os.Exit(1)
 	}
+	if userStore == nil {
+		logger.Error("user_store_nil")
+		os.Exit(1)
+	}
+	authMgr.SetRoleLookup(func(username string) (string, error) {
+		u, err := userStore.Get(username)
+		if err != nil {
+			return "", err
+		}
+		return u.Role, nil
+	})
 
 	// API tokens: long-lived Bearer tokens for scripting. The store
 	// is consulted by the auth middleware as a fallback after JWT
@@ -375,16 +420,15 @@ func main() {
 		if err != nil {
 			return "", "", 0, err
 		}
-		// The role is read live from the user store, not from the token:
-		// a token minted while its owner was an admin must not keep admin
-		// powers after a demotion. Falling back to the stored role keeps
-		// tokens working if the account lookup fails for an unrelated
-		// reason (SessionEnforcer rejects a truly missing account anyway).
-		role := t.Role
-		if u, uErr := userStore.Get(t.Username); uErr == nil {
-			role = u.Role
+		// The live role from the user store is mandatory: a token minted
+		// while its owner was an admin must not keep admin powers after a
+		// demotion, and lookup failures must fail closed rather than falling
+		// back to the stored role.
+		u, uErr := userStore.Get(t.Username)
+		if uErr != nil {
+			return "", "", 0, uErr
 		}
-		return t.Username, role, t.SessionEpoch, nil
+		return t.Username, u.Role, t.SessionEpoch, nil
 	})
 	// Sweep expired tokens every hour. Best-effort.
 	go func() {
@@ -430,7 +474,16 @@ func main() {
 	}
 	logger.Info("nodes_loaded", "path", nodesReg.Path(), "count", len(nodesReg.List()))
 
-	serverBootTime := time.Now()
+	// Managed cluster SSH key + pooled connections to remote libvirt nodes.
+	// The URI-based federation wrappers (HostResources, ListRemoteDomains...)
+	// use this pool once registered.
+	sshKeyStore := nodes.SharedSSHKeyStore(cfg.DataDir)
+	libvirtPool := libvirt.NewPool(api.ClusterSSHConnURI(sshKeyStore, func() nodes.Transport {
+		return nodes.ParseTransport(settingsStore.GetString("cluster.libvirt_transport"))
+	}))
+	libvirt.SetDefaultPool(libvirtPool)
+	defer libvirtPool.Close()
+
 	nodesReg.SetLocalProber(func() (string, string, int64, int64, int64, string, error) {
 		status := "online"
 		lvStatus := "ok"
@@ -444,8 +497,35 @@ func main() {
 			free = int64(stat.Bavail) * int64(stat.Bsize)
 			total = int64(stat.Blocks) * int64(stat.Bsize)
 		}
-		uptime := int64(time.Since(serverBootTime).Seconds())
+		uptime := nodes.HostUptimeSec()
 		return status, cfg.Version, uptime, free, total, lvStatus, nil
+	})
+	nodesReg.SetRemoteProber(func(uri string) (int, int64, int64, error) {
+		cpus, free, total, err := libvirt.HostResources(uri)
+		// Typed error so the registry can tell "SSH access not set up"
+		// (no key, host key unpinned, key rejected) from a down host.
+		return cpus, free, total, libvirt.ClassifyNodeError(err)
+	})
+	// This host's CPUs/RAM come from a local read (never the SSH pool, and
+	// never the values a previous control-plane host persisted).
+	nodesReg.SetLocalCapacityReader(nodes.ReadLocalCapacity)
+	nodesReg.SetIncusProber(func(node nodes.Node) (string, error) {
+		credentials, err := nodesReg.IncusCredentials().Load(node.CredentialID)
+		if err != nil {
+			return "", err
+		}
+		probeCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		backend, err := incus.NewRemoteIncusBackend(probeCtx, node.URI, incusremote.Credentials{
+			ClientCertificate: credentials.ClientCertificate,
+			ClientKey:         credentials.ClientKey,
+			ServerCertificate: credentials.ServerCertificate,
+		}, node.Project)
+		if err != nil {
+			return "", err
+		}
+		defer backend.Close()
+		return backend.ServerInfo()
 	})
 	go nodesReg.StartHealthMonitor(eventCtx, 30*time.Second)
 
@@ -522,6 +602,9 @@ func main() {
 		libvirtbackup.DeleteCheckpoint,
 		logger,
 	)
+	backupRunner.SetGuestFSFreeze(func(id string, freeze bool) (int, error) {
+		return lv.FSFreeze(id, freeze)
+	})
 	go backupRunner.Start(eventCtx)
 	logger.Info("backupstore_loaded", "targets", len(backupStore.ListTargets()), "schedules", len(backupStore.ListSchedules()))
 	// V13-BCK-03: retention janitor — a dedicated 6h goroutine, decoupled
@@ -537,7 +620,7 @@ func main() {
 	// V13-C-03/04: metric history (bucketed time series -> JSONL files)
 	// and the alert state machine. The collector feeds both via its sink;
 	// the history store flushes completed buckets to disk every minute.
-	metricHist := metrics2.NewTimeSeriesStore(cfg.DataDir)
+	metricHist := metrics2.NewWorkloadTimeSeriesStore(cfg.DataDir)
 	if mErr := metricHist.Load(); mErr != nil {
 		logger.Warn("metrics_history_load_failed", "err", mErr)
 	}
@@ -694,7 +777,7 @@ func main() {
 		logger.Warn("alerts_load_failed", "err", aErr)
 	}
 	metrics.SetSink(func(vmID string, at time.Time, m models.VMMetrics) {
-		metricHist.Record(vmID, at, m)
+		metricHist.RecordWorkload("kvm", vmID, at, m)
 		alerter.Evaluate(vmID, at, m)
 	})
 
@@ -711,6 +794,9 @@ func main() {
 		ipResolver = lv.GetDomainIP
 	}
 	fwMgr := firewall.NewManager(fwStore, ipResolver, cfg.Port, logger)
+	// The reverse proxy lives in server.trusted_cidrs; merge it into the
+	// management networks so 22/8080 stay reachable through NPM.
+	fwMgr.SetManagementCIDRs(settingsStore.GetList("server.trusted_cidrs"))
 	// V13-C-01: host firewall store + Safe Apply. The confirmed host
 	// ruleset is loaded and applied at startup so it survives restarts
 	// and never drifts.
@@ -783,17 +869,34 @@ func main() {
 		incusSocket := cfg.IncusSocket
 		if incusBackend, lerr := incus.NewIncusBackend(incusSocket, incus.WithAllowedProfiles(func() []string {
 			return settingsStore.GetList("incus.allowed_profiles")
+		}), incus.WithInstanceAudit(func(event incus.InstanceAuditEvent) {
+			auditLogger.Log(audit.Entry{
+				Time: event.At.UTC().Format(time.RFC3339Nano),
+				User: "incus", Role: "system", IP: "local",
+				Action: "incus.external." + event.Action, Resource: event.Name,
+				Detail: map[string]any{"project": event.Project, "type": event.Type, "source": "external"},
+			})
 		})); lerr != nil {
 			logger.Warn("incus_disabled", "err", lerr, "socket", incusSocket)
 		} else {
 			computeBackend = compute.NewCombined(computeBackend, incusBackend)
+			auditCtx, stopIncusAudit := context.WithCancel(eventCtx)
+			auditDone := make(chan struct{})
+			go func() {
+				defer close(auditDone)
+				incusBackend.RunInstanceAudit(auditCtx)
+			}()
+			defer func() {
+				stopIncusAudit()
+				<-auditDone
+			}()
 			logger.Info("incus_connected", "socket", incusSocket, "server_version", mustContainerVersion(incusBackend))
 			// Container metrics feed the same history store + alert
 			// engine as KVM, so charts and alerts just work for LXC.
 			incusMetrics = incusBackend.NewMetricsCollector(hub)
 			go incusMetrics.Run(eventCtx)
 			incusMetrics.SetSink(func(vmID string, at time.Time, m models.VMMetrics) {
-				metricHist.Record(vmID, at, m)
+				metricHist.RecordWorkload("incus", vmID, at, m)
 				alerter.Evaluate(vmID, at, m)
 			})
 			// Ensure dedicated Incus container pool exists.
@@ -810,23 +913,62 @@ func main() {
 	if serr := vmSchedStore.Load(); serr != nil {
 		logger.Warn("vmsched_load_failed", "err", serr)
 	}
-	vmScheduler := vmsched.NewScheduler(vmSchedStore, func(vmID, action string) error {
-		if computeBackend == nil {
-			return fmt.Errorf("compute backend not connected")
+	// Node-scoped schedules: the local node's VMs run on the local
+	// compute backend; a remote node's schedule resolves through the
+	// libvirt pool (see schedCompute). Legacy bare keys are re-keyed to
+	// the local node.
+	var localNodeID string
+	for _, n := range nodesReg.List() {
+		if n.IsLocal() {
+			localNodeID = n.ID
+		}
+	}
+	vmSchedStore.MigrateLegacy(localNodeID)
+	schedCompute := func(nodeID string) (compute.Backend, error) {
+		if nodeID == localNodeID || nodeID == "" {
+			if computeBackend == nil {
+				return nil, fmt.Errorf("compute backend not connected")
+			}
+			return computeBackend, nil
+		}
+		node, ok := nodesReg.Get(nodeID)
+		if !ok || !node.Enabled {
+			return nil, fmt.Errorf("scheduled node %q is not registered or disabled", nodeID)
+		}
+		if node.Driver() != nodes.BackendLibvirt {
+			return nil, fmt.Errorf("scheduled actions are only supported for libvirt nodes, not %q", nodeID)
+		}
+		conn, err := libvirtPool.Connector(context.Background(), node)
+		if err != nil {
+			return nil, err
+		}
+		return compute.NewKVMBackend(conn), nil
+	}
+	workloadStarter := api.NewWorkloadStarter(computeBackend, userStore)
+	vmScheduler := vmsched.NewScheduler(vmSchedStore, func(nodeID, vmID, action string) error {
+		if action == "start" && (nodeID == localNodeID || nodeID == "") {
+			return workloadStarter.Start(vmID)
+		}
+		be, err := schedCompute(nodeID)
+		if err != nil {
+			return err
 		}
 		switch action {
 		case "start":
-			return computeBackend.StartDomain(vmID)
+			// The API only accepts local schedules. Keep the existing
+			// behavior for persisted remote entries.
+			return be.StartDomain(vmID)
 		case "stop":
-			return computeBackend.ShutdownDomain(vmID)
+			return be.ShutdownDomain(vmID)
 		}
 		return fmt.Errorf("unknown action %q", action)
-	}, func(vmID string, maxKeep int) error {
-		if computeBackend == nil {
-			return fmt.Errorf("compute backend not connected")
+	}, func(nodeID, vmID string, maxKeep int) error {
+		be, err := schedCompute(nodeID)
+		if err != nil {
+			return err
 		}
 		snapName := "auto-" + time.Now().Format("20060102-150405")
-		_, err := computeBackend.CreateSnapshot(vmID, models.CreateSnapshotRequest{
+		_, err = be.CreateSnapshot(vmID, models.CreateSnapshotRequest{
 			Name:        snapName,
 			Description: "Automated snapshot by scheduler",
 		})
@@ -834,7 +976,7 @@ func main() {
 			return err
 		}
 		if maxKeep > 0 {
-			snaps, err := computeBackend.ListSnapshots(vmID)
+			snaps, err := be.ListSnapshots(vmID)
 			if err == nil {
 				var autoSnaps []models.Snapshot
 				for _, s := range snaps {
@@ -847,12 +989,22 @@ func main() {
 				})
 				if len(autoSnaps) > maxKeep {
 					toDelete := len(autoSnaps) - maxKeep
+					warned := false
 					for i := 0; i < toDelete; i++ {
 						targetID := autoSnaps[i].ID
 						if targetID == "" {
 							targetID = autoSnaps[i].Name
 						}
-						_, _ = computeBackend.DeleteSnapshot(vmID, targetID)
+						if _, err := be.DeleteSnapshot(vmID, targetID); err != nil {
+							if errors.Is(err, compute.ErrSnapshotHasChildren) {
+								if !warned {
+									logger.Warn("auto_snapshot_retention_blocked", "vm", vmID, "reason", "external chain cannot be trimmed without blockcommit")
+									warned = true
+								}
+							} else {
+								logger.Warn("auto_snapshot_delete_failed", "vm", vmID, "snapshot", targetID, "err", err)
+							}
+						}
 					}
 				}
 			}
@@ -862,15 +1014,37 @@ func main() {
 	vmScheduler.Start()
 	logger.Info("vmsched_ready")
 
+	// Host package-update scheduler: automatic upgrades via cron. The run
+	// callback is wired in NewRouter once the Handler exists.
+	hostSchedStore := hostsched.NewStore(cfg.DataDir)
+	if herr := hostSchedStore.Load(); herr != nil {
+		logger.Warn("hostsched_load_failed", "err", herr)
+	}
+	hostScheduler := hostsched.NewScheduler(hostSchedStore, nil, logger)
+	hostScheduler.Start()
+	logger.Info("hostsched_ready")
+
 	jail, err := netguard.New(cfg.DataDir, logger)
 	if err != nil {
 		logger.Warn("jail_init_failed", "err", err)
+	}
+	// The ban list came from the shared volume; the nft set is node-local,
+	// so this node must rebuild it after a failover.
+	if err == nil && jail != nil {
+		if n := jail.ReapplyBans(); n > 0 {
+			logger.Info("jail_bans_restored", "count", n)
+		}
 	}
 	if notifier != nil {
 		jail.SetAlertFunc(func(level, subject, msg string) {
 			notifier.Record(level, subject, msg)
 		})
 	}
+	// Background feed of the HA fencing evidence ledger (only probes while
+	// modules.cluster_ha is on).
+	(&ha.FencingCollector{DataDir: cfg.DataDir, Logger: logger,
+		Enabled: func() bool { return settingsStore.GetBool("modules.cluster_ha") }}).Start(eventCtx)
+
 	go jail.Janitor(eventCtx)
 	go jail.StartSSHWatcher(eventCtx)
 
@@ -891,7 +1065,35 @@ func main() {
 		})
 	}
 
-	router := api.NewRouter(cfg, lv, computeBackend, authMgr, globalRateLimiter, loginLimiter, jail, userStore, hub, metrics, hostMetrics, auditLogger, settingsStore, tokensStore, nodesReg, backupStore, backupRunner, notifier, fwStore, fwMgr, vmSchedStore, vmScheduler, metricHist, alerter, incusMetrics)
+	if oc, err := oidc.FromEnv(); err != nil {
+		logger.Warn("oidc_config_invalid", "err", err)
+	} else if oc.Enabled {
+		client, err := oidc.New(context.Background(), oc, []byte(cfg.JWTSecret))
+		if err != nil {
+			logger.Error("oidc_init_failed", "err", err)
+		} else {
+			api.SetOIDCProvider(client)
+		}
+	}
+
+	if wp, err := webpush.New(cfg.DataDir); err != nil {
+		logger.Warn("webpush_init_failed", "err", err)
+	} else {
+		api.SetWebPushManager(wp)
+		api.SetJobNotifier(wp.NotifyJob)
+	}
+	api.SetJobsHistoryDir(cfg.DataDir)
+
+	// Repair installs that still carry the issue #14 broken mount/automount
+	// units: the templates are only regenerated on disk re-init, so the
+	// upgrade itself must rewrite them once at daemon startup.
+	if changed, err := api.ReconcileGeneratedMountUnits(context.Background()); err != nil {
+		logger.Warn("mount_unit_reconcile_failed", "err", err, "units", changed)
+	} else if len(changed) > 0 {
+		logger.Info("mount_units_reconciled", "units", changed)
+	}
+
+	router := api.NewRouter(cfg, lv, computeBackend, authMgr, globalRateLimiter, loginLimiter, jail, userStore, hub, metrics, hostMetrics, auditLogger, settingsStore, tokensStore, nodesReg, backupStore, backupRunner, notifier, fwStore, fwMgr, vmSchedStore, vmScheduler, workloadStarter, hostSchedStore, hostScheduler, metricHist, alerter, incusMetrics)
 
 	srv := &http.Server{
 		Addr:    net.JoinHostPort(cfg.BindAddr, fmt.Sprintf("%d", cfg.Port)),
@@ -900,12 +1102,13 @@ func main() {
 		// the request headers (slowloris protection). 30s is
 		// generous for browsers and proxies on a LAN.
 		ReadHeaderTimeout: 30 * time.Second,
+		// ReadTimeout bounds an ordinary request body; bulk upload handlers
+		// extend the deadline per read (see uploadBody).
+		ReadTimeout: 60 * time.Second,
 		// WriteTimeout is the upper bound for the full request →
 		// response cycle. We allow 30 minutes so a 5 GB import
 		// (upload + extract + libvirt define) can finish without
-		// the server preemptively closing the connection. There is
-		// no ReadTimeout set, so the client can take as long as it
-		// needs for the request body (the actual upload).
+		// the server preemptively closing the connection.
 		WriteTimeout: 30 * time.Minute,
 		// IdleTimeout kills keep-alive sockets that go silent for
 		// too long; protects against leaked goroutines on dropped
@@ -1055,6 +1258,11 @@ func main() {
 		logger.Error("forced_shutdown", "err", err)
 		os.Exit(1)
 	}
+	// F-B: the counters are written at most once per second; flush the
+	// remaining window so a graceful failover keeps the lockouts.
+	if err := loginLimiter.Flush(); err != nil {
+		logger.Warn("ratelimit_flush_failed", "err", err)
+	}
 	logger.Info("server_stopped")
 }
 
@@ -1147,6 +1355,16 @@ func parseCIDRList(items []string) []*net.IPNet {
 		}
 	}
 	return out
+}
+
+// effectiveBindAddr refuses a plaintext non-loopback listener unless the
+// operator explicitly opted into it. TLS-fronted installs and loopback keep
+// the requested address.
+func effectiveBindAddr(bind string, tlsEnabled, allowInsecure bool) string {
+	if tlsEnabled || allowInsecure || isLoopbackBind(bind) {
+		return bind
+	}
+	return "127.0.0.1"
 }
 
 // isLoopbackBind reports whether a listen host is loopback-only. An empty

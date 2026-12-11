@@ -2,14 +2,17 @@ package libvirt
 
 import (
 	"context"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	libvirt "libvirt.org/go/libvirt"
 	"webkvm/internal/models"
@@ -86,6 +89,10 @@ func (c *Connector) AttachDisk(id string, req models.AttachDiskRequest) error {
 		forceSATA = true
 	}
 
+	if req.SharedMediaOnly && (device != "cdrom" || !strings.EqualFold(filepath.Ext(req.Source), ".iso")) {
+		return errors.New("shared ISO media requires a read-only CD-ROM")
+	}
+
 	// Naming/bus scheme follows the ORIGINAL requested device, not the
 	// possibly-overridden one above: a .img reattached as a disk still
 	// keeps SCSI/SATA naming (sd*) rather than switching to virtio (vd*),
@@ -104,10 +111,7 @@ func (c *Connector) AttachDisk(id string, req models.AttachDiskRequest) error {
 
 	var driverXML string
 	var diskType string
-	// createdVol names a volume this call created, so a failed attach
-	// below does not leave it orphaned (a retry would then fail with
-	// "volume exists already").
-	var createdPool, createdVol string
+	var createdVol *libvirt.StorageVol
 	if req.Device == "cdrom" {
 		driverXML = "<driver name='qemu' type='raw'/>"
 		diskType = "file"
@@ -143,16 +147,11 @@ func (c *Connector) AttachDisk(id string, req models.AttachDiskRequest) error {
 		if sizeMB <= 0 {
 			sizeMB = 10
 		}
-		if err := c.createDiskInPool(poolName, volName, sizeMB*1024, format); err != nil {
-			// Do NOT dom.Undefine() here: this AttachDisk runs against an
-			// already-defined, possibly in-use VM. Undefining on a mere
-			// volume-creation failure would delete the whole VM definition
-			// (the deferred dom.Free() is all the cleanup needed). This
-			// mirrors CreateDomain, where Undefine is correct precisely
-			// because the domain was just defined in this call.
+		createdVol, err = c.createDiskInPool(poolName, volName, sizeMB*1024, format)
+		if err != nil {
 			return fmt.Errorf("create disk: %w", err)
 		}
-		createdPool, createdVol = poolName, volName
+		defer createdVol.Free()
 		sourceXML = fmt.Sprintf("<source file='%s'/>", xmlEscape(diskPath))
 		driverXML = fmt.Sprintf("<driver %s/>", diskDriverXMLAttrs(format, req.DiskCacheIO, req.DiskDiscard))
 	}
@@ -216,9 +215,9 @@ func (c *Connector) AttachDisk(id string, req models.AttachDiskRequest) error {
 		flags |= libvirt.DOMAIN_DEVICE_MODIFY_LIVE
 	}
 	if err := dom.AttachDeviceFlags(devXML, flags); err != nil {
-		if createdVol != "" {
-			if derr := c.DeleteStorageVolume(createdPool, createdVol); derr != nil {
-				slog.Warn("attach_disk_cleanup_failed", "pool", createdPool, "vol", createdVol, "err", derr)
+		if createdVol != nil {
+			if derr := createdVol.Delete(0); derr != nil {
+				slog.Warn("attach_disk_cleanup_failed", "id", id, "err", derr)
 			}
 		}
 		return err
@@ -246,45 +245,132 @@ func (c *Connector) DetachDisk(id, target string) error {
 		return fmt.Errorf("get xml: %w", err)
 	}
 
+	diskXML, err := findDiskBlockByTarget(xmlDesc, target)
+	if err != nil && isRunning {
+		// Fallback to inactive XML if domain is running but disk was only defined in persistent config
+		if inactiveXML, ierr := dom.GetXMLDesc(libvirt.DOMAIN_XML_INACTIVE); ierr == nil {
+			if inactiveDisk, derr := findDiskBlockByTarget(inactiveXML, target); derr == nil {
+				diskXML = inactiveDisk
+				err = nil
+				flags = libvirt.DOMAIN_DEVICE_MODIFY_CONFIG
+			}
+		}
+	}
+	if err != nil {
+		return err
+	}
+	return detachDomainDevice(dom, diskXML, flags, func(x string) bool { return diskTargetPresent(x, target) })
+}
+
+// DetachDiskConfigOnly removes a disk solely from the domain's persistent
+// configuration (DOMAIN_DEVICE_MODIFY_CONFIG on the inactive XML) without
+// touching the live running domain.
+func (c *Connector) DetachDiskConfigOnly(id, target string) error {
+	dom, err := c.lookupDomain(id)
+	if err != nil {
+		return err
+	}
+	defer dom.Free()
+
+	inactiveXML, err := dom.GetXMLDesc(libvirt.DOMAIN_XML_INACTIVE)
+	if err != nil {
+		return fmt.Errorf("get inactive xml: %w", err)
+	}
+	diskXML, err := findDiskBlockByTarget(inactiveXML, target)
+	if err != nil {
+		return err
+	}
+	return detachDomainDevice(dom, diskXML, libvirt.DOMAIN_DEVICE_MODIFY_CONFIG, nil)
+}
+
+func findDiskBlockByTarget(xmlDesc, target string) (string, error) {
 	diskStartRe := regexp.MustCompile(`<disk\b`)
 	targetRe := regexp.MustCompile(`<target\b[^>]*dev=['"]` + regexp.QuoteMeta(target) + `['"][^>]*/>`)
 
 	loc := targetRe.FindStringIndex(xmlDesc)
-	if loc == nil && isRunning {
-		// Fallback to inactive XML if domain is running but disk was only defined in persistent config
-		if inactiveXML, ierr := dom.GetXMLDesc(libvirt.DOMAIN_XML_INACTIVE); ierr == nil {
-			xmlDesc = inactiveXML
-			loc = targetRe.FindStringIndex(xmlDesc)
-			flags = libvirt.DOMAIN_DEVICE_MODIFY_CONFIG
-		}
-	}
 	if loc == nil {
-		return fmt.Errorf("disk with target '%s' not found", target)
+		return "", fmt.Errorf("disk with target '%s' not found", target)
 	}
 
 	allStarts := diskStartRe.FindAllStringIndex(xmlDesc[:loc[0]], -1)
 	if len(allStarts) == 0 {
-		return fmt.Errorf("could not find disk start for target '%s'", target)
+		return "", fmt.Errorf("could not find disk start for target '%s'", target)
 	}
 	start := allStarts[len(allStarts)-1][0]
 
 	end := strings.Index(xmlDesc[loc[1]:], "</disk>")
 	if end == -1 {
-		return fmt.Errorf("could not find disk end for target '%s'", target)
+		return "", fmt.Errorf("could not find disk end for target '%s'", target)
 	}
 	end = loc[1] + end + 7
 
-	diskXML := xmlDesc[start:end]
-	if err := dom.DetachDeviceFlags(diskXML, flags); err != nil {
-		// If detaching with LIVE|CONFIG failed because device wasn't live, retry CONFIG only
-		if (flags & libvirt.DOMAIN_DEVICE_MODIFY_LIVE) != 0 {
-			if cerr := dom.DetachDeviceFlags(diskXML, libvirt.DOMAIN_DEVICE_MODIFY_CONFIG); cerr == nil {
-				return nil
-			}
-		}
+	return xmlDesc[start:end], nil
+}
+
+// deviceDetacher is the part of *libvirt.Domain that detach needs; it lets the
+// policy be tested without a running hypervisor.
+type deviceDetacher interface {
+	DetachDeviceFlags(xml string, flags libvirt.DomainDeviceModifyFlags) error
+	GetXMLDesc(flags libvirt.DomainXMLFlags) (string, error)
+}
+
+// ErrDeviceStillAttached is returned when libvirt accepts a live device detach
+// but the device remains present in the running domain's live XML.
+var ErrDeviceStillAttached = errors.New("device is still attached to the running domain; the persistent config was not changed")
+
+// liveDetachTimeout bounds how long a live detach waits for the device to leave
+// the running domain. It is a variable so tests can shorten it.
+var liveDetachTimeout = 10 * time.Second
+
+// detachDomainDevice detaches one device. The return value of libvirt is not
+// proof that the running domain released it: libvirt accepted a live detach of
+// a virtio NIC that stayed in the live XML. So for a LIVE detach the device is
+// removed from the running domain first, the live XML must confirm it is gone,
+// and only then is it removed from the persistent config. If the live removal
+// is not confirmed, the config is left untouched and the error is returned.
+// present reports whether a domain XML still contains the device.
+func detachDomainDevice(dom deviceDetacher, deviceXML string, flags libvirt.DomainDeviceModifyFlags, present func(xml string) bool) error {
+	if flags&libvirt.DOMAIN_DEVICE_MODIFY_LIVE == 0 {
+		return dom.DetachDeviceFlags(deviceXML, flags)
+	}
+	if err := dom.DetachDeviceFlags(deviceXML, libvirt.DOMAIN_DEVICE_MODIFY_LIVE); err != nil {
 		return err
 	}
-	return nil
+	if err := waitDeviceReleased(dom, present); err != nil {
+		return err
+	}
+	return dom.DetachDeviceFlags(deviceXML, libvirt.DOMAIN_DEVICE_MODIFY_CONFIG)
+}
+
+// waitDeviceReleased polls the live XML until present reports false or the
+// timeout expires.
+func waitDeviceReleased(dom deviceDetacher, present func(xml string) bool) error {
+	deadline := time.Now().Add(liveDetachTimeout)
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		xmlDesc, err := dom.GetXMLDesc(0)
+		if err != nil {
+			return fmt.Errorf("verify live detach: %w", err)
+		}
+		if !present(xmlDesc) {
+			return nil
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return fmt.Errorf("libvirt accepted the live detach: %w", ErrDeviceStillAttached)
+		}
+		select {
+		case <-ticker.C:
+		case <-time.After(remaining):
+			return fmt.Errorf("libvirt accepted the live detach: %w", ErrDeviceStillAttached)
+		}
+	}
+}
+
+// diskTargetPresent reports whether a domain XML still has a disk with the given target dev.
+func diskTargetPresent(xmlDesc, target string) bool {
+	return regexp.MustCompile(`<target\b[^>]*dev=['"]` + regexp.QuoteMeta(target) + `['"]`).MatchString(xmlDesc)
 }
 
 // ChangeDiskBus switches an existing disk or cdrom to a different bus
@@ -387,8 +473,7 @@ func (c *Connector) ChangeDiskBus(id, target, newBus string) error {
 // PCI host device & VFIO passthrough implementation is located in domain_pci.go.
 // 9p shared folders implementation is located in domain_shares.go.
 
-
-func (c *Connector) UpdateDiskSource(id, target, source string) error {
+func (c *Connector) UpdateDiskSource(id, target, source string, mediaOnly bool) error {
 	dom, err := c.lookupDomain(id)
 	if err != nil {
 		return err
@@ -406,27 +491,13 @@ func (c *Connector) UpdateDiskSource(id, target, source string) error {
 		return fmt.Errorf("get xml: %w", err)
 	}
 
-	diskStartRe := regexp.MustCompile(`<disk\b`)
-	targetRe := regexp.MustCompile(`<target\b[^>]*dev='` + regexp.QuoteMeta(target) + `'[^>]*/>`)
-
-	loc := targetRe.FindStringIndex(xmlDesc)
-	if loc == nil {
-		return fmt.Errorf("disk with target '%s' not found", target)
+	diskXML, err := findDiskBlockByTarget(xmlDesc, target)
+	if err != nil {
+		return err
 	}
-
-	allStarts := diskStartRe.FindAllStringIndex(xmlDesc[:loc[0]], -1)
-	if len(allStarts) == 0 {
-		return fmt.Errorf("could not find disk start for target '%s'", target)
+	if mediaOnly && !isReadOnlyFileCDROM(diskXML) {
+		return errors.New("shared ISO media requires a read-only CD-ROM")
 	}
-	start := allStarts[len(allStarts)-1][0]
-
-	end := strings.Index(xmlDesc[loc[1]:], "</disk>")
-	if end == -1 {
-		return fmt.Errorf("could not find disk end for target '%s'", target)
-	}
-	end = loc[1] + end + 7
-
-	diskXML := xmlDesc[start:end]
 
 	// A .img is a raw disk image, not optical media — swapping it into
 	// an existing cdrom slot keeps that slot's device='cdrom'/readonly
@@ -438,19 +509,39 @@ func (c *Connector) UpdateDiskSource(id, target, source string) error {
 		return fmt.Errorf("%q is a raw disk image, not optical media — it can't boot from a CD-ROM slot; detach this drive and use \"Add Disk\" to attach it as a real disk instead", filepath.Base(source))
 	}
 
-	sourceRe := regexp.MustCompile(`<source\b[^>]*/>`)
+	return dom.UpdateDeviceFlags(diskXMLWithSource(diskXML, source), flags)
+}
+
+func diskXMLWithSource(diskXML, source string) string {
 	if source == "" {
-		diskXML = regexp.MustCompile(`\s*<source\b[^>]*/>`).ReplaceAllString(diskXML, "")
-	} else {
-		newSource := fmt.Sprintf("<source file='%s'/>", xmlEscape(source))
-		if sourceRe.MatchString(diskXML) {
-			diskXML = sourceRe.ReplaceAllString(diskXML, newSource)
-		} else {
-			diskXML = regexp.MustCompile(`(<target\b)`).ReplaceAllString(diskXML, "  "+newSource+"\n$1")
-		}
+		return regexp.MustCompile(`\s*<source\b[^>]*/>`).ReplaceAllString(diskXML, "")
 	}
 
-	return dom.UpdateDeviceFlags(diskXML, flags)
+	// XML escaping does not escape regexp replacement references such as $name.
+	newSource := fmt.Sprintf("<source file='%s'/>", xmlEscape(source))
+	sourceRe := regexp.MustCompile(`<source\b[^>]*/>`)
+	if sourceRe.MatchString(diskXML) {
+		return sourceRe.ReplaceAllLiteralString(diskXML, newSource)
+	}
+	return regexp.MustCompile(`<target\b`).ReplaceAllStringFunc(diskXML, func(target string) string {
+		return "  " + newSource + "\n" + target
+	})
+}
+
+// Check the device XML being sent to libvirt, so the shared media exception
+// can't be used against a writable disk or a driver that interprets disk images.
+func isReadOnlyFileCDROM(diskXML string) bool {
+	var disk struct {
+		XMLName  xml.Name  `xml:"disk"`
+		Device   string    `xml:"device,attr"`
+		Type     string    `xml:"type,attr"`
+		ReadOnly *struct{} `xml:"readonly"`
+		Driver   struct {
+			Type string `xml:"type,attr"`
+		} `xml:"driver"`
+	}
+	return xml.Unmarshal([]byte(diskXML), &disk) == nil &&
+		disk.Device == "cdrom" && disk.Type == "file" && disk.ReadOnly != nil && disk.Driver.Type == "raw"
 }
 
 func (c *Connector) AttachNetworkIface(id string, req models.AttachNetRequest) error {
@@ -464,7 +555,7 @@ func (c *Connector) AttachNetworkIface(id string, req models.AttachNetRequest) e
 	if model == "" {
 		model = "virtio"
 	}
-	if req.Network == "" || !isLinuxBridge(req.Network) {
+	if req.Network == "" || !c.bridgeExists(req.Network) {
 		return fmt.Errorf("network %q is not a host Linux bridge; WebKVM only attaches to real bridges (vmbr0, vmbr1, …)", req.Network)
 	}
 
@@ -536,15 +627,28 @@ func (c *Connector) DetachNetworkIface(id, mac string) error {
 		return fmt.Errorf("network interface with mac '%s' not found", mac)
 	}
 
-	if err := dom.DetachDeviceFlags(ifaceXML, flags); err != nil {
-		if (flags & libvirt.DOMAIN_DEVICE_MODIFY_LIVE) != 0 {
-			if cerr := dom.DetachDeviceFlags(ifaceXML, libvirt.DOMAIN_DEVICE_MODIFY_CONFIG); cerr == nil {
-				return nil
-			}
-		}
+	return detachDomainDevice(dom, ifaceXML, flags, func(x string) bool { return findInterfaceBlockByMAC(x, mac) != "" })
+}
+
+// DetachNetworkIfaceConfigOnly removes a network interface solely from the
+// domain's persistent configuration (DOMAIN_DEVICE_MODIFY_CONFIG on the inactive
+// XML) without touching the live running domain.
+func (c *Connector) DetachNetworkIfaceConfigOnly(id, mac string) error {
+	dom, err := c.lookupDomain(id)
+	if err != nil {
 		return err
 	}
-	return nil
+	defer dom.Free()
+
+	inactiveXML, err := dom.GetXMLDesc(libvirt.DOMAIN_XML_INACTIVE)
+	if err != nil {
+		return fmt.Errorf("get inactive xml: %w", err)
+	}
+	ifaceXML := findInterfaceBlockByMAC(inactiveXML, mac)
+	if ifaceXML == "" {
+		return fmt.Errorf("network interface with mac '%s' not found", mac)
+	}
+	return detachDomainDevice(dom, ifaceXML, libvirt.DOMAIN_DEVICE_MODIFY_CONFIG, nil)
 }
 
 // UpdateNetworkIface updates an existing network interface on a domain.
@@ -592,7 +696,7 @@ func (c *Connector) UpdateNetworkIface(id, oldMAC string, req models.UpdateNetIf
 	// Patch the <source> element (libvirt network or host Linux bridge).
 	if req.Network != nil && *req.Network != "" {
 		newSrc := fmt.Sprintf("<source network='%s'/>", xmlEscape(*req.Network))
-		if isLinuxBridge(*req.Network) {
+		if c.bridgeExists(*req.Network) {
 			newSrc = fmt.Sprintf("<source bridge='%s'/>", xmlEscape(*req.Network))
 		}
 		srcRe := regexp.MustCompile(`<source\s+(network|bridge)='[^']*'\s*/>`)
@@ -710,9 +814,23 @@ func (c *Connector) CheckVLANSupport(networkName string) (models.VlanSupport, er
 		}, nil
 	}
 
-	// Network must exist.
+	// Network must exist. Host bridges (br0, vmbr0) are not libvirt
+	// networks: for them the kernel's vlan_filtering flag decides, and
+	// saying "network not found" made the VM card show a bogus warning
+	// whenever the VLAN field was empty.
 	net, err := c.conn.LookupNetworkByName(networkName)
 	if err != nil {
+		if validIfaceName(networkName) && !strings.Contains(networkName, "/") && !strings.Contains(networkName, "..") {
+			if data, rerr := os.ReadFile("/sys/class/net/" + networkName + "/bridge/vlan_filtering"); rerr == nil { // lgtm[go/path-injection] - name validated above
+				if strings.TrimSpace(string(data)) == "1" {
+					return models.VlanSupport{Supported: true}, nil
+				}
+				return models.VlanSupport{
+					Supported: false,
+					Reason:    "VLAN filtering is disabled on this bridge (enable vlan_filtering on it to tag VLANs)",
+				}, nil
+			}
+		}
 		return models.VlanSupport{Supported: false, Reason: "network not found"}, nil
 	}
 	defer net.Free()
@@ -732,7 +850,6 @@ func (c *Connector) CheckVLANSupport(networkName string) (models.VlanSupport, er
 		Reason:    "this bridge does not have macTableManager='libvirt' (or an Open vSwitch); VLAN tagging would be silently dropped by the kernel bridge",
 	}, nil
 }
-
 
 // ResizeDomainDisk grows (or shrinks) the backing file of a VM disk
 // identified by its target device (e.g. "vda", "sdb").
@@ -892,4 +1009,3 @@ func extractTagAttr(xml, attr string) string {
 	}
 	return xml[s : s+e]
 }
-

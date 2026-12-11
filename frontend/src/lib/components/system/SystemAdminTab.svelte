@@ -37,6 +37,12 @@
     onBackup,
   } = $props();
 
+  const sourceUpdate = $derived(status?.update_mode === 'source');
+  const updateChecked = $derived(status?.update_check_ok === true);
+  const updateAvailable = $derived(updateChecked && status?.update_available);
+  // A source checkout can be updated even when the release check failed.
+  const canUpdate = $derived(updateAvailable || (sourceUpdate && !updateChecked));
+
   let showRestartConfirm = $state(false);
   let showUpdateConfirm = $state(false);
   let showBackupConfirm = $state(false);
@@ -124,7 +130,7 @@
         </button>
         <button
           onclick={() => (showUpdateConfirm = true)}
-          disabled={!status.update_available}
+          disabled={!canUpdate}
           class="w-full flex items-start gap-3 px-3 py-2.5 text-sm rounded-md border border-border bg-background hover:bg-muted hover:border-border-hover transition text-left disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-background disabled:hover:border-border"
         >
           <Icon name="download" size={16} class="text-muted-foreground mt-0.5 shrink-0" />
@@ -137,16 +143,25 @@
                   version: status.latest_version || status.backend.version,
                 })}
               {/if}
-              {#if status.latest_commit}
+              {#if sourceUpdate && status.latest_commit}
                 <span class="ml-1.5 font-mono text-xs text-muted-foreground">
                   · {status.latest_commit}
                 </span>
               {/if}
             </div>
             <div class="text-xs text-muted-foreground mt-0.5">
-              {status.update_mode === 'source'
-                ? t('status.updateDescSource')
-                : t('status.updateDescRelease')}
+              {#if !updateChecked}
+                {t('status.updateCheckFailed')}
+              {:else if updateAvailable}
+                {#if !sourceUpdate}
+                  {t('status.updateAvailable', { version: status.latest_version })}
+                {/if}
+              {:else}
+                {t('status.upToDate')}
+              {/if}
+            </div>
+            <div class="text-xs text-muted-foreground/70 mt-0.5">
+              {sourceUpdate ? t('status.updateDescSource') : t('status.updateDescRelease')}
             </div>
           </div>
         </button>
@@ -216,8 +231,8 @@
       </div>
     </div>
     <pre
-      class="bg-muted/30 border border-border rounded-md p-3 text-xs font-mono text-muted-foreground overflow-auto max-h-96 whitespace-pre-wrap break-all"
-    >{logs || t('status.noLogs')}</pre>
+      class="bg-muted/30 border border-border rounded-md p-3 text-xs font-mono text-muted-foreground overflow-auto max-h-96 whitespace-pre-wrap break-all">{logs ||
+        t('status.noLogs')}</pre>
   </Card>
 
   <!-- Backups -->
@@ -302,12 +317,12 @@
       <Dialog.Description>{t('status.updateStartedDesc')}</Dialog.Description>
     </Dialog.Header>
     <pre
-      class="bg-muted/30 border border-border rounded p-3 text-xs font-mono text-muted-foreground overflow-auto break-all"
-    >{updateResult}</pre>
+      class="bg-muted/30 border border-border rounded p-3 text-xs font-mono text-muted-foreground overflow-auto break-all">{updateResult}</pre>
     <Button
       class="w-full"
       onclick={() => {
         showUpdateResult = false;
-      }}>{t('common.ok')}</Button>
+      }}>{t('common.ok')}</Button
+    >
   </Dialog.Content>
 </Dialog.Root>

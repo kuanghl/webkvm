@@ -11,6 +11,7 @@
    *   <Alert variant="success" dismissible>Done.</Alert>
    */
   import { cn } from '$lib/utils.js';
+  import { t } from '$lib/i18n.svelte.js';
 
   let {
     variant = 'info', // error | warning | success | info
@@ -58,6 +59,7 @@
       stroke="currentColor"
       stroke-width="2"
       viewBox="0 0 32 32"
+      aria-hidden="true"
     >
       <path d={iconPath} />
     </svg>
@@ -72,7 +74,7 @@
         type="button"
         onclick={close}
         class="shrink-0 opacity-60 hover:opacity-100 -mt-0.5 -mr-1 p-1"
-        aria-label="Dismiss"
+        aria-label={t('common.dismiss')}
       >
         <svg
           class="w-3.5 h-3.5"
@@ -80,6 +82,7 @@
           stroke="currentColor"
           stroke-width="2"
           viewBox="0 0 24 24"
+          aria-hidden="true"
         >
           <line x1="18" y1="6" x2="6" y2="18" />
           <line x1="6" y1="6" x2="18" y2="18" />

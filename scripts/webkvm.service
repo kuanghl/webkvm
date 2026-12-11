@@ -53,7 +53,11 @@ SyslogIdentifier=webkvm
 # Note: NoNewPrivileges and RestrictSUIDSGID are false to allow PAM /bin/login
 # to authenticate and drop privileges to the logged-in system user.
 NoNewPrivileges=false
-ProtectSystem=full
+# Off on purpose: the optional Cluster/HA module runs apt/dnf/pacman from
+# this service and must write /usr. With ProtectSystem=full those installs
+# failed with "Read-only file system". A drop-in may re-enable it when the
+# module is not used.
+ProtectSystem=off
 ProtectHome=false
 # Uploads use TMPDIR=/var/tmp and the app only needs its own files there.
 PrivateTmp=true
@@ -80,7 +84,7 @@ RestrictNamespaces=false
 # mount units (/etc/systemd/system), mdadm.conf, host netplan bridges and
 # its logs. The "-" prefix tolerates a path that does not exist (otherwise
 # startup fails with 226/NAMESPACE).
-ReadWritePaths=/opt/webkvm /var/lib/libvirt /var/tmp /etc/webkvm /etc/systemd/system -/etc/mdadm -/etc/netplan -/var/log/webkvm -/var/lib/incus
+ReadWritePaths=/opt/webkvm -/var/lib/libvirt /var/tmp -/etc/webkvm /etc/systemd/system -/etc/mdadm -/etc/netplan -/var/log/webkvm -/var/lib/incus
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_SYS_ADMIN CAP_CHOWN CAP_FOWNER CAP_SETUID CAP_SETGID CAP_KILL CAP_SYS_PTRACE CAP_SYS_RESOURCE CAP_AUDIT_WRITE CAP_MKNOD CAP_SYS_RAWIO
 AmbientCapabilities=
 

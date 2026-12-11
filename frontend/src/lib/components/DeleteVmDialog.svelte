@@ -34,6 +34,10 @@
     vmDisks = [],
     active = false,
     isContainer = false,
+    node,
+    // hv selector (kvm|incus) sent next to node: an Incus member's
+    // instance must not take the libvirt path.
+    hv = '',
     // onDeleteStart fires right before the API call so the parent can
     // stop polling a VM that is about to disappear; onDeleteFailed
     // lets it resume if the delete errors.
@@ -84,7 +88,7 @@
     busy = true;
     onDeleteStart();
     try {
-      const res = await api.deleteVM(vmId, deleteDisks);
+      const res = await api.deleteVM(vmId, deleteDisks, node, hv);
       open = false;
       showStep2 = false;
       toast.success(t('vmDetail.vmDeleted', { name: vmName }));
@@ -107,6 +111,7 @@
   }
 
   function onStep1Confirm() {
+    if (isContainer && active) return;
     if (!withDisks && !isContainer) {
       performDelete(false);
       return;
@@ -146,7 +151,11 @@
       <Button variant="outline" onclick={() => (open = false)} disabled={busy}>
         {t('common.cancel')}
       </Button>
-      <Button variant="destructive" onclick={onStep1Confirm} disabled={busy}>
+      <Button
+        variant="destructive"
+        onclick={onStep1Confirm}
+        disabled={busy || (isContainer && active)}
+      >
         {#if busy}<Loader2 class="h-4 w-4 animate-spin" />{:else}{t('common.delete')}{/if}
       </Button>
     </Dialog.Footer>
@@ -168,10 +177,15 @@
       </Dialog.Description>
     </Dialog.Header>
     <div class="space-y-2">
-      <p class="text-sm">
+      <label for="delete-vm-confirm-name" class="block text-sm">
         {typeNameParts.before}<strong>{vmName || ''}</strong>{typeNameParts.after}
-      </p>
-      <Input bind:value={confirmText} placeholder={vmName} autocomplete="off" />
+      </label>
+      <Input
+        id="delete-vm-confirm-name"
+        bind:value={confirmText}
+        placeholder={vmName}
+        autocomplete="off"
+      />
     </div>
     <Dialog.Footer class="gap-2">
       <Button variant="outline" onclick={() => (showStep2 = false)} disabled={busy}>
@@ -179,7 +193,7 @@
       </Button>
       <Button
         variant="destructive"
-        disabled={!nameOk || busy}
+        disabled={!nameOk || busy || (isContainer && active)}
         onclick={() => performDelete(!isContainer)}
       >
         {#if busy}<Loader2 class="h-4 w-4 animate-spin" />{:else}{isContainer

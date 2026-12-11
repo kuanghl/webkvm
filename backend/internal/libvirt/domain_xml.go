@@ -3,6 +3,7 @@ package libvirt
 import (
 	"context"
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	"os"
 	"os/exec"
@@ -116,7 +117,6 @@ func resolveOVMFFiles() (code, codeSecboot, varsTpl string) {
 	return candidates[0].code, candidates[0].codeSecboot, candidates[0].varsTpl
 }
 
-
 // tpmBackendVersionRE reads the version back off an existing
 // <tpm><backend type='emulator' version='...'/></tpm> — used both when
 // reporting a domain's current TPM version and, in UpdateDomain, when only
@@ -161,18 +161,50 @@ func tpmModelAndVersion(reqVersion *string) (model, version string) {
 	return "tpm-crb", "2.0"
 }
 
-func resolveGraphicsType(requested string) string {
-	gType := strings.ToLower(strings.TrimSpace(requested))
-	caps := hostcaps.Get()
-	if caps.Parsed && !caps.SPICESupported {
-		if gType == "both" || gType == "spice" || gType == "" {
-			return "vnc"
+func (c *Connector) spiceUnavailable() bool {
+	if !c.isRemote() {
+		caps := hostcaps.Get()
+		return caps.Parsed && !caps.SPICESupported
+	}
+	desc, err := c.conn.GetDomainCapabilities("", "", "", "kvm", 0)
+	return err == nil && graphicsXMLLacksSPICE(desc)
+}
+
+func graphicsXMLLacksSPICE(desc string) bool {
+	var caps struct {
+		Graphics struct {
+			Supported string `xml:"supported,attr"`
+			Enums     []struct {
+				Name   string   `xml:"name,attr"`
+				Values []string `xml:"value"`
+			} `xml:"enum"`
+		} `xml:"devices>graphics"`
+	}
+	if err := xml.Unmarshal([]byte(desc), &caps); err != nil {
+		return false
+	}
+	for _, enum := range caps.Graphics.Enums {
+		if enum.Name == "type" && len(enum.Values) > 0 {
+			for _, value := range enum.Values {
+				if value == "spice" {
+					return false
+				}
+			}
+			return true
 		}
 	}
+	return caps.Graphics.Supported == "no"
+}
+
+func resolveGraphicsType(requested string, spiceUnavailable bool) (resolved string, fellBack bool) {
+	gType := strings.ToLower(strings.TrimSpace(requested))
 	if gType == "" {
-		return "both"
+		gType = "both"
 	}
-	return gType
+	if spiceUnavailable && (gType == "both" || gType == "spice") {
+		return "vnc", requested != ""
+	}
+	return gType, false
 }
 
 // buildOSFeaturesXML renders the <os> and <features> blocks of a domain
@@ -261,7 +293,6 @@ func buildDomainXML(name, uuid, title, memoryXML string, vcpus int, iothreadsXML
 	return fmt.Sprintf(domainXMLTemplate, xmlEscape(name), uuid, title, memoryXML, vcpus, iothreadsXML, cputuneXML, osXML, featuresXML, cpuXML, controllerXML, diskDriverAttrs, xmlEscape(diskPath), xmlEscape(targetDev), xmlEscape(diskBus), isoXML, virtioISOXML, interfaceXML, serialXML, graphicsXML, videoXML, devicesExtra)
 }
 
-
 func buildCPUXML(cpuMode, cpuModel string, sockets, cores, threads *int, flags []string) string {
 	if cpuMode == "" {
 		cpuMode = "host-passthrough"
@@ -317,7 +348,6 @@ func updateOSTag(title, tag, value string) string {
 	return title + " [" + tag + "=" + value + "]"
 }
 
-
 // linuxBridgeCheck reports whether a network name is a traditional Linux
 // bridge on the host. Extracted so tests can exercise the bridge branch of
 // interfaceXML without requiring a real bridge device.
@@ -336,10 +366,20 @@ func interfaceXML(net, model string) string {
 	return interfaceXMLWithVLAN(net, model, nil)
 }
 
+// interfaceXMLForBridge renders a bridge NIC whose existence was already
+// validated on the host that will run the domain (a remote connector).
+func interfaceXMLForBridge(net, model string, vlanTag *int) string {
+	return interfaceXMLBlock(net, model, vlanTag)
+}
+
 func interfaceXMLWithVLAN(net, model string, vlanTag *int) string {
 	if net == "" || !linuxBridgeCheck(net) {
 		net = mainBridgeCheck()
 	}
+	return interfaceXMLBlock(net, model, vlanTag)
+}
+
+func interfaceXMLBlock(net, model string, vlanTag *int) string {
 	var vlanBlock string
 	if vlanTag != nil && *vlanTag > 0 && *vlanTag <= 4094 {
 		vlanBlock = fmt.Sprintf("\n      <vlan><tag id='%d'/></vlan>", *vlanTag)
@@ -350,7 +390,6 @@ func interfaceXMLWithVLAN(net, model string, vlanTag *int) string {
     </interface>`, xmlEscape(net), vlanBlock, xmlEscape(model))
 }
 
-
 func attrValue(xml, attr string) string {
 	re := regexp.MustCompile(attr + `='([^']+)'`)
 	m := re.FindStringSubmatch(xml)
@@ -359,7 +398,6 @@ func attrValue(xml, attr string) string {
 	}
 	return m[1]
 }
-
 
 func detectOSIcon(name, xmlDesc string) string {
 	nameLower := strings.ToLower(name)
@@ -450,7 +488,6 @@ func extractTagValue(xml, tag string) string {
 	return m[1]
 }
 
-
 func (c *Connector) parseDisks(xmlDesc string) []models.DiskInfo {
 	return c.parseDisksFiltered(xmlDesc, false)
 }
@@ -483,7 +520,7 @@ func rootDiskName(path string) string {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "qemu-img", "info", "--output=json", "--backing-chain", path).Output()
+	out, err := exec.CommandContext(ctx, "qemu-img", "info", "--output=json", "--backing-chain", "-f", "qcow2", "--", path).Output()
 	if err != nil {
 		return filepath.Base(path)
 	}
@@ -544,10 +581,14 @@ func (c *Connector) parseDisksFiltered(xmlDesc string, disksOnly bool) []models.
 		readOnly := strings.Contains(d, "<readonly/>") || strings.Contains(d, "<readonly>")
 		pool, sizeGB := c.volPoolAndSize(source)
 		displaySource := source
-		if ds := deepestSourcePath(d); ds != "" {
-			displaySource = ds
-		} else if source != "" {
-			displaySource = rootDiskName(source)
+		if source != "" {
+			if fm := diskDriverRe.FindStringSubmatch(d); len(fm) > 1 && fm[1] == "qcow2" {
+				if ds := deepestSourcePath(d); ds != "" {
+					displaySource = ds
+				} else if !disksOnly {
+					displaySource = rootDiskName(source)
+				}
+			}
 		} else if zvolName != "" {
 			displaySource = zvolName
 		} else if blockDev != "" {
@@ -605,6 +646,13 @@ func parseNetworks(xmlDesc string) []models.NetIface {
 		if iface.Source == "" {
 			iface.Source = extractTagAttr(i, "bridge")
 		}
+		// A bridge-attached interface has no <source network='...'>, only
+		// <source bridge='...'>. The UI's network label reads Network, so
+		// without this a VM attached to br0 is displayed as the libvirt
+		// "default" network.
+		if iface.Network == "" {
+			iface.Network = iface.Source
+		}
 		// model from <model type='xxx'>
 		modelRe := regexp.MustCompile(`<model\b[^>]*type='([^']+)'`)
 		mm := modelRe.FindStringSubmatch(i)
@@ -629,5 +677,3 @@ func parseNetworks(xmlDesc string) []models.NetIface {
 	}
 	return ifaces
 }
-
-

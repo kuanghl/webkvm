@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
+	incusclient "github.com/lxc/incus/v7/client"
 	"github.com/lxc/incus/v7/shared/api"
 
 	"webkvm/internal/cloudinit"
@@ -23,8 +25,10 @@ func (b *IncusBackend) ListDomains() ([]models.VM, error) {
 		return nil, err
 	}
 	out := make([]models.VM, 0, len(instances))
+	online := b.memberOnlineMap()
 	for i := range instances {
 		vm := instanceToVM(&instances[i])
+		applyMemberOnline(&vm, online)
 		// N+1: surface the container's LAN IP (Incus GetInstance does not include it).
 		if st, _, err := b.client.GetInstanceState(instances[i].Name); err == nil {
 			vm.IP = instanceIP(st)
@@ -46,6 +50,7 @@ func (b *IncusBackend) GetDomain(id string) (models.VM, error) {
 		return models.VM{}, err
 	}
 	vm := instanceToVM(inst)
+	applyMemberOnline(&vm, b.memberOnlineMap())
 	// Surface the container's IP from the live instance state (eth0 IPv4).
 	if st, _, err := b.client.GetInstanceState(id); err == nil {
 		vm.IP = instanceIP(st)
@@ -57,6 +62,16 @@ func (b *IncusBackend) GetDomain(id string) (models.VM, error) {
 		}
 	}
 	return vm, nil
+}
+
+// applyMemberOnline sets vm.MemberOnline from the cluster member map.
+func applyMemberOnline(vm *models.VM, online map[string]bool) {
+	if online == nil || vm.Node == "" {
+		return
+	}
+	if v, ok := online[vm.Node]; ok {
+		vm.MemberOnline = &v
+	}
 }
 
 func (b *IncusBackend) DomainExists(name string) (bool, error) {
@@ -71,7 +86,9 @@ func (b *IncusBackend) DomainExists(name string) (bool, error) {
 }
 
 func (b *IncusBackend) DeleteDomain(id string) error {
+	finish := b.trackInstanceMutation(id, api.EventLifecycleInstanceDeleted)
 	op, err := b.client.DeleteInstance(id)
+	defer finish(err == nil)
 	if err != nil {
 		return err
 	}
@@ -79,7 +96,70 @@ func (b *IncusBackend) DeleteDomain(id string) error {
 }
 
 func (b *IncusBackend) CloneDomain(id string, req models.CloneVMRequest) (models.VM, error) {
-	return models.VM{}, compute.ErrNotImplemented
+	if b == nil || b.client == nil {
+		return models.VM{}, compute.ErrNotImplemented
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" || strings.ContainsAny(name, `/\\`) || strings.Contains(name, "..") {
+		return models.VM{}, fmt.Errorf("invalid instance name %q", req.Name)
+	}
+	if req.Linked {
+		return models.VM{}, fmt.Errorf("linked clones are not supported for Incus instances")
+	}
+
+	source, _, err := b.client.GetInstance(id)
+	if err != nil {
+		return models.VM{}, mapLXErr(err)
+	}
+	if !strings.EqualFold(source.Status, "Stopped") {
+		return models.VM{}, compute.ErrDomainMustBeStoppedToClone
+	}
+
+	// CopyInstance uses the writable device map as the destination spec.
+	devices := make(map[string]map[string]string, len(source.Devices)+2)
+	for key, device := range source.Devices {
+		copy := make(map[string]string, len(device))
+		for k, v := range device {
+			copy[k] = v
+		}
+		devices[key] = copy
+	}
+	if req.Pool != "" {
+		rootName := "root"
+		root := map[string]string{"type": "disk", "path": "/"}
+		for key, device := range source.ExpandedDevices {
+			if device["type"] == "disk" && device["path"] == "/" {
+				rootName = key
+				for k, v := range device {
+					root[k] = v
+				}
+				break
+			}
+		}
+		root["pool"] = req.Pool
+		devices[rootName] = root
+	}
+	if req.Network != "" {
+		bridge, err := b.bridgeForNetwork(req.Network)
+		if err != nil {
+			return models.VM{}, err
+		}
+		devices["eth0"] = incusBridgedNIC("eth0", bridge, nil)
+	}
+	source.Devices = devices
+
+	finish := b.trackInstanceMutation(name, api.EventLifecycleInstanceCreated)
+	op, err := b.client.CopyInstance(b.client, *source, &incusclient.InstanceCopyArgs{
+		Name: name, InstanceOnly: true,
+	})
+	defer finish(err == nil)
+	if err != nil {
+		return models.VM{}, err
+	}
+	if err := op.Wait(); err != nil {
+		return models.VM{}, err
+	}
+	return b.GetDomain(name)
 }
 
 func (b *IncusBackend) StartDomain(id string) error { return b.setState(id, "start", -1, false) }
@@ -143,6 +223,14 @@ func (b *IncusBackend) CreateDomain(req models.CreateVMRequest) (models.VM, erro
 	if b.client == nil {
 		return models.VM{}, compute.ErrNotImplemented
 	}
+	// Validate the target member first: an unknown or offline member must
+	// fail fast, before any image or network work.
+	target := strings.TrimSpace(req.TargetMember)
+	if target != "" {
+		if _, err := b.onlineMember(target); err != nil {
+			return models.VM{}, err
+		}
+	}
 	fingerprint := ""
 	var server, alias string
 	if isImageFingerprint(req.Image) {
@@ -167,13 +255,9 @@ func (b *IncusBackend) CreateDomain(req models.CreateVMRequest) (models.VM, erro
 	if err := b.authorizeSpec(req.Scope, req.Privileged, req.Nesting, req.Profiles); err != nil {
 		return models.VM{}, err
 	}
-	nestingDefault := "false"
-	if req.Scope.Admin || req.Scope.CanNesting {
-		nestingDefault = "true"
-	}
 	config := map[string]string{
 		"boot.autostart":   "true",
-		"security.nesting": nestingDefault,
+		"security.nesting": "false",
 	}
 	if req.VCPUs > 0 {
 		config["limits.cpu"] = strconv.Itoa(req.VCPUs)
@@ -189,6 +273,17 @@ func (b *IncusBackend) CreateDomain(req models.CreateVMRequest) (models.VM, erro
 	}
 	if req.Nesting != nil {
 		config["security.nesting"] = strconv.FormatBool(*req.Nesting)
+	}
+	if rawIDMap, err := compute.ValidateRawIDMap(req.RawIDMap); err != nil {
+		return models.VM{}, err
+	} else if rawIDMap != "" {
+		if strings.EqualFold(req.Type, "vm") {
+			return models.VM{}, fmt.Errorf("%w: raw.idmap is only supported on unprivileged containers", compute.ErrInvalidInput)
+		}
+		if req.Privileged != nil && *req.Privileged {
+			return models.VM{}, fmt.Errorf("%w: raw.idmap cannot be used on privileged containers", compute.ErrInvalidInput)
+		}
+		config["raw.idmap"] = rawIDMap
 	}
 	profiles := req.Profiles
 	if len(profiles) == 0 {
@@ -214,12 +309,7 @@ func (b *IncusBackend) CreateDomain(req models.CreateVMRequest) (models.VM, erro
 			}
 		}
 	}
-	devices["eth0"] = map[string]string{
-		"type":    "nic",
-		"nictype": "bridged",
-		"parent":  bridge,
-		"name":    "eth0",
-	}
+	devices["eth0"] = incusBridgedNIC("eth0", bridge, req.VLANTag)
 	if req.GPU != nil && *req.GPU {
 		devices["gpu0"] = map[string]string{"type": "gpu"}
 	}
@@ -227,6 +317,7 @@ func (b *IncusBackend) CreateDomain(req models.CreateVMRequest) (models.VM, erro
 		ci := cloudinit.Config{
 			User:            req.CloudInit.User,
 			Password:        req.CloudInit.Password,
+			SudoNoPassword:  req.CloudInit.SudoNoPassword,
 			SSHKey:          req.CloudInit.SSHKey,
 			Hostname:        req.CloudInit.Hostname,
 			ProvisionScript: req.CloudInit.ProvisionScript,
@@ -242,7 +333,17 @@ func (b *IncusBackend) CreateDomain(req models.CreateVMRequest) (models.VM, erro
 			config[k] = v
 		}
 	}
-	config["user.network-config"] = lxdNetworkConfig(devices)
+	meta := models.VMMeta{OwnerID: req.OwnerID}
+	var ciNetworks []models.CloudInitNetworkConfig
+	if req.CloudInit != nil {
+		ciNetworks = req.CloudInit.Networks
+		meta.CiUser = req.CloudInit.User
+	}
+	if meta.OwnerID != "" || meta.CiUser != "" {
+		meta.UpdatedAt = time.Now().Unix()
+		applyMetaToConfig(config, meta)
+	}
+	config["user.network-config"] = lxdNetworkConfig(devices, ciNetworks)
 	source := api.InstanceSource{Type: "image"}
 	if fingerprint != "" {
 		source.Fingerprint = fingerprint
@@ -251,9 +352,13 @@ func (b *IncusBackend) CreateDomain(req models.CreateVMRequest) (models.VM, erro
 		source.Server = server
 		source.Alias = alias
 	}
+	instanceType := api.InstanceTypeContainer
+	if strings.EqualFold(req.Type, "vm") {
+		instanceType = api.InstanceTypeVM
+	}
 	post := api.InstancesPost{
 		Name:   req.Name,
-		Type:   api.InstanceTypeContainer,
+		Type:   instanceType,
 		Source: source,
 		InstancePut: api.InstancePut{
 			Config:   config,
@@ -261,14 +366,27 @@ func (b *IncusBackend) CreateDomain(req models.CreateVMRequest) (models.VM, erro
 			Profiles: profiles,
 		},
 	}
-	op, err := b.client.CreateInstance(post)
+	creator := b.client
+	if target != "" {
+		creator = b.client.UseTarget(target)
+	}
+	finish := b.trackInstanceMutation(req.Name, api.EventLifecycleInstanceCreated)
+	op, err := creator.CreateInstance(post)
+	defer finish(err == nil)
 	if err != nil {
 		return models.VM{}, err
 	}
 	if err := waitOperation(op); err != nil {
 		return models.VM{}, err
 	}
-	return b.GetDomain(req.Name)
+	vm, err := b.GetDomain(req.Name)
+	if err != nil {
+		vm = instanceToVM(&api.Instance{
+			Name: req.Name, Type: string(post.Type), Location: target, InstancePut: post.InstancePut,
+		})
+		vm.CreateWarning = "Instance created, but its details could not be read"
+	}
+	return vm, nil
 }
 
 // UpdateDomain updates a container's writable properties: name, CPU/RAM, and options.
@@ -321,30 +439,50 @@ func (b *IncusBackend) UpdateDomain(id string, req models.UpdateVMRequest) (mode
 				delete(cfg, "limits.memory")
 			}
 		}
-		op, err := b.client.UpdateInstance(id, api.InstancePut{
+		if err := b.updateInstance(id, api.InstancePut{
 			Config:      cfg,
 			Devices:     inst.Devices,
 			Profiles:    inst.Profiles,
 			Description: inst.Description,
-		}, etag)
-		if err != nil {
-			return models.VM{}, err
-		}
-		if err := waitOperation(op); err != nil {
+		}, etag, waitOperation); err != nil {
 			return models.VM{}, err
 		}
 	}
-	if req.Privileged != nil || req.Nesting != nil || req.Autostart != nil || req.Profiles != nil || req.GPU != nil {
+	if req.Privileged != nil || req.Nesting != nil || req.RawIDMap != nil || req.Autostart != nil || req.Profiles != nil || req.GPU != nil {
 		inst, etag, err := b.client.GetInstance(id)
 		if err != nil {
 			return models.VM{}, err
 		}
 		cfg := inst.Config
+		if cfg == nil {
+			cfg = make(map[string]string)
+		}
+		effectivePrivileged := cfg["security.privileged"] == "true"
 		if req.Privileged != nil {
 			if inst.StatusCode == api.Running {
 				return models.VM{}, fmt.Errorf("cannot change security.privileged while the container is running — stop it first")
 			}
+			effectivePrivileged = *req.Privileged
 			cfg["security.privileged"] = strconv.FormatBool(*req.Privileged)
+		}
+		if req.RawIDMap != nil {
+			rawIDMap, err := compute.ValidateRawIDMap(*req.RawIDMap)
+			if err != nil {
+				return models.VM{}, err
+			}
+			if rawIDMap != "" {
+				if inst.Type == string(api.InstanceTypeVM) {
+					return models.VM{}, fmt.Errorf("%w: raw.idmap is only supported on unprivileged containers", compute.ErrInvalidInput)
+				}
+				if effectivePrivileged {
+					return models.VM{}, fmt.Errorf("%w: raw.idmap cannot be used on privileged containers (disable security.privileged first)", compute.ErrInvalidInput)
+				}
+				cfg["raw.idmap"] = rawIDMap
+			} else {
+				delete(cfg, "raw.idmap")
+			}
+		} else if effectivePrivileged && cfg["raw.idmap"] != "" {
+			return models.VM{}, fmt.Errorf("%w: cannot enable security.privileged while raw.idmap is configured (clear raw.idmap first)", compute.ErrInvalidInput)
 		}
 		if req.Nesting != nil {
 			cfg["security.nesting"] = strconv.FormatBool(*req.Nesting)
@@ -375,16 +513,12 @@ func (b *IncusBackend) UpdateDomain(id string, req models.UpdateVMRequest) (mode
 				}
 			}
 		}
-		op, err := b.client.UpdateInstance(id, api.InstancePut{
+		if err := b.updateInstance(id, api.InstancePut{
 			Config:      cfg,
 			Devices:     devices,
 			Profiles:    profiles,
 			Description: inst.Description,
-		}, etag)
-		if err != nil {
-			return models.VM{}, err
-		}
-		if err := waitOperation(op); err != nil {
+		}, etag, waitOperation); err != nil {
 			return models.VM{}, err
 		}
 	}

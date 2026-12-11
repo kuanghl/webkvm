@@ -9,11 +9,13 @@
   import { onMount, onDestroy } from 'svelte';
   import { api, auth } from '$lib/stores/auth.svelte.js';
   import { Button } from '$lib/components/ui/button';
+  import { Card } from '$lib/components/ui/card';
+  import { Skeleton } from '$lib/components/ui/skeleton';
   import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
   import ErrorModal from '$lib/components/ErrorModal.svelte';
   import SmartModal from '$lib/components/SmartModal.svelte';
   import { t } from '../lib/i18n.svelte.js';
-  import { hasPurpose, isIsoOnly } from '$lib/purpose.js';
+  import { hasPurpose, isIncusPool, isIsoOnly } from '$lib/purpose.js';
 
   import StoragePoolsTab from '$lib/components/storage/StoragePoolsTab.svelte';
   import StorageHostDisksTab from '$lib/components/storage/StorageHostDisksTab.svelte';
@@ -26,6 +28,27 @@
 
   // Active Tab: 'pools' | 'host-disks' | 'zfs' | 'vm-disks' | 'lxc-disks' | 'isos' | 'lxc-templates' | 'cloud-init'
   let activeTab = $state('pools');
+
+  // Tab strip overflow: the edge mask only appears on a side that still
+  // has tabs past it, so a row that fits shows no fade.
+  let tabsEl = $state();
+  let tabOverflow = $state({ left: false, right: false });
+
+  function syncTabOverflow() {
+    if (!tabsEl) return;
+    tabOverflow = {
+      left: tabsEl.scrollLeft > 1,
+      right: tabsEl.scrollLeft + tabsEl.clientWidth < tabsEl.scrollWidth - 1,
+    };
+  }
+
+  $effect(() => {
+    if (!tabsEl) return;
+    syncTabOverflow();
+    const observer = new ResizeObserver(syncTabOverflow);
+    observer.observe(tabsEl);
+    return () => observer.disconnect();
+  });
 
   let pools = $state([]);
   let breakdownByPool = $state({});
@@ -107,7 +130,6 @@
     return sum;
   }
   const totalCapacity = $derived(sumDedupedByDevice(pools, 'capacity'));
-  const totalAllocated = $derived(sumDedupedByDevice(pools, 'allocated'));
 
   async function loadBreakdown() {
     try {
@@ -200,31 +222,30 @@
     loading = true;
     error = '';
     try {
-      const [pList, lxcImgs, snips, hostInfo] = await Promise.all([
-        api.listPools().catch(() => []),
-        api.listContainerImages().catch(() => []),
-        api.listCloudInitSnippets().catch(() => []),
-        api.getHostInfo().catch(() => null),
+      const [poolsRes, lxcRes, snipsRes, hostInfoRes] = await Promise.allSettled([
+        api.listPools(),
+        api.listContainerImages(),
+        api.listCloudInitSnippets(),
+        api.getHostInfo(),
       ]);
-      pools = pList || [];
-      if (hostInfo?.pools_dir) hostPoolsDir = hostInfo.pools_dir;
-      lxcImages = lxcImgs || [];
-      cloudInitSnippets = snips || [];
+      if (poolsRes.status === 'fulfilled') {
+        pools = poolsRes.value || [];
+      } else {
+        error = poolsRes.reason?.message || t('storage.loadFailed');
+      }
+      if (lxcRes.status === 'fulfilled') lxcImages = lxcRes.value || [];
+      if (snipsRes.status === 'fulfilled') cloudInitSnippets = snipsRes.value || [];
+      if (hostInfoRes.status === 'fulfilled' && hostInfoRes.value?.pools_dir) {
+        hostPoolsDir = hostInfoRes.value.pools_dir;
+      }
       loadBreakdown();
 
       const diskPools = pools.filter((p) => hasPurpose(p, 'disk'));
       if (!selectedDiskPool || !diskPools.find((p) => p.name === selectedDiskPool)) {
         selectedDiskPool = diskPools[0]?.name || pools[0]?.name || '';
       }
-
-      const lxcList = pools.filter(
-        (p) => hasPurpose(p, 'container') || (p.type && p.type.includes('incus'))
-      );
-      if (!selectedLxcPool || !lxcList.find((p) => p.name === selectedLxcPool)) {
-        selectedLxcPool = lxcList[0]?.name || '';
-      }
     } catch (e) {
-      error = e.message;
+      error = e?.message || t('storage.loadFailed');
     } finally {
       loading = false;
     }
@@ -244,7 +265,7 @@
     if (isIsoOnly(p)) {
       selectedISOPool = p.name;
       switchTab('isos');
-    } else if (hasPurpose(p, 'container') || (p.type && p.type.includes('incus'))) {
+    } else if (isIncusPool(p)) {
       selectedLxcPool = p.name;
       switchTab('lxc-disks');
     } else {
@@ -283,213 +304,260 @@
   </div>
 
   {#if error}
-    <Alert variant="error">{error}</Alert>
+    <Alert variant="error">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <span>{error}</span>
+        <Button type="button" variant="outline" size="sm" onclick={load}>
+          <Icon name="refresh" size={13} class="mr-1" />
+          {t('common.retry')}
+        </Button>
+      </div>
+    </Alert>
   {/if}
 
-  <!-- 4 Clean Metric Cards Strip -->
-  <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-    <StatCard label={t('storage.storagePools')} value={String(pools.length)} hint="KVM + Incus" />
-    <StatCard label={t('storage.usedSpace')} value={formatBytes(totalAllocated)} />
-    <StatCard
-      label={t('storage.totalCapacity')}
-      value={formatBytes(totalCapacity)}
-      hint={totalCapacity > 0
-        ? t('storage.occupiedPct', { pct: Math.round((totalAllocated / totalCapacity) * 100) })
-        : '-'}
-    />
-    <StatCard
-      label={t('storage.tabLxcTemplates')}
-      value={String(lxcImages.length)}
-      hint={t('storage.lxcCachedCount', {
-        n: lxcImages.filter((i) => i.is_local).length,
-      })}
-    />
+  <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+    {#if loading}
+      {#each Array(3) as _, i (i)}
+        <Card class="p-4" role="presentation" aria-hidden="true">
+          <Skeleton class="h-3 w-24 mb-2" />
+          <Skeleton class="h-6 w-16" />
+          <Skeleton class="h-3 w-28 mt-2" />
+        </Card>
+      {/each}
+    {:else}
+      {@const lxcCachedCount = lxcImages.filter((i) => i.is_local).length}
+      <StatCard label={t('storage.storagePools')} value={String(pools.length)} hint="KVM + Incus" />
+      <StatCard label={t('storage.totalCapacity')} value={formatBytes(totalCapacity)} />
+      <StatCard
+        label={t('storage.availableLxcImages')}
+        value={String(lxcImages.length)}
+        hint={t('storage.lxcCatalogCount', {
+          cached: lxcCachedCount,
+          total: lxcImages.length,
+        })}
+      />
+    {/if}
   </div>
 
   <!-- FLAGSHIP HORIZONTAL TAB NAVIGATION BAR -->
   <div class="border border-border rounded-xl bg-card overflow-hidden shadow-sm">
-    <div
-      class="flex items-center gap-1 sm:gap-2 px-3 sm:px-4 border-b border-border bg-muted/15 overflow-x-auto text-xs sm:text-sm font-medium"
-    >
-      <button
-        onclick={() => switchTab('pools')}
-        class="flex items-center gap-2 px-3.5 py-3 border-b-2 transition-all whitespace-nowrap {activeTab ===
-        'pools'
-          ? 'border-accent text-accent font-bold'
-          : 'border-transparent text-muted-foreground hover:text-foreground'}"
+    <!-- Border and background live on the wrapper: the mask that hints
+         "there is more" must not fade the strip's bottom edge. -->
+    <div class="border-b border-border bg-muted/15">
+      <div
+        bind:this={tabsEl}
+        onscroll={syncTabOverflow}
+        style:--fade-left={tabOverflow.left ? '28px' : '0px'}
+        style:--fade-right={tabOverflow.right ? '28px' : '0px'}
+        role="tablist"
+        aria-label={t('storage.title')}
+        class="scroll-fade flex items-center gap-1 sm:gap-1.5 px-3 sm:px-4 overflow-x-auto text-xs sm:text-sm font-medium"
       >
-        <Icon name="hardDrive" size={15} />
-        <span>{t('storage.storagePools')}</span>
-        <span class="px-1.5 py-0.2 rounded-full text-[10px] bg-muted font-mono">{pools.length}</span
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'pools'}
+          onclick={() => switchTab('pools')}
+          class="flex items-center gap-2 px-2.5 py-3 border-b-2 transition whitespace-nowrap shrink-0 [&>svg]:hidden min-[1560px]:[&>svg]:block {activeTab ===
+          'pools'
+            ? 'border-accent text-accent font-bold'
+            : 'border-transparent text-muted-foreground hover:text-foreground'}"
         >
-      </button>
+          <Icon name="hardDrive" size={15} />
+          <span>{t('storage.storagePools')}</span>
+          <span class="px-1.5 py-0.2 rounded-full text-[10px] bg-muted font-mono"
+            >{pools.length}</span
+          >
+        </button>
 
-      <button
-        onclick={() => switchTab('host-disks')}
-        class="flex items-center gap-2 px-3.5 py-3 border-b-2 transition-all whitespace-nowrap {activeTab ===
-        'host-disks'
-          ? 'border-accent text-accent font-bold'
-          : 'border-transparent text-muted-foreground hover:text-foreground'}"
-      >
-        <Icon name="server" size={15} />
-        <span>{t('storage.tabHostDisks')}</span>
-        {#if hostDisks.length > 0}
-          <span class="px-1.5 py-0.2 rounded-full text-[10px] bg-accent/15 text-accent font-mono">
-            {hostDisks.length}
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'host-disks'}
+          onclick={() => switchTab('host-disks')}
+          class="flex items-center gap-2 px-2.5 py-3 border-b-2 transition whitespace-nowrap shrink-0 [&>svg]:hidden min-[1560px]:[&>svg]:block {activeTab ===
+          'host-disks'
+            ? 'border-accent text-accent font-bold'
+            : 'border-transparent text-muted-foreground hover:text-foreground'}"
+        >
+          <Icon name="server" size={15} />
+          <span>{t('storage.tabHostDisks')}</span>
+          {#if hostDisks.length > 0}
+            <span class="px-1.5 py-0.2 rounded-full text-[10px] bg-accent/15 text-accent font-mono">
+              {hostDisks.length}
+            </span>
+          {/if}
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'zfs'}
+          onclick={() => switchTab('zfs')}
+          class="flex items-center gap-2 px-2.5 py-3 border-b-2 transition whitespace-nowrap shrink-0 [&>svg]:hidden min-[1560px]:[&>svg]:block {activeTab ===
+          'zfs'
+            ? 'border-accent text-accent font-bold'
+            : 'border-transparent text-muted-foreground hover:text-foreground'}"
+        >
+          <Icon name="layers" size={15} />
+          <span>{t('storage.tabZfs')}</span>
+          {#if zpools.length > 0}
+            <span class="px-1.5 py-0.2 rounded-full text-[10px] bg-accent/15 text-accent font-mono">
+              {zpools.length}
+            </span>
+          {/if}
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'vm-disks'}
+          onclick={() => switchTab('vm-disks')}
+          class="flex items-center gap-2 px-2.5 py-3 border-b-2 transition whitespace-nowrap shrink-0 [&>svg]:hidden min-[1560px]:[&>svg]:block {activeTab ===
+          'vm-disks'
+            ? 'border-accent text-accent font-bold'
+            : 'border-transparent text-muted-foreground hover:text-foreground'}"
+        >
+          <Icon name="computer" size={15} />
+          <span>{t('storage.tabVmDisks')}</span>
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'lxc-disks'}
+          onclick={() => switchTab('lxc-disks')}
+          class="flex items-center gap-2 px-2.5 py-3 border-b-2 transition whitespace-nowrap shrink-0 [&>svg]:hidden min-[1560px]:[&>svg]:block {activeTab ===
+          'lxc-disks'
+            ? 'border-accent text-accent font-bold'
+            : 'border-transparent text-muted-foreground hover:text-foreground'}"
+        >
+          <Icon name="cpu" size={15} />
+          <span>{t('storage.tabLxcDisks')}</span>
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'isos'}
+          onclick={() => switchTab('isos')}
+          class="flex items-center gap-2 px-2.5 py-3 border-b-2 transition whitespace-nowrap shrink-0 [&>svg]:hidden min-[1560px]:[&>svg]:block {activeTab ===
+          'isos'
+            ? 'border-accent text-accent font-bold'
+            : 'border-transparent text-muted-foreground hover:text-foreground'}"
+        >
+          <Icon name="disc" size={15} />
+          <span>{t('storage.tabIsos')}</span>
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'lxc-templates'}
+          onclick={() => switchTab('lxc-templates')}
+          class="flex items-center gap-2 px-2.5 py-3 border-b-2 transition whitespace-nowrap shrink-0 [&>svg]:hidden min-[1560px]:[&>svg]:block {activeTab ===
+          'lxc-templates'
+            ? 'border-accent text-accent font-bold'
+            : 'border-transparent text-muted-foreground hover:text-foreground'}"
+        >
+          <Icon name="boxes" size={15} />
+          <span>{t('storage.tabLxcTemplates')}</span>
+          <span class="px-1.5 py-0.2 rounded-full text-[10px] bg-success/15 text-success font-mono">
+            {lxcImages.filter((i) => i.is_local).length}
           </span>
-        {/if}
-      </button>
+        </button>
 
-      <button
-        onclick={() => switchTab('zfs')}
-        class="flex items-center gap-2 px-3.5 py-3 border-b-2 transition-all whitespace-nowrap {activeTab ===
-        'zfs'
-          ? 'border-accent text-accent font-bold'
-          : 'border-transparent text-muted-foreground hover:text-foreground'}"
-      >
-        <Icon name="layers" size={15} />
-        <span>{t('storage.tabZfs')}</span>
-        {#if zpools.length > 0}
-          <span class="px-1.5 py-0.2 rounded-full text-[10px] bg-accent/15 text-accent font-mono">
-            {zpools.length}
-          </span>
-        {/if}
-      </button>
-
-      <button
-        onclick={() => switchTab('vm-disks')}
-        class="flex items-center gap-2 px-3.5 py-3 border-b-2 transition-all whitespace-nowrap {activeTab ===
-        'vm-disks'
-          ? 'border-accent text-accent font-bold'
-          : 'border-transparent text-muted-foreground hover:text-foreground'}"
-      >
-        <Icon name="computer" size={15} />
-        <span>{t('storage.tabVmDisks')}</span>
-      </button>
-
-      <button
-        onclick={() => switchTab('lxc-disks')}
-        class="flex items-center gap-2 px-3.5 py-3 border-b-2 transition-all whitespace-nowrap {activeTab ===
-        'lxc-disks'
-          ? 'border-accent text-accent font-bold'
-          : 'border-transparent text-muted-foreground hover:text-foreground'}"
-      >
-        <Icon name="cpu" size={15} />
-        <span>{t('storage.tabLxcDisks')}</span>
-      </button>
-
-      <button
-        onclick={() => switchTab('isos')}
-        class="flex items-center gap-2 px-3.5 py-3 border-b-2 transition-all whitespace-nowrap {activeTab ===
-        'isos'
-          ? 'border-accent text-accent font-bold'
-          : 'border-transparent text-muted-foreground hover:text-foreground'}"
-      >
-        <Icon name="disc" size={15} />
-        <span>{t('storage.tabIsos')}</span>
-        <span class="px-1.5 py-0.2 rounded-full text-[10px] bg-warning/15 text-warning font-mono"
-          >{pools.length > 0 ? '' : '0'}</span
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'cloud-init'}
+          onclick={() => switchTab('cloud-init')}
+          class="flex items-center gap-2 px-2.5 py-3 border-b-2 transition whitespace-nowrap shrink-0 [&>svg]:hidden min-[1560px]:[&>svg]:block {activeTab ===
+          'cloud-init'
+            ? 'border-accent text-accent font-bold'
+            : 'border-transparent text-muted-foreground hover:text-foreground'}"
         >
-      </button>
-
-      <button
-        onclick={() => switchTab('lxc-templates')}
-        class="flex items-center gap-2 px-3.5 py-3 border-b-2 transition-all whitespace-nowrap {activeTab ===
-        'lxc-templates'
-          ? 'border-accent text-accent font-bold'
-          : 'border-transparent text-muted-foreground hover:text-foreground'}"
-      >
-        <Icon name="boxes" size={15} />
-        <span>{t('storage.tabLxcTemplates')}</span>
-        <span class="px-1.5 py-0.2 rounded-full text-[10px] bg-success/15 text-success font-mono">
-          {lxcImages.filter((i) => i.is_local).length}
-        </span>
-      </button>
-
-      <button
-        onclick={() => switchTab('cloud-init')}
-        class="flex items-center gap-2 px-3.5 py-3 border-b-2 transition-all whitespace-nowrap {activeTab ===
-        'cloud-init'
-          ? 'border-accent text-accent font-bold'
-          : 'border-transparent text-muted-foreground hover:text-foreground'}"
-      >
-        <Icon name="fileText" size={15} />
-        <span>{t('storage.tabCloudInit')}</span>
-        <span class="px-1.5 py-0.2 rounded-full text-[10px] bg-muted font-mono"
-          >{cloudInitSnippets.length}</span
-        >
-      </button>
+          <Icon name="fileText" size={15} />
+          <span>{t('storage.tabCloudInit')}</span>
+          <span class="px-1.5 py-0.2 rounded-full text-[10px] bg-muted font-mono"
+            >{cloudInitSnippets.length}</span
+          >
+        </button>
+      </div>
     </div>
 
-    <!-- TAB 1: STORAGE POOLS -->
-    {#if activeTab === 'pools'}
-      <StoragePoolsTab
-        {pools}
-        {breakdownByPool}
-        {hostPoolsDir}
-        bind:showCreatePool
-        onOpenPool={openPoolInTab}
-        onRefresh={load}
-        {askConfirm}
-        {showStorageErr}
-      />
-    {/if}
+    <div role="tabpanel">
+      <!-- TAB 1: STORAGE POOLS -->
+      {#if activeTab === 'pools'}
+        <StoragePoolsTab
+          {pools}
+          {loading}
+          {breakdownByPool}
+          {hostPoolsDir}
+          bind:showCreatePool
+          onOpenPool={openPoolInTab}
+          onRefresh={load}
+          {askConfirm}
+          {showStorageErr}
+        />
+      {/if}
 
-    <!-- TAB 2: HOST PHYSICAL DISKS -->
-    {#if activeTab === 'host-disks'}
-      <StorageHostDisksTab
-        {hostDisks}
-        {hostDisksLoading}
-        {orphanMounts}
-        {raidArrays}
-        {raidLoading}
-        onRefresh={loadHostDisks}
-        onOpenSmart={(disk) => {
-          selectedSmartDisk = disk;
-          showSmartModal = true;
-        }}
-        {askConfirm}
-        {showStorageErr}
-      />
-    {/if}
+      <!-- TAB 2: HOST PHYSICAL DISKS -->
+      {#if activeTab === 'host-disks'}
+        <StorageHostDisksTab
+          {hostDisks}
+          {hostDisksLoading}
+          {orphanMounts}
+          {raidArrays}
+          {raidLoading}
+          onRefresh={loadHostDisks}
+          onOpenSmart={(disk) => {
+            selectedSmartDisk = disk;
+            showSmartModal = true;
+          }}
+          {askConfirm}
+          {showStorageErr}
+        />
+      {/if}
 
-    <!-- TAB 3: ZFS STORAGE -->
-    {#if activeTab === 'zfs'}
-      <StorageZfsTab
-        {zpools}
-        {zvols}
-        {zfsLoading}
-        {hostDisks}
-        onRefresh={loadZfsData}
-        {showStorageErr}
-        {askConfirm}
-      />
-    {/if}
+      <!-- TAB 3: ZFS STORAGE -->
+      {#if activeTab === 'zfs'}
+        <StorageZfsTab
+          {zpools}
+          {zvols}
+          {zfsLoading}
+          {hostDisks}
+          onRefresh={loadZfsData}
+          {showStorageErr}
+          {askConfirm}
+        />
+      {/if}
 
-    <!-- TAB 4: VM DISKS -->
-    {#if activeTab === 'vm-disks'}
-      <StorageVmDisksTab {pools} bind:selectedDiskPool {askConfirm} {showStorageErr} />
-    {/if}
+      <!-- TAB 4: VM DISKS -->
+      {#if activeTab === 'vm-disks'}
+        <StorageVmDisksTab {pools} bind:selectedDiskPool {askConfirm} {showStorageErr} />
+      {/if}
 
-    <!-- TAB 5: LXC DISKS -->
-    {#if activeTab === 'lxc-disks'}
-      <StorageLxcDisksTab {pools} bind:selectedLxcPool {askConfirm} {showStorageErr} />
-    {/if}
+      <!-- TAB 5: LXC DISKS -->
+      {#if activeTab === 'lxc-disks'}
+        <StorageLxcDisksTab {pools} bind:selectedLxcPool {askConfirm} {showStorageErr} />
+      {/if}
 
-    <!-- TAB 6: ISO LIBRARY -->
-    {#if activeTab === 'isos'}
-      <StorageIsosTab {pools} bind:selectedISOPool {askConfirm} {showStorageErr} />
-    {/if}
+      <!-- TAB 6: ISO LIBRARY -->
+      {#if activeTab === 'isos'}
+        <StorageIsosTab {pools} bind:selectedISOPool {askConfirm} {showStorageErr} />
+      {/if}
 
-    <!-- TAB 7: LXC TEMPLATES -->
-    {#if activeTab === 'lxc-templates'}
-      <StorageLxcTemplatesTab {lxcImages} onRefresh={load} {askConfirm} />
-    {/if}
+      <!-- TAB 7: LXC TEMPLATES -->
+      {#if activeTab === 'lxc-templates'}
+        <StorageLxcTemplatesTab {lxcImages} onRefresh={load} {askConfirm} />
+      {/if}
 
-    <!-- TAB 8: CLOUD-INIT STUDIO -->
-    {#if activeTab === 'cloud-init'}
-      <StorageCloudInitTab {cloudInitSnippets} onRefresh={load} {askConfirm} {showStorageErr} />
-    {/if}
+      <!-- TAB 8: CLOUD-INIT STUDIO -->
+      {#if activeTab === 'cloud-init'}
+        <StorageCloudInitTab {cloudInitSnippets} onRefresh={load} {askConfirm} {showStorageErr} />
+      {/if}
+    </div>
   </div>
 </div>
 

@@ -44,8 +44,7 @@
       description: '',
       category: 'custom',
       type: 'user-data',
-      content:
-        '#cloud-config\n# Tu configuración personalizada aquí\npackage_update: true\npackages:\n  - curl\n',
+      content: `#cloud-config\n# ${t('snippets.customConfigPlaceholder')}\npackage_update: true\npackages:\n  - curl\n`,
     };
     showSnippetModal = true;
   }
@@ -65,7 +64,7 @@
   function clonePresetAsCustom(sn) {
     editingSnippet = null;
     snippetInitialForm = {
-      name: sn.name + ' (Personalizado)',
+      name: sn.name + ' (Custom)',
       description: sn.description || '',
       category: sn.category || 'custom',
       type: sn.type || 'user-data',
@@ -144,78 +143,75 @@
   <div class="flex items-center gap-1.5 overflow-x-auto pb-1 text-xs font-medium">
     <button
       onclick={() => (snippetCategoryFilter = 'all')}
-      class="px-3 py-1 rounded-lg transition-all whitespace-nowrap {snippetCategoryFilter === 'all'
-        ? 'bg-accent text-accent-foreground font-bold shadow-xs'
+      class="px-3 py-1 rounded-lg transition whitespace-nowrap {snippetCategoryFilter === 'all'
+        ? 'bg-primary-strong text-primary-foreground font-bold shadow-xs'
         : 'bg-muted/40 text-muted-foreground hover:bg-muted'}"
     >
       {t('storage.filterAll')} ({cloudInitSnippets.length})
     </button>
     <button
       onclick={() => (snippetCategoryFilter = 'containers')}
-      class="px-3 py-1 rounded-lg transition-all whitespace-nowrap {snippetCategoryFilter ===
+      class="px-3 py-1 rounded-lg transition whitespace-nowrap {snippetCategoryFilter ===
       'containers'
-        ? 'bg-accent text-accent-foreground font-bold shadow-xs'
+        ? 'bg-primary-strong text-primary-foreground font-bold shadow-xs'
         : 'bg-muted/40 text-muted-foreground hover:bg-muted'}"
     >
       {t('storage.catContainers')}
     </button>
     <button
       onclick={() => (snippetCategoryFilter = 'kubernetes')}
-      class="px-3 py-1 rounded-lg transition-all whitespace-nowrap {snippetCategoryFilter ===
+      class="px-3 py-1 rounded-lg transition whitespace-nowrap {snippetCategoryFilter ===
       'kubernetes'
-        ? 'bg-accent text-accent-foreground font-bold shadow-xs'
+        ? 'bg-primary-strong text-primary-foreground font-bold shadow-xs'
         : 'bg-muted/40 text-muted-foreground hover:bg-muted'}"
     >
       {t('storage.catKubernetes')}
     </button>
     <button
       onclick={() => (snippetCategoryFilter = 'security')}
-      class="px-3 py-1 rounded-lg transition-all whitespace-nowrap {snippetCategoryFilter ===
-      'security'
-        ? 'bg-accent text-accent-foreground font-bold shadow-xs'
+      class="px-3 py-1 rounded-lg transition whitespace-nowrap {snippetCategoryFilter === 'security'
+        ? 'bg-primary-strong text-primary-foreground font-bold shadow-xs'
         : 'bg-muted/40 text-muted-foreground hover:bg-muted'}"
     >
       {t('storage.catSecurity')}
     </button>
     <button
       onclick={() => (snippetCategoryFilter = 'networking')}
-      class="px-3 py-1 rounded-lg transition-all whitespace-nowrap {snippetCategoryFilter ===
+      class="px-3 py-1 rounded-lg transition whitespace-nowrap {snippetCategoryFilter ===
       'networking'
-        ? 'bg-accent text-accent-foreground font-bold shadow-xs'
+        ? 'bg-primary-strong text-primary-foreground font-bold shadow-xs'
         : 'bg-muted/40 text-muted-foreground hover:bg-muted'}"
     >
       {t('storage.catNetworking')}
     </button>
     <button
       onclick={() => (snippetCategoryFilter = 'monitoring')}
-      class="px-3 py-1 rounded-lg transition-all whitespace-nowrap {snippetCategoryFilter ===
+      class="px-3 py-1 rounded-lg transition whitespace-nowrap {snippetCategoryFilter ===
       'monitoring'
-        ? 'bg-accent text-accent-foreground font-bold shadow-xs'
+        ? 'bg-primary-strong text-primary-foreground font-bold shadow-xs'
         : 'bg-muted/40 text-muted-foreground hover:bg-muted'}"
     >
       {t('storage.catMonitoring')}
     </button>
     <button
       onclick={() => (snippetCategoryFilter = 'web')}
-      class="px-3 py-1 rounded-lg transition-all whitespace-nowrap {snippetCategoryFilter === 'web'
-        ? 'bg-accent text-accent-foreground font-bold shadow-xs'
+      class="px-3 py-1 rounded-lg transition whitespace-nowrap {snippetCategoryFilter === 'web'
+        ? 'bg-primary-strong text-primary-foreground font-bold shadow-xs'
         : 'bg-muted/40 text-muted-foreground hover:bg-muted'}"
     >
       {t('storage.catWeb')}
     </button>
     <button
       onclick={() => (snippetCategoryFilter = 'devops')}
-      class="px-3 py-1 rounded-lg transition-all whitespace-nowrap {snippetCategoryFilter ===
-      'devops'
-        ? 'bg-accent text-accent-foreground font-bold shadow-xs'
+      class="px-3 py-1 rounded-lg transition whitespace-nowrap {snippetCategoryFilter === 'devops'
+        ? 'bg-primary-strong text-primary-foreground font-bold shadow-xs'
         : 'bg-muted/40 text-muted-foreground hover:bg-muted'}"
     >
       {t('storage.catDevops')}
     </button>
     <button
       onclick={() => (snippetCategoryFilter = 'custom')}
-      class="px-3 py-1 rounded-lg transition-all whitespace-nowrap {snippetCategoryFilter ===
-      'custom'
+      class="px-3 py-1 rounded-lg transition whitespace-nowrap {snippetCategoryFilter === 'custom'
         ? 'bg-success text-success-foreground font-bold shadow-xs'
         : 'bg-muted/40 text-muted-foreground hover:bg-muted'}"
     >
@@ -275,13 +271,13 @@
               </div>
               {#if sn.is_preset}
                 <span
-                  class="px-1.5 py-0.5 rounded-full bg-accent/15 text-accent font-mono text-[9px] font-bold border border-accent/30 shrink-0"
+                  class="px-1.5 py-0.5 rounded-full bg-accent/15 text-accent font-mono text-[10px] font-bold border border-accent/30 shrink-0"
                 >
                   {t('storage.presetBadge')}
                 </span>
               {:else}
                 <span
-                  class="px-1.5 py-0.5 rounded-full bg-success/15 text-success font-mono text-[9px] font-bold border border-success/30 shrink-0"
+                  class="px-1.5 py-0.5 rounded-full bg-success/15 text-success font-mono text-[10px] font-bold border border-success/30 shrink-0"
                 >
                   {t('storage.customBadge')}
                 </span>

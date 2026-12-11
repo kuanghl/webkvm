@@ -6,6 +6,7 @@
   let {
     user = $bindable(''),
     password = $bindable(''),
+    sudoNoPassword = $bindable(false),
     hostname = $bindable(''),
     sshKey = $bindable(''),
     ipMode = $bindable('dhcp'),
@@ -66,7 +67,6 @@
           bind:value={password}
           type={showPass ? 'text' : 'password'}
           minlength="6"
-          maxlength="12"
           class="input w-full pr-10"
           placeholder={t('vmCreate.cloudInitPasswordPlaceholder')}
           oninput={() => oninput?.('password')}
@@ -85,6 +85,11 @@
         {t('vmCreate.cloudInitPasswordHelper')}
       </p>
     </div>
+
+    <label class="flex items-center gap-2 text-sm sm:col-span-2">
+      <input type="checkbox" bind:checked={sudoNoPassword} class="w-4 h-4 rounded border-border" />
+      {t('vmCreate.cloudInitSudoNoPassword')}
+    </label>
 
     <!-- Hostname -->
     <div class="sm:col-span-2">
@@ -157,7 +162,7 @@
               id="{idPrefix}-static-ip"
               bind:value={staticIP}
               class="input w-full font-mono text-xs"
-              placeholder="192.168.1.50/24"
+              placeholder="192.168.50.50/24"
             />
           </div>
           <div>
@@ -222,19 +227,23 @@
               <button
                 type="button"
                 aria-pressed={isSelected}
+                title={sn.id === 'preset-ansible' ? t('vmCreate.cloudInitAnsibleSudo') : undefined}
                 onclick={() => toggleSnippet(sn.id)}
-                class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium border transition-all cursor-pointer {isSelected
-                  ? 'bg-accent text-accent-foreground border-accent font-semibold shadow-xs'
+                class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium border transition cursor-pointer {isSelected
+                  ? 'bg-primary-strong text-primary-foreground border-accent font-semibold shadow-xs'
                   : 'bg-card text-muted-foreground hover:text-foreground hover:bg-muted border-border'}"
               >
                 <Icon name={isSelected ? 'check' : 'plus'} size={12} />
                 <span>{sn.name}</span>
                 {#if sn.is_preset}
-                  <span class="text-[9px] px-1 py-0.2 rounded bg-black/20 font-mono">PRESET</span>
+                  <span class="text-[10px] px-1 py-0.2 rounded bg-black/20 font-mono">PRESET</span>
                 {/if}
               </button>
             {/each}
           </div>
+          {#if !customUserData && selectedSnippetIds.includes('preset-ansible')}
+            <p class="text-xs text-warning" role="status">{t('vmCreate.cloudInitAnsibleSudo')}</p>
+          {/if}
         </div>
       {/if}
 

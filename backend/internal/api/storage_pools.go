@@ -2,6 +2,7 @@ package api
 
 import (
 	"fmt"
+	"log/slog"
 	"net/http"
 	"path/filepath"
 	"regexp"
@@ -145,6 +146,7 @@ func (h *Handler) GetStorageBreakdown(w http.ResponseWriter, r *http.Request) {
 			out = append(out, b)
 			continue
 		}
+		var volumeBytes int64
 		for _, v := range vols {
 			if v.IsSnapshot {
 				continue
@@ -165,6 +167,13 @@ func (h *Handler) GetStorageBreakdown(w http.ResponseWriter, r *http.Request) {
 			default:
 				b.OtherBytes += size
 			}
+			volumeBytes += size
+		}
+		// Incus reports no per-volume usage for dir pools. The pool's walked
+		// content is the same figure the card shows, so the bar can split it
+		// against free space instead of drawing an empty pool.
+		if volumeBytes == 0 && p.Allocated > 0 && compute.HasPurpose(p.Purpose, compute.PoolPurposeContainer) {
+			b.DiskBytes = p.Allocated
 		}
 		out = append(out, b)
 	}
@@ -189,6 +198,25 @@ func (h *Handler) CreatePool(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	isContainerPool := req.Purpose == compute.PoolPurposeContainer || req.Purpose == "lxc" || strings.HasPrefix(req.Type, "incus-") || req.Type == "container"
+	// Fail closed: without the Incus secondary this used to create a
+	// libvirt dir pool labelled "container", which the wizard then offered
+	// as a real container pool (and the create fell through to KVM).
+	if isContainerPool && req.Type != "iscsi" && !h.canCreateContainers() {
+		jsonErrCode(w, http.StatusConflict, "container_backend_unavailable",
+			"no Incus container backend is available on this host (disabled, or its daemon/socket is unreachable); install/start Incus before creating a container pool")
+		return
+	}
+	// The container-pool form says the path is optional and defaults to the
+	// data dir. Enforce that promise: an empty path used to reach the libvirt
+	// XML validator and fail with `invalid target path "" (must be absolute)`.
+	// Only a directory-backed container pool takes a folder. A zfs, btrfs or
+	// lvm pool names a dataset or a device, and inventing a path there sent
+	// that path as the pool's source.
+	if isContainerPool && (req.Type == "" || req.Type == "dir" || req.Type == "incus-dir") &&
+		req.Path == "" &&
+		!strings.Contains(req.Name, "/") && !strings.Contains(req.Name, "..") {
+		req.Path = filepath.Join(h.cfg.DataDir, "pools", req.Name)
+	}
 	if req.Type == "iscsi" {
 		if req.Path == "" {
 			req.Path = "/dev/disk/by-path"
@@ -254,6 +282,12 @@ func (h *Handler) CreatePool(w http.ResponseWriter, r *http.Request) {
 	}
 	pool, err := h.compute.CreateStoragePool(r.Context(), req)
 	if err != nil {
+		// The client gets the message, but the request log only records the
+		// status. Without this line a 500 from the pool form leaves no clue
+		// about which pool, which backend and which path failed.
+		slog.Error("pool_create_failed",
+			"name", req.Name, "type", req.Type, "purpose", req.Purpose,
+			"path", req.Path, "err", err)
 		jsonErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -399,9 +433,15 @@ func (h *Handler) DeletePool(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	vols, err := h.compute.ListStorageVolumes(name)
-	if err != nil && !strings.Contains(err.Error(), "not found") && !strings.Contains(err.Error(), "not active") {
-		jsonErr(w, http.StatusInternalServerError, err.Error())
-		return
+	if err != nil {
+		if isNotFoundError(err) {
+			jsonErr(w, http.StatusNotFound, err.Error())
+			return
+		}
+		if !strings.Contains(err.Error(), "not active") {
+			jsonErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
 	}
 	var allAtts []models.VolumeAttachment
 	for _, v := range vols {

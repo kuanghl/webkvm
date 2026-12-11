@@ -125,8 +125,8 @@ func TestLoadNoDotEnvFile(t *testing.T) {
 	if cfg.Port != 8080 {
 		t.Errorf("default Port: want 8080, got %d", cfg.Port)
 	}
-	if cfg.BindAddr != "127.0.0.1" {
-		t.Errorf("default BindAddr: want 127.0.0.1, got %q", cfg.BindAddr)
+	if cfg.BindAddr != "0.0.0.0" {
+		t.Errorf("default BindAddr: want 0.0.0.0, got %q", cfg.BindAddr)
 	}
 }
 
@@ -188,8 +188,8 @@ func TestLoadMissingFieldsDotEnv(t *testing.T) {
 	if cfg.Port != 8080 {
 		t.Errorf("Port: want 8080, got %d", cfg.Port)
 	}
-	if cfg.BindAddr != "127.0.0.1" {
-		t.Errorf("BindAddr: want 127.0.0.1, got %q", cfg.BindAddr)
+	if cfg.BindAddr != "0.0.0.0" {
+		t.Errorf("BindAddr: want 0.0.0.0, got %q", cfg.BindAddr)
 	}
 }
 
@@ -268,5 +268,77 @@ func TestLoadCORSDefaultsToSameOrigin(t *testing.T) {
 	}
 	if cfg.CORSOrigin != "" {
 		t.Fatalf("CORSOrigin default = %q, want empty", cfg.CORSOrigin)
+	}
+}
+
+func TestPoolsDirOverride(t *testing.T) {
+	cfg := &Config{DataDir: "/opt/webkvm", PoolsRoot: "/var/lib/webkvm/pools"}
+	if got := cfg.PoolsDir(); got != "/var/lib/webkvm/pools" {
+		t.Fatalf("PoolsDir = %q", got)
+	}
+	if got := cfg.DiskPoolPath(); got != "/var/lib/webkvm/pools/webkvm-disks" {
+		t.Fatalf("DiskPoolPath = %q", got)
+	}
+	cfg.PoolsRoot = ""
+	if got := cfg.PoolsDir(); got != "/opt/webkvm/pools" {
+		t.Fatalf("fallback PoolsDir = %q", got)
+	}
+}
+
+func TestLoadDisableAppArmor(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("DATA_DIR", dir)
+
+	t.Setenv("WEBKVM_DISABLE_APPARMOR", "0")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.DisableAppArmor {
+		t.Fatal("DisableAppArmor should be false with WEBKVM_DISABLE_APPARMOR=0")
+	}
+
+	t.Setenv("WEBKVM_DISABLE_APPARMOR", "1")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.DisableAppArmor {
+		t.Fatal("DisableAppArmor should be true with WEBKVM_DISABLE_APPARMOR=1")
+	}
+}
+
+func TestLoadSecureCookiesPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name, env, dotenv string
+		secure, set       bool
+	}{
+		{name: "unset leaves the transport fallback available", secure: true},
+		{name: "dotenv enables Secure", dotenv: "true", secure: true, set: true},
+		{name: "dotenv disables Secure", dotenv: "false", set: true},
+		{name: "environment overrides dotenv", env: "false", dotenv: "true", set: true},
+		{name: "environment enables Secure", env: "true", secure: true, set: true},
+		{name: "unrecognized environment retains secure default", env: "invalid", secure: true, set: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Chdir(dir)
+			t.Setenv("DATA_DIR", dir)
+			t.Setenv("WEBKVM_COOKIE_SECURE", tc.env)
+			if tc.dotenv != "" {
+				if err := os.WriteFile(".env", []byte("WEBKVM_COOKIE_SECURE="+tc.dotenv+"\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			cfg, err := Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.SecureCookies != tc.secure || cfg.SecureCookiesSet != tc.set {
+				t.Errorf("SecureCookies = %t, SecureCookiesSet = %t; want %t, %t",
+					cfg.SecureCookies, cfg.SecureCookiesSet, tc.secure, tc.set)
+			}
+		})
 	}
 }
