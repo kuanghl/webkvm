@@ -16,10 +16,17 @@ const listVMs = vi.hoisted(() =>
   ])
 );
 
+const getVNCTicket = vi.hoisted(() => vi.fn().mockResolvedValue({ vnc_ticket: 'vt-tok' }));
+const getVNCWsUrl = vi.hoisted(() =>
+  vi.fn((id, ticket, node, hv) => `wss://host/api/vms/${id}/vnc?vt=${ticket}&node=${node}&hv=${hv}`)
+);
+
 vi.mock('$lib/stores/auth.svelte.js', () => ({
   api: {
     listVMs,
     getVncTicket: vi.fn().mockResolvedValue({ ticket: 't1' }),
+    getVNCTicket,
+    getVNCWsUrl,
   },
   auth: { isLoggedIn: false, role: 'admin', isAdmin: () => true },
 }));
@@ -49,6 +56,15 @@ describe('MultiView accessibility and i18n', () => {
     target?.remove();
     localStorage.clear();
     setLocale('en');
+  });
+
+  it('gives a single station the entire grid without overwriting the preferred columns', async () => {
+    localStorage.setItem('webkvm.multiview.cols.v3', '4');
+    app = mount(MultiView, { target });
+    await settle();
+    const grid = target.querySelector('[style*="grid-template-columns"]');
+    expect(grid.style.gridTemplateColumns).toContain('repeat(1,');
+    expect(localStorage.getItem('webkvm.multiview.cols.v3')).toBe('4');
   });
 
   it('exposes accessible broadcast trigger, menu, and tile action labels in spacious mode', async () => {
@@ -112,5 +128,42 @@ describe('MultiView accessibility and i18n', () => {
     expect(
       target.querySelector(`input[type="range"][aria-label="${t('multiview.heightTooltip')}"]`)
     ).not.toBeNull();
+  });
+
+  it('uses RemoteVncConsole for remote-node VMs and iframe for local VMs', async () => {
+    listVMs.mockResolvedValueOnce([
+      {
+        id: 'vm-local',
+        name: 'vm-local',
+        state: 'running',
+        vcpus: 2,
+        ram_mb: 2048,
+        type: 'kvm',
+      },
+      {
+        id: 'Ubuntu-Harrnes',
+        name: 'Ubuntu-Harrnes',
+        state: 'running',
+        vcpus: 4,
+        ram_mb: 4096,
+        type: 'kvm',
+        hypervisor: 'kvm',
+        node: 'webkvm2',
+        node_id: 'node-2',
+      },
+    ]);
+
+    app = mount(MultiView, { target });
+    await settle();
+    await settle();
+
+    expect(getVNCTicket).toHaveBeenCalledWith('vm-local', '', '');
+    expect(getVNCTicket).toHaveBeenCalledWith('Ubuntu-Harrnes', 'webkvm2', 'kvm');
+
+    // Local VM keeps /console/ iframe
+    expect(target.querySelector('iframe[data-vm-id="vm-local"]')).not.toBeNull();
+    // Remote VM must NOT use /console/ iframe; it uses RemoteVncConsole
+    expect(target.querySelector('iframe[data-vm-id="Ubuntu-Harrnes"]')).toBeNull();
+    expect(target.querySelector('[data-testid="remote-vnc-screen"]')).not.toBeNull();
   });
 });

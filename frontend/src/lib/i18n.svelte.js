@@ -243,6 +243,12 @@ export const messages = {
       },
     },
     apiErrors: {
+      residual:
+        'Running on {active}. A stopped definition remains on {inactive}. Check both nodes before retrying.',
+      thawFailed:
+        'Critical backup failure. The guest may still be frozen. Check guest-fsfreeze-status immediately.',
+      diskFull: 'Insufficient disk space. Free space on the indicated filesystem before retrying.',
+      missingZstd: 'Install zstd on the WebKVM host before restoring.',
       invalidName: 'The node name is not valid. Use letters, digits, dots, dashes or underscores.',
       localNode: 'The local node cannot be disabled, deleted or have its address changed.',
       installInProgress:
@@ -299,10 +305,88 @@ export const messages = {
       name: 'WebKVM',
       tagline: 'Sign in to manage virtual machines',
     },
+    clusterMove: {
+      title: 'Cluster Move & HA',
+      subtitle:
+        'Move KVM VMs and Incus containers across cluster nodes in bulk, including HA workloads.',
+      manageNodesHa: 'Nodes & HA',
+      cardKvmTitle: 'KVM / libvirt',
+      nodesOnline: 'Online nodes',
+      sharedNetfs: 'Shared NFS pools',
+      none: 'None',
+      cardIncusTitle: 'Incus Cluster',
+      membersOnline: 'Online members',
+      selectNode: 'Select',
+      cardHaTitle: 'High Availability (Pacemaker)',
+      haStatus: 'HA module',
+      haEnabled: 'Enabled',
+      haDisabled: 'Disabled',
+      haManagedCount: 'HA-managed workloads',
+      haHintEnabled:
+        'HA workloads are moved through Pacemaker so the cluster never fights the move.',
+      haHintDisabled: 'Enable the HA module under Nodes if you need automatic failover.',
+      batchTitle: 'Bulk Move',
+      batchDesc: 'Select instances below, pick a destination node, and run them sequentially.',
+      targetNode: 'Destination node / member',
+      optKvmLive: 'KVM: live migration when running',
+      optKvmShared: 'KVM: move stopped local disks to {pool} first',
+      optKvmNoShared: 'KVM: no shared netfs pool detected',
+      allowStorageStop: 'KVM: allow shutdown and restart when moving local disks',
+      checkLocation: 'Check the instance location and state before restarting.',
+      optIncusAuto: 'Incus: auto-stop, move, and restart running containers',
+      optIncusLive: 'Incus: live migration for VMs on shared pools',
+      selectedCount: '{count} selected',
+      moveToSharedBtn: 'Move local disks to {pool} ({count})',
+      sharedKvmOnly: 'KVM only (Incus uses webkvm-incus)',
+      sharedLocalOnly: 'Run from {node} WebKVM to move its local disks',
+      alreadyShared: 'Already on {pool}',
+      sharedBatchDone: '{ok} VM(s) moved to {pool}',
+      moveSelectedBtn: 'Move selected ({count})',
+      movingBtn: 'Moving...',
+      tableTitle: 'Cluster Workloads',
+      searchPlaceholder: 'Search instance or node...',
+      filterAllNodes: 'All nodes',
+      filterAllTypes: 'All types',
+      filterAllStates: 'All states',
+      stateRunning: 'Running',
+      stateStopped: 'Stopped',
+      bridgesLocal: 'Active bridges',
+      colInstance: 'Instance',
+      colRoute: 'Route & Plan',
+      colNode: 'Node',
+      colStorage: 'Storage & Path',
+      colNetwork: 'Networks',
+      colHa: 'HA',
+      colStatus: 'Status',
+      empty: 'No instances match the current filters.',
+      alreadyOnTarget: 'Already on target',
+      planHa: 'Move via Pacemaker HA',
+      planStop: 'Stop',
+      planStart: 'Start',
+      planTransfer: 'Transfer volume',
+      planLive: 'Live move',
+      planMoveStorage: 'Move disk to {pool}',
+      planOfflineMigrate: 'Offline migrate',
+      planLiveShared: 'Live migrate (shared storage)',
+      planLiveCopy: 'Live migrate (block copy)',
+      warnLocalIso: 'Local ISO attached — detach before migrating',
+      netOk: 'OK on target',
+      netMissing: 'Missing {net} on {node}',
+      stepHaMove: 'Moving via Pacemaker HA...',
+      stepStop: 'Stopping instance...',
+      stepMoveStorage: 'Moving disks to {pool}...',
+      stepMove: 'Moving member...',
+      stepMigrate: 'Migrating VM...',
+      stepStart: 'Starting on destination...',
+      done: 'Moved',
+      batchDone: '{ok} instance(s) moved to {target}',
+      batchPartial: '{ok} moved, {fail} failed (check status column)',
+    },
     nav: {
       main: 'Main',
       migrationGroup: 'Import & Migration',
       migration: 'Migration',
+      clusterMove: 'Cluster Move & HA',
       system: 'System',
       vms: 'Virtual Machines',
       machines: 'Remote Access',
@@ -507,6 +591,7 @@ export const messages = {
       create: 'Create VM',
       searchPlaceholder: 'Search VMs…',
       viewGrid: 'Cards View',
+      viewCompact: 'Compact cards',
       viewTable: 'Table View',
       nodeCol: 'Node',
       allNodes: 'All Nodes',
@@ -607,6 +692,7 @@ export const messages = {
       ip: 'IP',
       vCpuRam: '{vcpus} vCPU · {ram}',
       cpu: 'CPU',
+      fleetOverview: 'Fleet metrics',
       fleetCpu: 'CPU (fleet avg)',
       fleetRam: 'Memory (fleet avg)',
       fleetDisk: 'Disk I/O (fleet)',
@@ -1691,6 +1777,7 @@ export const messages = {
       vmPoweredOffConsole: 'Virtual Machine is powered off',
       vmPoweredOffConsoleDesc: 'Start the virtual machine to connect to the graphical console.',
       serialConsole: 'Serial Console',
+      containerShell: 'Terminal Shell (xterm)',
       serialConsoleTitle: 'Serial console',
       serialStartHint: 'The serial console opens here once the machine is running.',
       appCredentials: 'App Credentials',
@@ -2058,6 +2145,8 @@ export const messages = {
       nothingToSave: 'Nothing to save',
       networkInterfaceUpdated: 'Network interface updated',
       settingsUpdated: 'Settings updated',
+      dangerActions: 'Disruptive actions',
+      usageValue: '{value} used',
       forceOffTitle: 'Force off VM?',
       forceOffDesc: 'May cause data loss. Use only if the VM is unresponsive.',
       forceRebootTitle: 'Force reboot VM?',
@@ -2068,7 +2157,7 @@ export const messages = {
       deleteVmDescOff: 'This will permanently delete the VM configuration.',
       deleteCtTitle: 'Delete Container?',
       deleteCtDescRunning:
-        'Stop this container before deleting it. Deletion permanently removes its root disk and CANNOT be undone.',
+        'This container is currently running — it will be force-stopped and permanently deleted along with its root disk. This action CANNOT be undone.',
       deleteCtDescOff:
         'This will permanently delete the container configuration and its root disk. This action CANNOT be undone.',
       deleteCtConfirm: 'Delete Container',
@@ -2094,6 +2183,9 @@ export const messages = {
       actionStarted: 'started',
       actionShutDown: 'shut down',
       actionNotConfirmed: 'shutdown requested, not confirmed',
+      shutdownUnconfirmedTitle: 'Graceful shutdown not confirmed',
+      shutdownUnconfirmedDesc:
+        'The guest OS did not shut down in time (ACPI or guest agent may be unavailable). Force power off now?',
       deviceStillAttached:
         'The device is still attached to the running VM. Nothing was changed. Restart the VM or try again.',
       actionRebooted: 'rebooted',
@@ -2366,6 +2458,11 @@ export const messages = {
       deleteIsoDesc: 'This will permanently delete the file.',
       resize: 'Resize',
       downloadingButton: 'Downloading...',
+      downloadPause: 'Pause',
+      downloadResume: 'Resume',
+      downloadCancel: 'Cancel',
+      downloadPaused: 'Paused',
+      downloadCancelled: 'Download cancelled',
       tabVmDisks: 'VM Disks (KVM)',
       tabHostDisks: 'Physical Disks',
       tabZfs: 'ZFS',
@@ -3377,6 +3474,16 @@ export const messages = {
       backgroundDeployTitle: 'Automated background deployment (Experimental)',
     },
     appstore: {
+      kvmBase: 'KVM cloud image',
+      kvmBaseChoose: 'Choose a cloud image',
+      kvmBaseRequired: 'Choose a KVM cloud image before saving.',
+
+      imageEdit: 'Edit disk image',
+      imageRequired: 'Image name and URL are required',
+      imageURL: 'Image URL',
+      imageFormat: 'Disk format',
+      imageCompression: 'Compression',
+
       officialTab: 'WebKVM official',
       communityTab: 'Community (helper scripts)',
       viewInstance: 'View instance',
@@ -3842,10 +3949,29 @@ export const messages = {
       noSchedules: 'No backup schedules yet.',
       noJobs: 'No backup jobs yet.',
       addSchedule: 'Add schedule',
+      editSchedule: 'Edit schedule',
+      scheduleVerify: 'Verify each backup (restore and start)',
+      scheduleVerifyHelp: 'A passed result requires the guest agent.',
+      lastVerification: 'Latest verification',
+      verifyRefresh: 'Refresh',
+      verifyLoading: 'Loading verification results...',
+      verifyResultsError: 'Could not load verification results',
+      verifyEmpty: 'No backup verifications yet.',
+      verifyPartial: 'Started, but the guest agent did not respond',
+      verifyErrorDetail: 'Error details',
+      verifyCleanupError: 'Cleanup error',
       targetsCount: 'Targets ({n})',
       filesCount: 'Files',
       schedulesCount: 'Schedules ({n})',
       jobsCount: 'Jobs ({n})',
+      panelConfigTab: 'Panel Config',
+      panelBackupTitle: 'WebKVM panel configuration backup (/opt/webkvm)',
+      panelBackupDesc:
+        'Saves a tar.gz snapshot of WebKVM settings (users, JWT key, pools metadata, groups, audit log and covers — no VM disks or ISOs) to /mnt/webkvm-backup on the host.',
+      panelBackupAction: 'Back up panel config',
+      panelBackupUnmounted:
+        'Nothing is mounted at /mnt/webkvm-backup. This optional backup writes panel config to a host SMB mount; VM backups in the other tabs work independently.',
+      panelBackupEmpty: 'No panel configuration backups found yet on host {host}.',
       running: 'Running…',
       remove: 'Remove',
       type: 'Type',
@@ -4292,6 +4418,9 @@ export const messages = {
         'WebAuthn requires HTTPS or localhost, and a domain name (not an IP address) per W3C standards.',
       twoFATitle: 'Two-Factor Authentication (2FA / TOTP)',
       twoFAActive: '2FA Active',
+      factorOff: '2FA disabled',
+      factorOn: '2FA enabled',
+      accountStatus: 'Account status',
       twoFAInactive: 'Inactive',
       twoFADesc:
         'Protect your account with an extra layer of security by requiring a 6-digit code generated by your mobile app (Google Authenticator, Authy, Microsoft Authenticator or 1Password).',
@@ -4625,6 +4754,9 @@ export const messages = {
         clusterExistsBody:
           'A cluster is already configured on this node; the wizard will not touch it. Remove it manually first if you really want to start over.',
         blockersTitle: 'Fix this before continuing',
+        hostsFix: 'Fix this node\u2019s hostname',
+        hostsFixHint: 'Maps it to the real address and stops cloud-init from undoing it.',
+        hostsFixed: 'Hostname now resolves to {addr}.',
         warningsTitle: 'Warnings',
         planOk: 'The plan is valid for {count} nodes.',
         checks: 'Detailed checks',
@@ -6082,6 +6214,9 @@ export const messages = {
       autoRefresh: 'Auto-refresh',
       refreshTitle: 'Refresh records',
       exportCsvTitle: 'Export to CSV',
+      verify: 'Verify integrity',
+      verifyOk: 'Chain intact',
+      verifyBroken: 'Chain broken',
       exportCsv: 'Export CSV',
       searchPlaceholder: 'Search by user, action, IP, resource or error…',
       filter: 'Filter',
@@ -6268,6 +6403,61 @@ export const messages = {
           'SSH works but libvirt does not answer on the node. Check that libvirtd is running there.',
         remote_unsupported: "This action is only available from that node's own WebKVM.",
         remote_forbidden: 'Only administrators can work with VMs on other nodes.',
+        migration_dest_machine_unsupported:
+          'The destination node QEMU version does not support this VM machine type or emulator. Use an older machine version or align QEMU versions across nodes.',
+        migration_hostdev_passthrough:
+          'The VM has physical PCI/USB passthrough devices attached, which cannot be migrated or are missing on the destination node. Detach them before migrating.',
+        migration_security_label:
+          'The destination node security driver (SELinux or AppArmor) rejected the VM security label or disk context. Check confinement settings on the destination.',
+        migration_dest_no_space:
+          'The destination node ran out of disk space during migration. Free up space on the target storage and try again.',
+        migration_transfer_failed:
+          'The migration data transfer was interrupted before completion. Check network stability between the nodes and try again.',
+        migration_offline_running:
+          'Shut down the VM before migrating offline, or enable live migration while it is running.',
+        migration_virgl_not_migratable:
+          'The VM has 3D acceleration enabled (virtio-vga-gl / virgl), which cannot be live-migrated. Disable 3D acceleration in Hardware & Settings, or shut down the VM and migrate it offline.',
+        migration_dest_video_unsupported:
+          'The destination node does not support 3D/OpenGL video (virtio-vga-gl). Disable 3D acceleration in Hardware & Settings (use standard virtio/vga/qxl) or install qemu-system-gui/EGL on the destination.',
+        migration_dest_spice_unsupported:
+          'The destination node does not support SPICE graphics or spicevmc channels. Switch the VM display to VNC only in Hardware & Settings or install SPICE/qemu-system-gui on the destination.',
+        migration_dest_unsupported_config:
+          'The destination node QEMU/libvirt rejected a device or configuration on this VM (video, graphics, sound, or controller). Review Hardware & Settings or install missing QEMU modules on the destination.',
+        migration_dest_cpu_incompatible:
+          "The VM's CPU model or flags are incompatible with the destination host CPU. Switch the CPU mode to a compatible model (e.g. qemu64) or shut down the VM before migrating.",
+        migration_dest_network_missing:
+          'A network bridge required by the VM does not exist on the destination node. Create the matching bridge there or update the VM network interface.',
+        migration_dest_firmware_missing:
+          'UEFI (OVMF) or TPM (swtpm) firmware required by the VM is missing on the destination node. Install the required firmware packages on the destination.',
+        migration_dest_storage_missing:
+          'The destination node does not have the VM disk or ISO at the same path. Move the disk to shared storage or eject local ISOs first, then try again.',
+        migration_storage_permission:
+          'The destination node cannot open or lock the VM disk image (permission denied or write lock held). Check shared storage permissions (libvirt-qemu:libvirt-qemu) and ensure no other VM is using it.',
+        migration_unsafe_cache:
+          'Live migration was blocked because a disk uses writeback/unsafe caching. Set disk cache to none or shut down the VM for offline migration.',
+        migration_dest_already_exists:
+          'A VM with the same name or UUID already exists on the destination node.',
+        migration_dest_no_memory:
+          'The destination node does not have enough free RAM (or hugepages) to host this VM.',
+        vm_busy: 'The VM is busy with another operation. Wait for it to finish and try again.',
+        migration_ssh_auth_failed:
+          'SSH authentication or host key verification failed between the nodes. Check /root/.ssh/known_hosts and authorized_keys on both hosts.',
+        migration_dest_unreachable:
+          'The source node could not reach the destination migration port (49152-49215). Check connectivity and firewall rules between both nodes.',
+        migration_failed:
+          'The migration failed and the VM stayed on the source node. Check the server log for details.',
+        cluster_live_criu_unsupported:
+          'Live migration is not supported for this container (CRIU missing or stateful stop disabled). Stop it or enable auto-stop/restart.',
+        cluster_dest_network_missing:
+          'A network bridge required by the container does not exist on the target member.',
+        cluster_dest_storage_missing:
+          'The container storage pool is missing or unavailable on the target member.',
+        cluster_dest_no_space: 'The target cluster member ran out of disk space during the move.',
+        cluster_instance_busy:
+          'The container is busy with another operation. Wait for it to finish and try again.',
+        cluster_dest_unreachable:
+          'Could not reach the target cluster member over the cluster network.',
+        cluster_operation_failed: 'The cluster operation failed. Check the server log for details.',
         invalid_hv: 'Invalid hypervisor selector (expected kvm or incus).',
         vm_not_running: 'The VM is not running, so it has no console. Start it first.',
         ticket_scope:
@@ -6367,11 +6557,48 @@ export const messages = {
         live: 'Live migration (no downtime)',
         liveHint:
           'Only virtual machines can move while running. It needs compatible CPUs on both members.',
+        liveNeedsSharedPool:
+          'Requires a shared storage pool (linstor, ceph, or cephfs). Stop the VM to move it.',
         mustStop: 'The instance is running. Stop it first, then move it.',
         mustStopLive: 'It is running: turn on live migration or stop it first.',
+        autoStopRestart: 'Stop automatically, move, and start on destination',
+        autoStopRestartHint:
+          'Stops the instance cleanly, moves it to the selected member, and starts it back up.',
+        stopTimeout: 'Timed out waiting for the instance to stop before moving.',
         noTargets: 'There is no other online member to move it to.',
         submit: 'Move',
         success: '{name} moved to {member}',
+      },
+      migrate: {
+        button: 'Migrate to node',
+        title: 'Migrate VM to another node',
+        desc: 'Pick the destination KVM/libvirt node for {name}.',
+        node: 'Destination node',
+        routeLabel: 'Route',
+        currentNode: 'Current node',
+        currentStorage: 'Current storage',
+        storageShared: 'shared',
+        storageLocal: 'local',
+        live: 'Live migration (no downtime)',
+        liveHint: 'Keeps the VM running while transferring memory and state.',
+        liveDisabled: 'Start the VM to use live migration.',
+        live3DBlocked:
+          '3D acceleration is enabled on this VM (virtio-vga-gl). Live migration is not supported with 3D: disable 3D in Hardware & Settings, or shut down the VM to migrate it offline.',
+        offlineNeedsStop:
+          'Shut down the VM before migrating offline (uncheck live migration only after the VM is stopped).',
+        sharedStorage: 'Shared storage (same disk path on both nodes)',
+        sharedStorageHint:
+          'Enable when disks live on a shared NFS/SMB pool mounted at the same path on both hosts.',
+        moveToShared: 'Move disks to shared pool ({pool}) first',
+        moveToSharedHint:
+          'Relocates local disks to the shared NFS pool before migrating so the destination node can access them.',
+        offlineNeedsShared:
+          'Offline migration requires shared storage so the destination node can access the disk.',
+        targetOffline: 'The selected destination node is offline.',
+        targetDraining: 'The selected destination node is draining.',
+        noTargets: 'No other enabled KVM node is available.',
+        submit: 'Migrate',
+        success: '{name} migrated to {node}',
       },
       member: {
         evacuate: 'Evacuate',
@@ -7331,6 +7558,13 @@ export const messages = {
       },
     },
     apiErrors: {
+      residual:
+        'En ejecución en {active}. Queda una definición apagada en {inactive}. Comprueba ambos nodos antes de reintentar.',
+      thawFailed:
+        'Fallo crítico de copia. El invitado podría seguir congelado. Comprueba guest-fsfreeze-status de inmediato.',
+      diskFull:
+        'Espacio insuficiente. Libera espacio en el sistema de archivos indicado antes de reintentar.',
+      missingZstd: 'Instala zstd en el host WebKVM antes de restaurar.',
       invalidName:
         'El nombre del nodo no es válido. Usa letras, dígitos, puntos, guiones o guiones bajos.',
       localNode: 'El nodo local no se puede deshabilitar, eliminar ni cambiar de dirección.',
@@ -7393,10 +7627,87 @@ export const messages = {
       name: 'WebKVM',
       tagline: 'Inicia sesión para gestionar máquinas virtuales',
     },
+    clusterMove: {
+      title: 'Mover en Clúster y HA',
+      subtitle: 'Mueve VMs KVM y contenedores Incus entre nodos en lote, incluyendo cargas con HA.',
+      manageNodesHa: 'Nodos y HA',
+      cardKvmTitle: 'KVM / libvirt',
+      nodesOnline: 'Nodos en línea',
+      sharedNetfs: 'Pools NFS compartidos',
+      none: 'Ninguno',
+      cardIncusTitle: 'Clúster Incus',
+      membersOnline: 'Miembros en línea',
+      selectNode: 'Seleccionar',
+      cardHaTitle: 'Alta Disponibilidad (Pacemaker)',
+      haStatus: 'Módulo HA',
+      haEnabled: 'Habilitado',
+      haDisabled: 'Deshabilitado',
+      haManagedCount: 'Cargas bajo HA',
+      haHintEnabled:
+        'Las cargas HA se mueven vía Pacemaker para que el clúster no pelee la ubicación.',
+      haHintDisabled: 'Activa el módulo HA en Nodos si necesitas failover automático.',
+      batchTitle: 'Movimiento Masivo',
+      batchDesc: 'Marca las instancias abajo, elige el nodo destino y ejecútalas en secuencia.',
+      targetNode: 'Nodo / miembro de destino',
+      optKvmLive: 'KVM: migración en vivo si está en marcha',
+      optKvmShared: 'KVM: mover primero discos locales parados a {pool}',
+      optKvmNoShared: 'KVM: sin pool netfs compartido detectado',
+      allowStorageStop: 'KVM: permitir apagar y arrancar al mover discos locales',
+      checkLocation: 'Comprueba el nodo y el estado de la instancia antes de arrancarla.',
+      optIncusAuto: 'Incus: parar, mover y arrancar automáticamente si está en marcha',
+      optIncusLive: 'Incus: migración en vivo para VMs en pools compartidos',
+      selectedCount: '{count} seleccionada(s)',
+      moveToSharedBtn: 'Mover discos locales a {pool} ({count})',
+      sharedKvmOnly: 'Solo KVM (Incus usa webkvm-incus)',
+      sharedLocalOnly: 'Ábrelo desde el WebKVM de {node} para mover sus discos locales',
+      alreadyShared: 'Ya está en {pool}',
+      sharedBatchDone: '{ok} VM(s) movida(s) a {pool}',
+      moveSelectedBtn: 'Mover seleccionadas ({count})',
+      movingBtn: 'Moviendo...',
+      tableTitle: 'Cargas del Clúster',
+      searchPlaceholder: 'Buscar instancia o nodo...',
+      filterAllNodes: 'Todos los nodos',
+      filterAllTypes: 'Todos los tipos',
+      filterAllStates: 'Todos los estados',
+      stateRunning: 'En marcha',
+      stateStopped: 'Paradas',
+      bridgesLocal: 'Puentes activos',
+      colInstance: 'Instancia',
+      colRoute: 'Ruta y Plan',
+      colNode: 'Nodo',
+      colStorage: 'Almacenamiento y Ruta',
+      colNetwork: 'Redes',
+      colHa: 'HA',
+      colStatus: 'Estado',
+      empty: 'Ninguna instancia coincide con los filtros.',
+      alreadyOnTarget: 'Ya está en destino',
+      planHa: 'Mover vía Pacemaker HA',
+      planStop: 'Parar',
+      planStart: 'Arrancar',
+      planTransfer: 'Transferir volumen',
+      planLive: 'Mover en vivo',
+      planMoveStorage: 'Mover disco a {pool}',
+      planOfflineMigrate: 'Migrar en frío',
+      planLiveShared: 'Migrar en vivo (compartido)',
+      planLiveCopy: 'Migrar en vivo (copia de disco)',
+      warnLocalIso: 'ISO local adjunta — expúlsala antes de migrar',
+      netOk: 'OK en destino',
+      netMissing: 'Falta {net} en {node}',
+      stepHaMove: 'Moviendo vía Pacemaker HA...',
+      stepStop: 'Parando instancia...',
+      stepMoveStorage: 'Moviendo discos a {pool}...',
+      stepMove: 'Moviendo miembro...',
+      stepMigrate: 'Migrando VM...',
+      stepStart: 'Arrancando en destino...',
+      done: 'Movida',
+      batchDone: '{ok} instancia(s) movida(s) a {target}',
+      batchPartial: '{ok} movida(s), {fail} con error (revisa la columna Estado)',
+    },
     nav: {
       main: 'Principal',
       migrationGroup: 'Importación y Migración',
       migration: 'Migración',
+      clusterMove: 'Mover en Clúster y HA',
       system: 'Sistema',
       vms: 'Máquinas Virtuales',
       machines: 'Acceso remoto',
@@ -7601,6 +7912,7 @@ export const messages = {
       create: 'Crear VM',
       searchPlaceholder: 'Buscar VMs…',
       viewGrid: 'Vista de tarjetas',
+      viewCompact: 'Tarjetas compactas',
       viewTable: 'Vista de tabla',
       nodeCol: 'Nodo',
       allNodes: 'Todos los nodos',
@@ -7701,6 +8013,7 @@ export const messages = {
       ip: 'IP',
       vCpuRam: '{vcpus} vCPU · {ram}',
       cpu: 'CPU',
+      fleetOverview: 'Métricas de la flota',
       fleetCpu: 'CPU (media flota)',
       fleetRam: 'Memoria (media flota)',
       fleetDisk: 'E/S de disco (flota)',
@@ -8804,6 +9117,7 @@ export const messages = {
       vmPoweredOffConsole: 'La máquina virtual está apagada',
       vmPoweredOffConsoleDesc: 'Inicia la máquina virtual para conectar con la consola gráfica.',
       serialConsole: 'Consola serial',
+      containerShell: 'Consola Shell (xterm)',
       serialConsoleTitle: 'Consola serial',
       serialStartHint: 'La consola serie se abre aquí cuando la máquina está en marcha.',
       appCredentials: 'Credenciales de la app',
@@ -9180,6 +9494,8 @@ export const messages = {
       nothingToSave: 'Nada que guardar',
       networkInterfaceUpdated: 'Interfaz de red actualizada',
       settingsUpdated: 'Ajustes actualizados',
+      dangerActions: 'Acciones de riesgo',
+      usageValue: 'En uso · {value}',
       forceOffTitle: '¿Apagado forzado de la VM?',
       forceOffDesc: 'Puede causar pérdida de datos. Úsalo solo si la VM no responde.',
       forceRebootTitle: '¿Reinicio forzado de la VM?',
@@ -9191,7 +9507,7 @@ export const messages = {
       deleteVmDescOff: 'Esto borrará permanentemente la configuración de la VM.',
       deleteCtTitle: '¿Borrar el contenedor?',
       deleteCtDescRunning:
-        'Apaga este contenedor antes de eliminarlo. La eliminación borra su disco raíz de forma permanente y NO se puede deshacer.',
+        'Este contenedor está en marcha: se detendrá a la fuerza y se eliminará de forma permanente junto con su disco raíz. Esta acción NO se puede deshacer.',
       deleteCtDescOff:
         'Esto eliminará de forma permanente la configuración del contenedor y su disco raíz. Esta acción NO se puede deshacer.',
       deleteCtConfirm: 'Borrar contenedor',
@@ -9219,6 +9535,9 @@ export const messages = {
       deviceStillAttached:
         'El dispositivo sigue conectado a la VM en marcha. No se ha cambiado nada. Reinicia la VM o inténtalo de nuevo.',
       actionNotConfirmed: 'apagado solicitado, no confirmado',
+      shutdownUnconfirmedTitle: 'Apagado ordenado no confirmado',
+      shutdownUnconfirmedDesc:
+        'El sistema operativo invitado no se apagó a tiempo (ACPI o guest agent pueden no estar disponibles). ¿Forzar el apagado ahora?',
       actionRebooted: 'reiniciada',
       actionForceRebooted: 'reinicio forzado',
       actionSuspended: 'suspendida',
@@ -9493,6 +9812,11 @@ export const messages = {
       deleteIsoDesc: 'Esto borrará permanentemente el archivo.',
       resize: 'Redimensionar',
       downloadingButton: 'Descargando...',
+      downloadPause: 'Pausar',
+      downloadResume: 'Reanudar',
+      downloadCancel: 'Cancelar',
+      downloadPaused: 'Pausada',
+      downloadCancelled: 'Descarga cancelada',
       tabVmDisks: 'Discos VM (KVM)',
       tabHostDisks: 'Discos Físicos',
       tabZfs: 'ZFS',
@@ -10517,6 +10841,16 @@ export const messages = {
       backgroundDeployTitle: 'Despliegue automatizado en segundo plano (Experimental)',
     },
     appstore: {
+      kvmBase: 'Imagen cloud para KVM',
+      kvmBaseChoose: 'Elige una imagen cloud',
+      kvmBaseRequired: 'Elige una imagen cloud para KVM antes de guardar.',
+
+      imageEdit: 'Editar imagen de disco',
+      imageRequired: 'El nombre y la URL de la imagen son obligatorios',
+      imageURL: 'URL de la imagen',
+      imageFormat: 'Formato del disco',
+      imageCompression: 'Compresión',
+
       officialTab: 'Oficiales WebKVM',
       communityTab: 'Comunitarias (Helper Scripts)',
       viewInstance: 'Ver instancia',
@@ -10979,10 +11313,29 @@ export const messages = {
       noSchedules: 'Aún no hay programaciones de copia.',
       noJobs: 'Aún no hay trabajos de copia.',
       addSchedule: 'Añadir programación',
+      editSchedule: 'Editar programación',
+      scheduleVerify: 'Verificar cada copia (restaura y arranca)',
+      scheduleVerifyHelp: 'Para obtener passed se necesita el agente invitado.',
+      lastVerification: 'Última verificación',
+      verifyRefresh: 'Actualizar',
+      verifyLoading: 'Cargando resultados de verificación...',
+      verifyResultsError: 'No se pudieron cargar las verificaciones',
+      verifyEmpty: 'Todavía no hay verificaciones de copias.',
+      verifyPartial: 'Arrancó, pero el agente invitado no respondió',
+      verifyErrorDetail: 'Detalle del error',
+      verifyCleanupError: 'Error de limpieza',
       targetsCount: 'Destinos ({n})',
       filesCount: 'Archivos',
       schedulesCount: 'Programaciones ({n})',
       jobsCount: 'Trabajos ({n})',
+      panelConfigTab: 'Configuración del panel',
+      panelBackupTitle: 'Copia de configuración del panel (/opt/webkvm)',
+      panelBackupDesc:
+        'Guarda un tar.gz con la configuración de WebKVM (usuarios, clave JWT, ajustes, grupos, auditoría, portadas y metadatos de pools; sin discos de VMs ni ISOs) en /mnt/webkvm-backup del host.',
+      panelBackupAction: 'Respaldar panel',
+      panelBackupUnmounted:
+        'No hay ningún recurso montado en /mnt/webkvm-backup. Esta copia opcional guarda la configuración del panel en un montaje SMB del host; las copias de VMs de las otras pestañas funcionan de forma independiente.',
+      panelBackupEmpty: 'Aún no hay copias de configuración del panel en el host {host}.',
       running: 'En marcha…',
       remove: 'Eliminar',
       type: 'Tipo',
@@ -11431,6 +11784,9 @@ export const messages = {
         'WebAuthn requiere HTTPS o localhost, y un nombre de dominio (no una dirección IP) según el estándar W3C.',
       twoFATitle: 'Autenticación en Dos Factores (2FA / TOTP)',
       twoFAActive: '2FA Activo',
+      factorOff: '2FA desactivado',
+      factorOn: '2FA activado',
+      accountStatus: 'Estado de la cuenta',
       twoFAInactive: 'Inactivo',
       twoFADesc:
         'Protege tu cuenta con una capa extra de seguridad requiriendo un código de 6 dígitos generado por tu aplicación móvil (Google Authenticator, Authy, Microsoft Authenticator o 1Password).',
@@ -11772,6 +12128,9 @@ export const messages = {
         clusterExistsBody:
           'Ya hay un clúster configurado en este nodo; el asistente no lo tocará. Elimínalo manualmente antes si de verdad quieres empezar de cero.',
         blockersTitle: 'Soluciona esto antes de continuar',
+        hostsFix: 'Corregir el hostname de este nodo',
+        hostsFixHint: 'Lo mapea a su dirección real y evita que cloud-init lo deshaga.',
+        hostsFixed: 'El hostname ya resuelve a {addr}.',
         warningsTitle: 'Avisos',
         planOk: 'El plan es válido para {count} nodos.',
         checks: 'Comprobaciones detalladas',
@@ -13262,6 +13621,9 @@ export const messages = {
       autoRefresh: 'Auto-refresco',
       refreshTitle: 'Refrescar registros',
       exportCsvTitle: 'Exportar a CSV',
+      verify: 'Verificar integridad',
+      verifyOk: 'Cadena intacta',
+      verifyBroken: 'Cadena rota',
       exportCsv: 'Exportar CSV',
       searchPlaceholder: 'Buscar por usuario, acción, IP, recurso o error…',
       filter: 'Filtrar',
@@ -13452,6 +13814,64 @@ export const messages = {
           'SSH funciona pero libvirt no responde en el nodo. Comprueba que libvirtd está en marcha allí.',
         remote_unsupported: 'Esta acción solo está disponible desde el WebKVM de ese nodo.',
         remote_forbidden: 'Solo los administradores pueden trabajar con VMs de otros nodos.',
+        migration_dest_machine_unsupported:
+          'La versión de QEMU del nodo destino no soporta el tipo de máquina o emulador de esta VM. Usa una versión de máquina anterior o iguala las versiones de QEMU entre nodos.',
+        migration_hostdev_passthrough:
+          'La VM tiene dispositivos físicos PCI/USB en passthrough que no se pueden migrar o no existen en el destino. Desconéctalos antes de migrar.',
+        migration_security_label:
+          'El controlador de seguridad del nodo destino (SELinux o AppArmor) rechazó la etiqueta de seguridad de la VM o del disco.',
+        migration_dest_no_space:
+          'El nodo destino se quedó sin espacio en disco durante la migración. Libera espacio en el almacenamiento destino e inténtalo de nuevo.',
+        migration_transfer_failed:
+          'La transferencia de la migración se interrumpió antes de completarse. Revisa la estabilidad de la red entre los nodos e inténtalo de nuevo.',
+        migration_offline_running:
+          'Apaga la VM antes de migrar en frío o activa la migración en vivo mientras está encendida.',
+        migration_virgl_not_migratable:
+          'La VM tiene activada la aceleración 3D (virtio-vga-gl / virgl), que no se puede migrar en vivo. Desactívala en Hardware y Ajustes o apaga la VM y migra en frío.',
+        migration_dest_video_unsupported:
+          'El nodo destino no soporta vídeo 3D/OpenGL (virtio-vga-gl). Desactiva la aceleración 3D en Hardware y Ajustes (usa virtio normal, vga o qxl) o instala qemu-system-gui/EGL en el destino.',
+        migration_dest_spice_unsupported:
+          'El nodo destino no soporta gráficos SPICE ni canales spicevmc. Cambia la consola gráfica de la VM a solo VNC en Hardware y Ajustes o instala SPICE/qemu-system-gui en el destino.',
+        migration_dest_unsupported_config:
+          'El QEMU/libvirt del nodo destino rechazó un dispositivo o configuración de esta VM (vídeo, gráficos, sonido o controladora). Revisa Hardware y Ajustes o instala los módulos QEMU que falten en el destino.',
+        migration_dest_cpu_incompatible:
+          'El modelo o las flags de CPU de la VM no son compatibles con el procesador del nodo destino. Cambia el modo de CPU a un modelo compatible (ej. qemu64) o apaga la VM antes de migrar.',
+        migration_dest_network_missing:
+          'Falta un puente de red (bridge) en el nodo destino requerido por esta VM. Crea ese bridge en el destino o cambia la interfaz de red de la VM.',
+        migration_dest_firmware_missing:
+          'Falta el firmware UEFI (OVMF) o TPM (swtpm) en el nodo destino. Instala los paquetes de firmware necesarios en el destino.',
+        migration_dest_storage_missing:
+          'El nodo destino no encuentra el disco o la ISO de la VM en la misma ruta. Mueve el disco a almacenamiento compartido o expulsa las ISOs locales antes de migrar.',
+        migration_storage_permission:
+          'El nodo destino no puede abrir o bloquear el disco de la VM (permiso denegado o disco en uso). Revisa los permisos del almacenamiento compartido (libvirt-qemu:libvirt-qemu).',
+        migration_unsafe_cache:
+          'Se bloqueó la migración en vivo porque un disco usa caché writeback/no segura. Pon la caché del disco en none o apaga la VM para migrar en frío.',
+        migration_dest_already_exists:
+          'Ya existe una VM con el mismo nombre o UUID en el nodo destino.',
+        migration_dest_no_memory:
+          'El nodo destino no tiene suficiente RAM libre (o hugepages) para alojar esta VM.',
+        vm_busy:
+          'La VM está ocupada con otra operación. Espera a que termine e inténtalo de nuevo.',
+        migration_ssh_auth_failed:
+          'Falló la autenticación SSH o la clave de host entre los nodos. Revisa /root/.ssh/known_hosts y authorized_keys en ambos equipos.',
+        migration_dest_unreachable:
+          'El nodo origen no pudo conectar al puerto de migración del destino (49152-49215). Revisa la red y el firewall entre ambos nodos.',
+        migration_failed:
+          'La migración falló y la VM permaneció en el nodo origen. Revisa el registro del servidor para más detalles.',
+        cluster_live_criu_unsupported:
+          'No se soporta la migración en vivo para este contenedor (falta CRIU o stateful stop). Detén el contenedor o activa detener y reanudar.',
+        cluster_dest_network_missing:
+          'Falta un puente de red requerido por el contenedor en el miembro destino.',
+        cluster_dest_storage_missing:
+          'El pool de almacenamiento del contenedor no existe o no está disponible en el miembro destino.',
+        cluster_dest_no_space:
+          'El miembro destino se quedó sin espacio en disco durante el traslado.',
+        cluster_instance_busy:
+          'El contenedor está ocupado con otra operación. Espera a que termine e inténtalo de nuevo.',
+        cluster_dest_unreachable:
+          'No se pudo contactar con el miembro destino por la red del clúster.',
+        cluster_operation_failed:
+          'La operación de clúster falló. Revisa el registro del servidor para más detalles.',
         invalid_hv: 'Selector de hipervisor no válido (se esperaba kvm o incus).',
         vm_not_running: 'La VM no está en marcha, así que no tiene consola. Enciéndela primero.',
         ticket_scope:
@@ -13551,11 +13971,48 @@ export const messages = {
         live: 'Migración en vivo (sin parada)',
         liveHint:
           'Solo las máquinas virtuales pueden moverse en marcha. Requiere CPUs compatibles en ambos miembros.',
+        liveNeedsSharedPool:
+          'Requiere un pool de almacenamiento compartido (linstor, ceph o cephfs). Para la VM para moverla.',
         mustStop: 'La instancia está en marcha. Párala primero y luego muévela.',
         mustStopLive: 'Está en marcha: activa la migración en vivo o páralá primero.',
+        autoStopRestart: 'Parar automáticamente, mover y arrancar en destino',
+        autoStopRestartHint:
+          'Detiene la instancia de forma ordenada, la mueve al miembro seleccionado y la vuelve a arrancar.',
+        stopTimeout: 'Tiempo agotado esperando a que se detenga la instancia antes de moverla.',
         noTargets: 'No hay otro miembro en línea al que moverla.',
         submit: 'Mover',
         success: '{name} movida a {member}',
+      },
+      migrate: {
+        button: 'Migrar a nodo',
+        title: 'Migrar VM a otro nodo',
+        desc: 'Elige el nodo KVM/libvirt de destino para {name}.',
+        node: 'Nodo de destino',
+        routeLabel: 'Ruta',
+        currentNode: 'Nodo actual',
+        currentStorage: 'Almacenamiento actual',
+        storageShared: 'compartido',
+        storageLocal: 'local',
+        live: 'Migración en vivo (sin parada)',
+        liveHint: 'Mantiene la VM en marcha mientras transfiere memoria y estado.',
+        liveDisabled: 'Arranca la VM para usar migración en vivo.',
+        live3DBlocked:
+          'Esta VM tiene activada la aceleración 3D (virtio-vga-gl). La migración en vivo no admite 3D: desactívala en Hardware y Ajustes o apaga la VM para migrar en frío.',
+        offlineNeedsStop:
+          'Apaga la VM antes de migrar en frío (desmarca la migración en vivo solo con la VM parada).',
+        sharedStorage: 'Almacenamiento compartido (misma ruta de disco en ambos nodos)',
+        sharedStorageHint:
+          'Actívalo cuando los discos estén en un pool NFS/SMB montado en la misma ruta en ambos hosts.',
+        moveToShared: 'Mover primero los discos al pool compartido ({pool})',
+        moveToSharedHint:
+          'Mueve los discos locales al pool NFS compartido antes de migrar para que el nodo destino pueda acceder a ellos.',
+        offlineNeedsShared:
+          'La migración en frío requiere almacenamiento compartido para que el destino acceda al disco.',
+        targetOffline: 'El nodo de destino seleccionado está desconectado.',
+        targetDraining: 'El nodo de destino seleccionado está en modo drenaje.',
+        noTargets: 'No hay otro nodo KVM habilitado disponible.',
+        submit: 'Migrar',
+        success: '{name} migrada a {node}',
       },
       member: {
         evacuate: 'Evacuar',
@@ -14535,6 +14992,13 @@ export const messages = {
       },
     },
     apiErrors: {
+      residual:
+        'En execució a {active}. Queda una definició apagada a {inactive}. Comprova els dos nodes abans de tornar-ho a provar.',
+      thawFailed:
+        'Error crític de còpia. El convidat podria continuar congelat. Comprova guest-fsfreeze-status immediatament.',
+      diskFull:
+        'Espai insuficient. Allibera espai al sistema de fitxers indicat abans de tornar-ho a provar.',
+      missingZstd: 'Instal·la zstd al host WebKVM abans de restaurar.',
       invalidName:
         'El nom del node no és vàlid. Usa lletres, dígits, punts, guions o guions baixos.',
       localNode: 'El node local no es pot deshabilitar, eliminar ni canviar d’adreça.',
@@ -14596,10 +15060,87 @@ export const messages = {
       name: 'WebKVM',
       tagline: 'Inicia sessió per gestionar màquines virtuals',
     },
+    clusterMove: {
+      title: 'Mou en Clúster i HA',
+      subtitle: 'Mou VMs KVM i contenidors Incus entre nodes en lot, incloent càrregues amb HA.',
+      manageNodesHa: 'Nodes i HA',
+      cardKvmTitle: 'KVM / libvirt',
+      nodesOnline: 'Nodes en línia',
+      sharedNetfs: 'Pools NFS compartits',
+      none: 'Cap',
+      cardIncusTitle: 'Clúster Incus',
+      membersOnline: 'Membres en línia',
+      selectNode: 'Selecciona',
+      cardHaTitle: 'Alta Disponibilitat (Pacemaker)',
+      haStatus: 'Mòdul HA',
+      haEnabled: 'Habilitat',
+      haDisabled: 'Deshabilitat',
+      haManagedCount: 'Càrregues sota HA',
+      haHintEnabled:
+        'Les càrregues HA es mouen via Pacemaker perquè el clúster no lluiti per la ubicació.',
+      haHintDisabled: 'Activa el mòdul HA a Nodes si necessites failover automàtic.',
+      batchTitle: 'Moviment Massiu',
+      batchDesc: 'Marca les instàncies a sota, tria el node destí i executa-les en seqüència.',
+      targetNode: 'Node / membre de destinació',
+      optKvmLive: 'KVM: migració en viu si està en marxa',
+      optKvmShared: 'KVM: mou primer discos locals aturats a {pool}',
+      optKvmNoShared: 'KVM: sense pool netfs compartit detectat',
+      allowStorageStop: 'KVM: permet apagar i arrencar quan es mouen discos locals',
+      checkLocation: 'Comprova el node i l’estat de la instància abans d’arrencar-la.',
+      optIncusAuto: 'Incus: atura, mou i arrenca automàticament si està en marxa',
+      optIncusLive: 'Incus: migració en viu per a VMs en pools compartits',
+      selectedCount: '{count} seleccionada(es)',
+      moveToSharedBtn: 'Mou discos locals a {pool} ({count})',
+      sharedKvmOnly: 'Només KVM (Incus fa servir webkvm-incus)',
+      sharedLocalOnly: 'Obre-ho des del WebKVM de {node} per moure els seus discos locals',
+      alreadyShared: 'Ja és a {pool}',
+      sharedBatchDone: '{ok} VM(s) moguda(es) a {pool}',
+      moveSelectedBtn: 'Mou seleccionades ({count})',
+      movingBtn: 'Movent...',
+      tableTitle: 'Càrregues del Clúster',
+      searchPlaceholder: 'Cerca instància o node...',
+      filterAllNodes: 'Tots els nodes',
+      filterAllTypes: 'Tots els tipus',
+      filterAllStates: 'Tots els estats',
+      stateRunning: 'En marxa',
+      stateStopped: 'Aturades',
+      bridgesLocal: 'Ponts actius',
+      colInstance: 'Instància',
+      colRoute: 'Ruta i Pla',
+      colNode: 'Node',
+      colStorage: 'Emmagatzematge i Ruta',
+      colNetwork: 'Xarxes',
+      colHa: 'HA',
+      colStatus: 'Estat',
+      empty: 'Cap instància coincideix amb els filtres.',
+      alreadyOnTarget: 'Ja és a la destinació',
+      planHa: 'Mou via Pacemaker HA',
+      planStop: 'Atura',
+      planStart: 'Arrenca',
+      planTransfer: 'Transfereix volum',
+      planLive: 'Mou en viu',
+      planMoveStorage: 'Mou disc a {pool}',
+      planOfflineMigrate: 'Migra en fred',
+      planLiveShared: 'Migra en viu (compartit)',
+      planLiveCopy: 'Migra en viu (còpia de disc)',
+      warnLocalIso: 'ISO local adjunta — expulsa-la abans de migrar',
+      netOk: 'OK a destinació',
+      netMissing: 'Falta {net} a {node}',
+      stepHaMove: 'Movent via Pacemaker HA...',
+      stepStop: 'Aturant instància...',
+      stepMoveStorage: 'Movent discos a {pool}...',
+      stepMove: 'Movent membre...',
+      stepMigrate: 'Migrant VM...',
+      stepStart: 'Arrencant a la destinació...',
+      done: 'Moguda',
+      batchDone: '{ok} instància(es) moguda(es) a {target}',
+      batchPartial: '{ok} moguda(es), {fail} amb error (revisa la columna Estat)',
+    },
     nav: {
       main: 'Principal',
       migrationGroup: 'Importació i Migració',
       migration: 'Migració',
+      clusterMove: 'Mou en Clúster i HA',
       system: 'Sistema',
       vms: 'Màquines Virtuals',
       machines: 'Accés remot',
@@ -14804,6 +15345,7 @@ export const messages = {
       create: 'Crea VM',
       searchPlaceholder: 'Cerca VMs…',
       viewGrid: 'Vista de targetes',
+      viewCompact: 'Targetes compactes',
       viewTable: 'Vista de taula',
       nodeCol: 'Node',
       allNodes: 'Tots els nodes',
@@ -14904,6 +15446,7 @@ export const messages = {
       ip: 'IP',
       vCpuRam: '{vcpus} vCPU · {ram}',
       cpu: 'CPU',
+      fleetOverview: 'Mètriques de la flota',
       fleetCpu: 'CPU (mitjana flota)',
       fleetRam: 'Memòria (mitjana flota)',
       fleetDisk: 'E/S de disc (flota)',
@@ -16006,6 +16549,7 @@ export const messages = {
       vmPoweredOffConsole: 'La màquina virtual està apagada',
       vmPoweredOffConsoleDesc: 'Inicia la màquina virtual per connectar amb la consola gràfica.',
       serialConsole: 'Consola sèrie',
+      containerShell: 'Consola Shell (xterm)',
       serialConsoleTitle: 'Consola sèrie',
       serialStartHint: "La consola sèrie s'obre aquí quan la màquina està en marxa.",
       appCredentials: "Credencials de l'app",
@@ -16383,6 +16927,8 @@ export const messages = {
       nothingToSave: 'Res per desar',
       networkInterfaceUpdated: 'Interfície de xarxa actualitzada',
       settingsUpdated: 'Configuració actualitzada',
+      dangerActions: 'Accions de risc',
+      usageValue: 'En ús · {value}',
       forceOffTitle: '¿Apagament forçat de la VM?',
       forceOffDesc: 'Pot causar pèrdua de dades. Fes-lo servir només si la VM no respon.',
       forceRebootTitle: '¿Reinici forçat de la VM?',
@@ -16393,7 +16939,7 @@ export const messages = {
       deleteVmDescOff: 'Això esborrarà permanentment la configuració de la VM.',
       deleteCtTitle: '¿Esborrar el contenidor?',
       deleteCtDescRunning:
-        "Atura aquest contenidor abans d'eliminar-lo. L'eliminació esborra el disc arrel de manera permanent i NO es pot desfer.",
+        "Aquest contenidor està en marxa: s'aturarà a la força i s'eliminarà de manera permanent juntament amb el disc arrel. Aquesta acció NO es pot desfer.",
       deleteCtDescOff:
         'Això eliminarà de manera permanent la configuració del contenidor i el seu disc arrel. Aquesta acció NO es pot desfer.',
       deleteCtConfirm: 'Esborra contenidor',
@@ -16421,6 +16967,9 @@ export const messages = {
         "El dispositiu continua connectat a la VM en marxa. No s'ha canviat res. Reinicia la VM o torna-ho a provar.",
       actionShutDown: 'apagada',
       actionNotConfirmed: 'apagada sol·licitada, no confirmada',
+      shutdownUnconfirmedTitle: 'Apagada ordenada no confirmada',
+      shutdownUnconfirmedDesc:
+        "El sistema operatiu convidat no s'ha aturat a temps (ACPI o guest agent poden no estar disponibles). Voleu forçar l'apagada ara?",
       actionRebooted: 'reiniciada',
       actionForceRebooted: 'reinici forçat',
       actionSuspended: 'suspesa',
@@ -16697,6 +17246,11 @@ export const messages = {
       deleteIsoDesc: 'Això esborrarà permanentment el fitxer.',
       resize: 'Redimensiona',
       downloadingButton: 'Descarregant...',
+      downloadPause: 'Pausa',
+      downloadResume: 'Reprèn',
+      downloadCancel: 'Cancel·la',
+      downloadPaused: 'Pausada',
+      downloadCancelled: 'Descàrrega cancel·lada',
       tabVmDisks: 'Discos VM (KVM)',
       tabHostDisks: 'Discos Físics',
       tabZfs: 'ZFS',
@@ -17722,6 +18276,16 @@ export const messages = {
       backgroundDeployTitle: 'Desplegament automatitzat en segon pla (Experimental)',
     },
     appstore: {
+      kvmBase: 'Imatge cloud per a KVM',
+      kvmBaseChoose: 'Tria una imatge cloud',
+      kvmBaseRequired: 'Tria una imatge cloud per a KVM abans de desar.',
+
+      imageEdit: 'Edita la imatge de disc',
+      imageRequired: 'El nom i l’URL de la imatge són obligatoris',
+      imageURL: 'URL de la imatge',
+      imageFormat: 'Format del disc',
+      imageCompression: 'Compressió',
+
       officialTab: 'Oficials WebKVM',
       communityTab: 'Comunitàries (Helper Scripts)',
       viewInstance: 'Veure instància',
@@ -18185,10 +18749,29 @@ export const messages = {
       noSchedules: 'Encara no hi ha programacions de còpia.',
       noJobs: 'Encara no hi ha treballs de còpia.',
       addSchedule: 'Afegeix programació',
+      editSchedule: 'Edita la programació',
+      scheduleVerify: 'Verifica cada còpia (restaura i arrenca)',
+      scheduleVerifyHelp: "Per obtenir passed cal l'agent convidat.",
+      lastVerification: 'Última verificació',
+      verifyRefresh: 'Actualitza',
+      verifyLoading: 'Carregant els resultats de verificació...',
+      verifyResultsError: 'No s’han pogut carregar les verificacions',
+      verifyEmpty: 'Encara no hi ha verificacions de còpies.',
+      verifyPartial: "Ha arrencat, però l'agent convidat no ha respost",
+      verifyErrorDetail: "Detall de l'error",
+      verifyCleanupError: 'Error de neteja',
       targetsCount: 'Destins ({n})',
       filesCount: 'Fitxers',
       schedulesCount: 'Programacions ({n})',
       jobsCount: 'Treballs ({n})',
+      panelConfigTab: 'Configuració del panell',
+      panelBackupTitle: 'Còpia de configuració del panell (/opt/webkvm)',
+      panelBackupDesc:
+        'Desa un tar.gz amb la configuració de WebKVM (usuaris, clau JWT, ajustos, grups, auditoria, portades i metadades de pools; sense discs de VMs ni ISOs) a /mnt/webkvm-backup del host.',
+      panelBackupAction: 'Fes còpia del panell',
+      panelBackupUnmounted:
+        'No hi ha cap recurs muntat a /mnt/webkvm-backup. Aquesta còpia opcional desa la configuració del panell en un muntatge SMB del host; les còpies de VMs de les altres pestanyes funcionen de manera independent.',
+      panelBackupEmpty: 'Encara no hi ha còpies de configuració del panell al host {host}.',
       running: 'En marxa…',
       remove: 'Elimina',
       type: 'Tipus',
@@ -18640,6 +19223,9 @@ export const messages = {
         "WebAuthn requereix HTTPS o localhost, i un nom de domini (no una adreça IP) segons l'estàndard W3C.",
       twoFATitle: 'Autenticació en Dos Factors (2FA / TOTP)',
       twoFAActive: '2FA Actiu',
+      factorOff: '2FA desactivat',
+      factorOn: '2FA activat',
+      accountStatus: 'Estat del compte',
       twoFAInactive: 'Inactiu',
       twoFADesc:
         'Protegeix el teu compte amb una capa extra de seguretat requerint un codi de 6 dígits generat per la teva aplicació mòbil (Google Authenticator, Authy, Microsoft Authenticator o 1Password).',
@@ -18983,6 +19569,9 @@ export const messages = {
         clusterExistsBody:
           'Ja hi ha un clúster configurat en aquest node; l’assistent no el tocarà. Elimina’l manualment abans si de debò vols començar de zero.',
         blockersTitle: 'Soluciona això abans de continuar',
+        hostsFix: "Corregeix el hostname d'aquest node",
+        hostsFixHint: 'El mapeja a la seua adreça real i evita que cloud-init ho desfaça.',
+        hostsFixed: 'El hostname ja resol a {addr}.',
         warningsTitle: 'Avisos',
         planOk: 'El pla és vàlid per a {count} nodes.',
         checks: 'Comprovacions detallades',
@@ -20470,6 +21059,9 @@ export const messages = {
       autoRefresh: 'Auto-refresc',
       refreshTitle: 'Refresca els registres',
       exportCsvTitle: 'Exporta a CSV',
+      verify: 'Verifica la integritat',
+      verifyOk: 'Cadena intacta',
+      verifyBroken: 'Cadena trencada',
       exportCsv: 'Exporta CSV',
       searchPlaceholder: 'Cerca per usuari, acció, IP, recurs o error…',
       filter: 'Filtra',
@@ -20659,6 +21251,62 @@ export const messages = {
           "SSH funciona però libvirt no respon al node. Comprova que libvirtd s'està executant allà.",
         remote_unsupported: "Aquesta acció només està disponible des del WebKVM d'aquest node.",
         remote_forbidden: "Només els administradors poden treballar amb VMs d'altres nodes.",
+        migration_dest_machine_unsupported:
+          'La versió de QEMU del node destí no admet el tipus de màquina o emulador d’aquesta VM. Usa una versió de màquina anterior o iguala les versions de QEMU entre nodes.',
+        migration_hostdev_passthrough:
+          'La VM té dispositius físics PCI/USB en passthrough que no es poden migrar o no existeixen al destí. Desconnecta’ls abans de migrar.',
+        migration_security_label:
+          'El controlador de seguretat del node destí (SELinux o AppArmor) ha rebutjat l’etiqueta de seguretat de la VM o del disc.',
+        migration_dest_no_space:
+          'El node destí s’ha quedat sense espai en disc durant la migració. Allibera espai a l’emmagatzematge destí i torna-ho a provar.',
+        migration_transfer_failed:
+          'La transferència de la migració s’ha interromput abans de completar-se. Revisa l’estabilitat de la xarxa entre els nodes i torna-ho a provar.',
+        migration_offline_running:
+          'Atura la VM abans de migrar en fred o activa la migració en viu mentre està encesa.',
+        migration_virgl_not_migratable:
+          'La VM té activada l’acceleració 3D (virtio-vga-gl / virgl), que no es pot migrar en viu. Desactiva-la a Maquinari i Ajustos o apaga la VM i migra en fred.',
+        migration_dest_video_unsupported:
+          'El node destí no admet vídeo 3D/OpenGL (virtio-vga-gl). Desactiva l’acceleració 3D a Maquinari i Ajustos (usa virtio normal, vga o qxl) o instal·la qemu-system-gui/EGL al destí.',
+        migration_dest_spice_unsupported:
+          'El node destí no admet gràfics SPICE ni canals spicevmc. Canvia la consola gràfica de la VM a només VNC a Maquinari i Ajustos o instal·la SPICE/qemu-system-gui al destí.',
+        migration_dest_unsupported_config:
+          'El QEMU/libvirt del node destí ha rebutjat un dispositiu o configuració d’aquesta VM (vídeo, gràfics, so o controladora). Revisa Maquinari i Ajustos o instal·la els mòduls QEMU que faltin al destí.',
+        migration_dest_cpu_incompatible:
+          'El model o les marques de CPU de la VM no són compatibles amb el processador del node destí. Canvia el mode de CPU a un model compatible (p. ex. qemu64) o apaga la VM abans de migrar.',
+        migration_dest_network_missing:
+          'Falta un pont de xarxa (bridge) al node destí requerit per aquesta VM. Crea aquest bridge al destí o canvia la interfície de xarxa de la VM.',
+        migration_dest_firmware_missing:
+          'Falta el firmware UEFI (OVMF) o TPM (swtpm) al node destí. Instal·la els paquets de firmware necessaris al destí.',
+        migration_dest_storage_missing:
+          'El node destí no troba el disc o la ISO de la VM a la mateixa ruta. Mou el disc a emmagatzematge compartit o expulsa les ISOs locals abans de migrar.',
+        migration_storage_permission:
+          'El node destí no pot obrir o bloquejar el disc de la VM (permís denegat o disc en ús). Revisa els permisos de l’emmagatzematge compartit (libvirt-qemu:libvirt-qemu).',
+        migration_unsafe_cache:
+          'S’ha bloquejat la migració en viu perquè un disc utilitza memòria cau writeback/insegura. Posa la cau del disc a none o apaga la VM per migrar en fred.',
+        migration_dest_already_exists: 'Ja existeix una VM amb el mateix nom o UUID al node destí.',
+        migration_dest_no_memory:
+          'El node destí no té prou memòria RAM lliure (o hugepages) per allotjar aquesta VM.',
+        vm_busy: 'La VM està ocupada amb una altra operació. Espera que acabi i torna-ho a provar.',
+        migration_ssh_auth_failed:
+          'Ha fallat l’autenticació SSH o la clau d’amfitrió entre els nodes. Revisa /root/.ssh/known_hosts i authorized_keys als dos equips.',
+        migration_dest_unreachable:
+          'El node origen no ha pogut connectar al port de migració del destí (49152-49215). Revisa la xarxa i el tallafocs entre tots dos nodes.',
+        migration_failed:
+          'La migració ha fallat i la VM ha romàs al node origen. Revisa el registre del servidor per a més detalls.',
+        cluster_live_criu_unsupported:
+          'No s’admet la migració en viu per a aquest contenidor (falta CRIU o stateful stop). Atura’l o activa aturar i reprendre.',
+        cluster_dest_network_missing:
+          'Falta un pont de xarxa requerit pel contenidor al membre destí.',
+        cluster_dest_storage_missing:
+          'El pool d’emmagatzematge del contenidor no existeix o no està disponible al membre destí.',
+        cluster_dest_no_space:
+          'El membre destí s’ha quedat sense espai en disc durant el trasllat.',
+        cluster_instance_busy:
+          'El contenidor està ocupat amb una altra operació. Espera que acabi i torna-ho a provar.',
+        cluster_dest_unreachable:
+          'No s’ha pogut contactar amb el membre destí per la xarxa del clúster.',
+        cluster_operation_failed:
+          'L’operació de clúster ha fallat. Revisa el registre del servidor per a més detalls.',
         invalid_hv: "Selector d'hipervisor no vàlid (s'esperava kvm o incus).",
         vm_not_running: "La VM no s'està executant, així que no té consola. Engega-la primer.",
         ticket_scope:
@@ -20758,11 +21406,48 @@ export const messages = {
         live: 'Migració en viu (sense aturada)',
         liveHint:
           'Només les màquines virtuals es poden moure en marxa. Requereix CPUs compatibles en tots dos membres.',
+        liveNeedsSharedPool:
+          "Requereix un pool d'emmagatzematge compartit (linstor, ceph o cephfs). Atura la VM per moure-la.",
         mustStop: 'La instància està en marxa. Atura-la primer i després mou-la.',
         mustStopLive: 'Està en marxa: activa la migració en viu o atura-la primer.',
+        autoStopRestart: 'Atura automàticament, mou i arrenca a la destinació',
+        autoStopRestartHint:
+          'Atura la instància de forma ordenada, la mou al membre seleccionat i la torna a arrencar.',
+        stopTimeout: "Temps exhaurit esperant que s'aturi la instància abans de moure-la.",
         noTargets: 'No hi ha cap altre membre en línia al qual moure-la.',
         submit: 'Mou',
         success: '{name} moguda a {member}',
+      },
+      migrate: {
+        button: 'Migra a node',
+        title: 'Migra la VM a un altre node',
+        desc: 'Tria el node KVM/libvirt de destinació per a {name}.',
+        node: 'Node de destinació',
+        routeLabel: 'Ruta',
+        currentNode: 'Node actual',
+        currentStorage: 'Emmagatzematge actual',
+        storageShared: 'compartit',
+        storageLocal: 'local',
+        live: 'Migració en viu (sense aturada)',
+        liveHint: 'Manté la VM en marxa mentre transfereix memòria i estat.',
+        liveDisabled: 'Arrenca la VM per fer migració en viu.',
+        live3DBlocked:
+          'Aquesta VM té activada l’acceleració 3D (virtio-vga-gl). La migració en viu no admet 3D: desactiva-la a Maquinari i Ajustos o apaga la VM per migrar en fred.',
+        offlineNeedsStop:
+          'Apaga la VM abans de migrar en fred (desmarca la migració en viu només amb la VM aturada).',
+        sharedStorage: 'Emmagatzematge compartit (mateixa ruta de disc als dos nodes)',
+        sharedStorageHint:
+          'Activa-ho quan els discos siguin en un pool NFS/SMB muntat a la mateixa ruta als dos hosts.',
+        moveToShared: 'Mou primer els discos al pool compartit ({pool})',
+        moveToSharedHint:
+          'Mou els discos locals al pool NFS compartit abans de migrar perquè el node destí hi pugui accedir.',
+        offlineNeedsShared:
+          'La migració en fred requereix emmagatzematge compartit perquè la destinació accedeixi al disc.',
+        targetOffline: 'El node de destinació seleccionat està desconnectat.',
+        targetDraining: 'El node de destinació seleccionat està en mode drenatge.',
+        noTargets: 'No hi ha cap altre node KVM habilitat disponible.',
+        submit: 'Migra',
+        success: '{name} migrada a {node}',
       },
       member: {
         evacuate: 'Evacua',

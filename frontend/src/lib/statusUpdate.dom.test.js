@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mount, unmount } from 'svelte';
 import SystemAdminTab from './components/system/SystemAdminTab.svelte';
+import System from '../routes/System.svelte';
 import { setLocale } from './i18n.svelte.js';
 
 const api = vi.hoisted(() => ({
@@ -13,6 +14,7 @@ const api = vi.hoisted(() => ({
   listBackupJobs: async () => ({ jobs: [] }),
   listIncidents: async () => ({ incidents: [] }),
   listNotifyEvents: async () => ({ events: [] }),
+  listBackupTargets: async () => ({ targets: [] }),
 }));
 
 vi.mock('$lib/stores/auth.svelte.js', () => ({ api, auth: { isAdmin: () => true } }));
@@ -51,6 +53,7 @@ afterEach(async () => {
   if (app) await unmount(app);
   app = null;
   target.remove();
+  api.systemStatus.mockReset();
   api.systemUpdate.mockReset();
   setLocale('en');
 });
@@ -94,6 +97,43 @@ describe.each([
     expect(api.systemUpdate).not.toHaveBeenCalled();
   });
 });
+
+it('retries a slow release check instead of leaving the failure on screen', async () => {
+  // The backend check runs with a 2s timeout, so a cold GitHub lookup made the
+  // card read "Could not check" until the operator pressed Refresh.
+  const base = {
+    backend: { version: '0.1.20', goroutines: 1 },
+    host: { hostname: 'test' },
+    disk: {},
+    load: {},
+    platform: { nested_virt: {}, iommu: {} },
+    update_mode: 'release',
+    update_available: false,
+  };
+  api.systemStatus
+    .mockResolvedValueOnce({ ...base, update_check_ok: false })
+    .mockResolvedValue({ ...base, update_check_ok: true });
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () => ({
+      ok: true,
+      json: async () => ({
+        system: { hostname: 'test' },
+        cpu: { usage_percent: 0, cores: 1, threads: 1 },
+        memory: { usage_percent: 0, used: 0, total: 0 },
+        load: { load1: 0, load5: 0, load15: 0 },
+        disk_groups: [],
+      }),
+    }))
+  );
+  document.body.appendChild(target);
+  app = mount(System, { target });
+  await vi.waitFor(() => expect(findButton(target, 'Admin')).toBeDefined());
+  findButton(target, 'Admin').click();
+  await vi.waitFor(() => expect(target.textContent).toContain('Up to date'), { timeout: 9000 });
+  expect(api.systemStatus.mock.calls.length).toBeGreaterThan(1);
+  vi.unstubAllGlobals();
+}, 12000);
 
 it('shows only the release tag and asks for confirmation before starting the update', async () => {
   showStatus({

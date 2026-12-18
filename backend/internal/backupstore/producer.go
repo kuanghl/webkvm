@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"webkvm/internal/sysutil"
 
 	"github.com/klauspost/compress/zstd"
 
@@ -143,6 +144,7 @@ type ProducerResult struct {
 	// error and the caller decides whether the whole
 	// archive is a failure.
 	DisksSkipped int
+	SkippedDisks []string
 	// TotalBytes is the size of the produced tar on the
 	// wire, including the compressor overhead. Useful for
 	// updating Job.Size.
@@ -219,7 +221,9 @@ func ProduceVMArchive(ctx context.Context, vm VMBackup, opts ProducerOpts, w io.
 			manifest.WriteString(fmt.Sprintf("snapshot=%s\n", snap.Name))
 		}
 		if snap.VolumePath != "" {
-			if fi, err := os.Stat(snap.VolumePath); err == nil && !fi.IsDir() {
+			if fi, err := os.Stat(snap.VolumePath); err != nil || !fi.Mode().IsRegular() {
+				return res, fmt.Errorf("snapshot %s volume unavailable", snap.Name)
+			} else {
 				volArc := fmt.Sprintf("snapshots/%s/%s", snap.Name, filepath.Base(snap.VolumePath))
 				if err := writeDiskToTar(tw, snap.VolumePath, volArc); err != nil {
 					return res, fmt.Errorf("write snapshot %s volume: %w", snap.Name, err)
@@ -229,6 +233,7 @@ func ProduceVMArchive(ctx context.Context, vm VMBackup, opts ProducerOpts, w io.
 		}
 	}
 
+	seen := map[string]bool{}
 	for i, d := range vm.Disks {
 		// Honor cancellation between disks so a client
 		// disconnect doesn't keep reading the next disk.
@@ -238,12 +243,17 @@ func ProduceVMArchive(ctx context.Context, vm VMBackup, opts ProducerOpts, w io.
 		if d.Source == "" {
 			continue
 		}
+		skip := func(reason string) {
+			res.DisksSkipped++
+			res.SkippedDisks = append(res.SkippedDisks, fmt.Sprintf("%s (%s)", d.Source, reason))
+			fmt.Fprintf(&manifest, "disk%d=%s  SKIPPED (%s)\n", i, d.Source, reason)
+		}
 		fi, err := os.Stat(d.Source)
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
 				slog.Warn("backup_producer_disk_missing",
 					"vm", vm.ID, "source", d.Source)
-				res.DisksSkipped++
+				skip("missing")
 				continue
 			}
 			return res, fmt.Errorf("stat disk %s: %w", d.Source, err)
@@ -252,21 +262,23 @@ func ProduceVMArchive(ctx context.Context, vm VMBackup, opts ProducerOpts, w io.
 			// Not a regular file. CDROMs that point at a
 			// directory of ISOs are excluded by the
 			// callers, but defend in depth.
-			res.DisksSkipped++
+			skip("source is a directory")
 			continue
 		}
 		if opts.DiskSizeLimit > 0 && fi.Size() > opts.DiskSizeLimit {
 			slog.Warn("backup_producer_disk_oversize",
 				"vm", vm.ID, "source", d.Source,
 				"size", fi.Size(), "limit", opts.DiskSizeLimit)
-			manifest.WriteString(fmt.Sprintf("disk%d=%s  SKIPPED (oversize: %d > %d)\n",
-				i, d.Source, fi.Size(), opts.DiskSizeLimit))
-			res.DisksSkipped++
+			skip(fmt.Sprintf("oversize: %d > %d bytes", fi.Size(), opts.DiskSizeLimit))
 			continue
 		}
 		manifest.WriteString(fmt.Sprintf("disk%d=%s\n", i, d.Source))
 		base := filepath.Base(d.Source)
 		arcPath := "disks/" + base
+		if seen[arcPath] {
+			return res, fmt.Errorf("duplicate disk name %q", base)
+		}
+		seen[arcPath] = true
 		src := repackSources[d.Source]
 		switch {
 		case !opts.RepackDisks || src.Driver.Type == "raw":
@@ -616,6 +628,9 @@ func streamRepackedDisk(ctx context.Context, tw *tar.Writer, input, arcName stri
 	//
 	// Converting to a temp file first costs one extra write of the
 	// compressed image but lets us declare the real size.
+	if err := checkQCOWSpace(ctx, &sysutil.OSCommandRunner{}, qemuImg, input, os.TempDir()); err != nil {
+		return err
+	}
 	tmp, err := os.CreateTemp("", "webkvm-repack-*.qcow2")
 	if err != nil {
 		return fmt.Errorf("repack temp file: %w", err)

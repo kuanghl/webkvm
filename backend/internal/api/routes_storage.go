@@ -23,6 +23,9 @@ func registerStorageRoutes(r chi.Router, h *Handler, deps RouterDeps) {
 			r.Post("/upload-iso/raw", h.UploadISOByCURL)
 			r.Post("/upload-disk", h.UploadDisk)
 			r.Post("/download-iso", h.DownloadISO)
+			r.Post("/jobs/{id}/pause", h.PauseDownloadJob)
+			r.Post("/jobs/{id}/resume", h.ResumeDownloadJob)
+			r.Post("/jobs/{id}/cancel", h.CancelDownloadJob)
 			r.Post("/probe-disk", h.ProbeStorageDisk)
 			// Moving a volume or ISO between pools stays at operator
 			// level: it is bounded by the caller's pool ACL and never

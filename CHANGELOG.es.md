@@ -42,6 +42,71 @@ Trabajo de la rama `feature/ssh-machines`, todavía sin publicar.
 - **El contador «N en curso» y el flujo de eventos sobreviven a un tirón**: tras un solo tirón de red o del servidor, el flujo SSE de eventos caía en un bucle silencioso que cerraba y reabría la conexión cada segundo más o menos —y todo lo emitido en el intermedio se perdía para siempre—. Una actualización perdida de «esta VM acaba de apagarse» es justo lo que dejaba caducos el badge de la barra lateral y el contador de Virtual Machines hasta una recarga completa de la página, y la chusma constante de conexiones dejaba la interfaz pesada. Una conexión reemplazada o cerrada ya no puede programar un reconnect nuevo (y una conexión viva cancela el pendiente), y cada vista que construye estado a partir del flujo —el badge de en curso, la lista de VMs y la página de detalle— vuelve a leer sus datos cada vez que el flujo (se)reabre, de modo que una actualización perdida se cura sola en la próxima reconexión.
 - **Guardar una máquina (o la tarjeta Local) ya no puede acreditar credenciales que el disco no tiene**: el registro y las credenciales son dos ficheros separados, y cuando fallaba la escritura de credenciales el registro de la máquina quedaba reclamando unas credenciales nuevas que nunca se guardaron —cada conexión posterior moría con un error de autenticación confuso aunque la cuenta estuviera bien, y la interfaz seguía diciendo que había contraseña guardada—. Una actualización (o un cambio de cuenta en la tarjeta Local) que no puede persistir sus credenciales revierte ahora el registro al estado que servía antes de la petición, y cada escritura de credenciales se relee y se verifica antes de confiar en ella.
 - **Las transferencias de la tarjeta Local siguen siendo solo para admin en todas las superficies**: los trabajos de la tarjeta `host` estaban ocultos de la cola global y del flujo de eventos, pero una copia dirigida *a* la tarjeta Local seguía siendo visible —y cancelable, borrable y limpiable— a través de la lista de transferencias de la otra máquina, porque el id de la ruta era una máquina normal. Ahora toda ruta de transferencia por máquina aplica la misma regla que la cola global: para cualquiera por debajo de admin, un trabajo que toca la tarjeta Local se lee como ausente, y el **Limpiar finalizadas** de un no-admin ya no descarga la descarga terminada de un admin (ni su fichero temporal).
+
+## [Sin publicar]
+
+## [0.1.23-fix01] — 2026-12-18
+
+- **Actualización de seguridad**: recompilado con Go 1.26.12 y módulos `golang.org/x/*` actualizados (`x/net` 0.64.0, `x/crypto` 0.60.0, `x/sys` 0.50.0, `x/term` 0.48.0, `x/text` 0.44.0). Corrige los hallazgos HIGH corregibles que bloquearon la puerta de Docker Publish: `CVE-2026-97044`, `CVE-2026-97047`, `CVE-2026-97048`, `CVE-2026-97049` y `CVE-2026-97053` en Go stdlib 1.26.11 y `golang.org/x/net` 0.62.0.
+- **Dependencia frontend**: actualización de Vite 6.4.5 → 6.4.6 por `CVE-2026-140097` / `GHSA-p4f5-76q4-ffq7` (RCE crítica en el servidor de desarrollo expuesto a la red).
+- **Toolchain**: CI, Release, Docker Publish y el Dockerfile usan ya Go 1.26.12. Sin cambios de API, interfaz, almacenamiento ni HA.
+
+## [0.1.23] — 2026-12-15
+
+**Clústeres con versiones mixtas.** Actualiza todos los nodos en la misma ventana de mantenimiento. Evita operar con versiones distintas. WebKVM 0.1.22 devuelve HTTP 405 en `POST /api/users/sync` y en ese ciclo tampoco se envían los cambios de equipos. Aplica las revocaciones urgentes manualmente en cada nodo antiguo o restringe el acceso hasta completar la actualización. Verifica usuarios y equipos en cada nodo antes de reabrir el acceso.
+
+### Migración y recuperación de copias
+
+- Instala GNU tar, zstd y qemu-img en el host. La migración KVM en vivo requiere CPU compatibles, almacenamiento compartido visible en las mismas rutas y acceso SSH a los nodos implicados. En esta validación se usó un único servidor físico. Falta validar esta candidata entre generaciones de CPU físicas distintas.
+- Para congelar los sistemas de archivos, instala e inicia qemu-guest-agent en el invitado y habilita su canal. Si falla la congelación, la copia puede continuar sin ella. La congelación por sí sola no garantiza la consistencia transaccional de las bases de datos. Usa también los procedimientos de copia de la aplicación.
+- Si falla el descongelado, Copias muestra un aviso crítico local. Comprueba guest-fsfreeze-status de inmediato. Solo se verificó la alerta local. Quedan sin validar la entrega externa y la verificación automática de contenedores privilegiados.
+- Ante un conflicto de migración, el panel puede identificar una definición apagada junto a un invitado activo. Comprueba ambos nodos antes de reintentar. WebKVM conserva ambas definiciones. Las comprobaciones de espacio estiman los requisitos sin reservar capacidad.
+
+### Otros cambios
+
+- **Página de movimiento de clúster**: nueva vista solo para admin en `#/cluster-move` con una barra única de estado, disponibilidad KVM/Incus por nodo, detección del pool `netfs` compartido, movimiento en lote de discos KVM locales al pool compartido (aplanando cadenas de *backing*) y migración por VM con elección de destino.
+- **Migración KVM desde el detalle de VM**: nuevo diálogo Migrar VM con detección de almacenamiento compartido, gestión en vivo/frío, aviso de aceleración 3D y bloqueo de migración en frío con la VM encendida; la interfaz navega a la VM en el nodo destino. Las VMs remotas en Multiconsola usan la consola VNC remota con tickets atados al nodo y ventana emergente.
+- **Mejoras al mover Incus**: el diálogo detecta pools raíz compartidos, solo activa migración en vivo para VMs con pool compartido soportado y ofrece parar → mover → arrancar para instancias en marcha.
+- **Errores accionables**: códigos específicos de migración, clúster Incus y arranque de VM (vídeo 3D/SPICE, CPU, tipo de máquina, firmware/TPM, puentes, discos/ISO, permisos/bloqueo, caché, espacio, RAM, passthrough, SELinux/AppArmor, SSH/transporte, ocupado, transferencia interrumpida) traducidos en `en`/`es`/`ca`, en lugar del texto crudo de libvirt/QEMU.
+- **Cuentas de usuario de clúster**: los cambios de usuarios se replican entre nodos libvirt habilitados por el canal SSH del clúster, con revisiones Lamport y desempate por nodo, tombstones persistentes en `users-tombstones.json` aparte (compatible con rollback a binarios anteriores), fusión bidireccional tras una caída, sincronización inmediata y periódica y protección para no dejar el clúster sin ningún admin activo. Las cuentas antiguas divergentes quedan como conflicto y se resuelven explícitamente con `webkvm-cli users promote <usuario...>`; APIs `POST /api/users/sync`, `/sync/now`, `/sync/promote` y CLI `users export|import|sync-state|apply|sync|promote`. Passkeys WebAuthn, subject OIDC, avatar y último login quedan locales en cada nodo.
+- **Equipos de clúster**: los equipos y sus miembros se replican entre nodos con las mismas reglas de revisión Lamport, tombstones y fusión offline que los usuarios (`teams-tombstones.json` aparte), manteniendo consistentes en todos los nodos el acceso por grupo y los nombres heredados retirados.
+- **Propiedad al migrar VMs**: al migrar una VM se copia su cuenta propietaria al destino sin sobrescribir cuentas locales existentes y el destino vuelve a registrar la propiedad de los discos a partir de los metadatos de la VM. El listado de volúmenes de pools compartidos refresca la caché de libvirt y un repaso periódico de propiedad reconcilia los ficheros creados o borrados por otro nodo tras migrar o eliminar.
+- **Seguridad en migración**: la migración en vivo comprueba la compatibilidad de CPU con el nodo destino antes de arrancar QEMU y devuelve `migration_dest_cpu_incompatible` en vez de un error de transferencia engañoso; los desajustes de CPU con `host-model` usan el mismo código. La migración en frío de una VM en marcha se rechaza con `migration_offline_running` (traducido en `en`/`es`/`ca`) para no dejar dos copias del mismo dominio.
+- **Resiliencia de sincronización**: el bucle de replicación de usuarios y equipos se recupera de pánicos sin tumbar el servidor, y los ficheros de tombstones de equipos mantienen ocultos los nombres retirados aunque `teams.json` no tenga su registro.
+- **Actualizador**: `update.sh` instala ahora el asset `webkvm-cli` correspondiente (con copia anterior y rollback) junto al servidor, y el modo source recompila ambos binarios.
+- **Presets de interfaz**: el selector de perfiles de SO vuelve a ofrecer Linux, Windows 11, FreeBSD y Windows heredado.
+- **Documentación**: nueva guía de migración de clúster (`docs/CLUSTER-MIGRATION.md` / `.es.md`) con almacenamiento compartido, migración entre nodos, directorio de usuarios y resolución de conflictos.
+
+## [0.1.22] — 2026-12-13
+
+- El inventario permite abrir la consola directamente y plegar los gráficos de la flota. Redes, Multiconsola, Ajustes y Almacenamiento se adaptan a pantallas estrechas.
+- Cloud-init asigna identificadores distintos a los snippets creados en el mismo instante. Los identificadores explícitos duplicados siguen rechazándose.
+- Las descargas de ISOs permiten pausar, reanudar y cancelar (`POST /api/storage/jobs/{id}/pause|resume|cancel`) con velocidad, tamaño y ETA en la UI, y el cajón de tareas filtra también el historial persistido por pestaña (`En ejecución`, `Completadas`, `Errores`).
+- El registro de auditoría encadena cada entrada con SHA-256 (`seq`, `prev`, `hash`) y un sello periódico (`audit.log.seal`), con verificación de integridad en `GET /api/audit/verify` y en la vista de Auditoría.
+- El terminal PTY del host asigna terminal de control (`Setctty` vía `pty.StartWithSize`) para que `/bin/login` y la shell no se desconecten al autenticarse.
+- Los contenedores Incus soportan parada automática previa al borrado (`DeleteDomain`), restablecimiento de contraseña vía `chpasswd` (`SetUserPassword`, usando `root` por defecto si no hay `ci_user`), telemetría y ejecución de comandos (`GetGuestInfo` / `GuestExec`), y los diálogos de Clonar / Clonado masivo en el detalle de VM.
+- El apagado ordenado ofrece confirmación directa de apagado forzado si el SO invitado no confirma a tiempo, y la consola noVNC intenta escritura directa en el portapapeles (`navigator.clipboard.writeText`) con respaldo automático al banner **Copy** si el navegador lo bloquea.
+- Consumo de RAM ajustado en `cmd/server` (`SetGCPercent(40)`, `SetMemoryLimit(48 MiB)` si no hay override por entorno y `FreeOSMemory()` tras el arranque).
+- Rediseño y unificación visual en `VmOverviewCard`, `BulkActionBar` (sin autostart ni snapshot masivo), `AppStore`, `Settings`/`SettingsTab`, `Media`, `MultiView`, `InitDiskDialog`, `AuditLog`, `ImageHub`, `Users`, el visor `/console/{id}` (`noVNC`/`spice-html5`) y traslado de la copia de configuración del panel (`/opt/webkvm`) a la pestaña «Configuración del panel» en Backups.
+
+## [0.1.21] — 2026-12-11
+
+- Restaurar (y por tanto verificar) un archivo cuyo disco mantiene un fichero base fuera del pool se rechaza con `backing chain leaves the pool`; aplana el disco o mantén su base dentro del pool.
+- Las programaciones de copia pueden verificarse solas: `verify: true` (o `PUT {verify:true}`) hace que cada ejecución programada correcta restaure y arranque sus VMs automáticamente, y `POST /api/backup/schedules/{id}/run` ejecuta una programación a demanda con los mismos efectos que un tick del cron. Verificado en vivo: una copia programada a las 17:33 generó su registro de verificación segundos después y el dominio desechable se eliminó.
+- Una copia puede verificarse restaurándola: `POST /api/backup/targets/{id}/verify-restore` restaura el archivo correcto más reciente de una VM como dominio desechable en una red aislada, la arranca, espera al agente invitado y la elimina, registrando `passed`, `partial` (el dominio siguió en marcha pero el agente nunca respondió) o `failed` con el motivo. Los resultados se listan en `GET /api/backup/verify-results`. La programación y la insignia en el panel aún no están conectadas. Un resultado `passed` exige que el invitado tenga `qemu-guest-agent` en marcha; sin él la verificación queda en `partial` y nunca se presenta como correcta.
+- La formación del clúster en Debian 13 y Ubuntu 26.04 ya no necesita pasos manuales: la sonda de estado ignora el `corosync.conf` de fábrica y el CIB vacío que deja el paquete, el placeholder se aparta (con copia `.webkvm-backup`) al autenticar los hosts, y un nodo cuyo pcsd aún no ha escrito `known-hosts` (pcs 0.12) crea su propia entrada en vez de fallar con `pcsd_local_unavailable`.
+- Las direcciones de los nodos del clúster quedan exentas del jail SSH y se desbanean al formarse el clúster, así que unos intentos SSH fallidos entre nodos ya no pueden cortar corosync y tumbar el quórum.
+- El plan del clúster puede corregir desde la API el mapeo de hostname que cloud-init deja en `127.0.1.1` (`POST /api/modules/ha/cluster/hosts-fix`, reversible), que antes bloqueaba la formación con `self_resolution` sin forma de arreglarlo.
+
+## [0.1.20] — 2026-12-11
+
+- Las copias a un destino NFS o SMB comprueban ahora que la ruta configurada sea realmente ese montaje antes de escribir nada: si la unidad no está montada, el trabajo falla indicando qué montar en vez de llenar el disco del sistema y reportar éxito.
+- Las subidas de copia guardan un inventario por ejecución: una subida SFTP o S3 fallida borra sus objetos parciales y deja el trabajo en error, y una restauración se niega a ejecutarse si falta algún fichero de esa ejecución, en vez de restaurar menos VMs y reportar éxito.
+- Las copias incrementales se niegan a arrancar si la selección contiene contenedores, que el modo incremental no puede capturar, en vez de generar un archivo con solo la configuración y estado correcto.
+- Una copia que omite un disco (ausente en el dominio o por encima del límite de tamaño) registra ahora la VM, el disco y el motivo en el trabajo, y la restauración rechaza ese archivo incompleto.
+- La aceleración 3D (egl-headless/virgl) falla ahora con un mensaje accionable cuando el host no puede cargar `libEGL.so.1`, en vez de aceptar la VM y dejar una que muere con "Couldn't open libEGL.so.1"; el instalador standalone, el `.deb` y el `.rpm` incluyen las librerías gráficas (`libegl1` / `libglvnd-egl`) para que funcione sin pasos extra.
+- La tarjeta de actualización de Estado del sistema reintenta un par de veces la comprobación de versión, así que una primera consulta lenta a la API de GitHub ya no deja "No se pudo comprobar" en pantalla hasta pulsar Actualizar.
+
 ## [0.1.17-fix01] — 2026-12-07
 
 - Evita que la ausencia de `/etc/webkvm` o de los directorios de libvirt bloquee el arranque y recrea el directorio de configuración antes de actualizar instalaciones standalone.
@@ -723,6 +788,7 @@ virtualización Linux.
 
 ---
 
+[0.1.23-fix01]: https://github.com/Slaker19/webkvm/releases/tag/v0.1.23-fix01
 [0.1.11]: https://github.com/Slaker19/webkvm/releases/tag/v0.1.11
 [0.1.12]: https://github.com/Slaker19/webkvm/releases/tag/v0.1.12
 [0.1.19]: https://github.com/Slaker19/webkvm/releases/tag/v0.1.19

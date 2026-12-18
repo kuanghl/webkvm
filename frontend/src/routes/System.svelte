@@ -115,17 +115,26 @@
     dashboardLoading = false;
   }
 
+  let updateRetries = 0;
+
   // Load system status (admin-only, lazy, for Services/Admin tabs)
-  async function loadStatus() {
+  async function loadStatus(background = false) {
     if (!isAdmin) return;
-    loading = true;
+    if (!background) loading = true;
     error = '';
     try {
       status = await api.systemStatus();
+      // The release check runs with a 2s timeout inside /api/system/status, so
+      // a cold DNS/TLS lookup left the card saying "Could not check for
+      // updates" until the operator pressed Refresh. Retry quietly twice.
+      if (status?.update_check_ok !== true && updateRetries < 2 && isAdmin) {
+        updateRetries += 1;
+        later(() => loadStatus(true), 3000);
+      }
     } catch (e) {
       error = errText(e);
     } finally {
-      loading = false;
+      if (!background) loading = false;
     }
   }
 
@@ -259,6 +268,7 @@
     loadMetrics(true);
     if (activeTab === 'overview') loadDashboard();
     if (isAdmin && (activeTab === 'services' || activeTab === 'admin')) {
+      updateRetries = 0;
       loadStatus();
       if (activeTab === 'admin') {
         loadLogs();
@@ -287,6 +297,7 @@
     startAutoRefresh();
     loadCapabilities();
     if (isAdmin) {
+      updateRetries = 0;
       loadStatus();
     } else {
       loading = false;

@@ -131,7 +131,7 @@ func codeOf(err error) string {
 }
 
 func jobStatusTerminal(status string) bool {
-	return status == "completed" || status == "done" || status == "error"
+	return status == "completed" || status == "done" || status == "error" || status == "cancelled"
 }
 
 func (r *jobRegistry) store(j *models.DownloadJob) {
@@ -256,6 +256,25 @@ func (r *jobRegistry) updateFull(id string, progress float64, status, text strin
 	}
 	if notify {
 		r.notifyDone(owner, name, status, text)
+	}
+}
+
+// setStatus changes only the status/message of a job, preserving the
+// progress and byte counters of a paused or cancelled transfer.
+func (r *jobRegistry) setStatus(id, status, text string) {
+	var snap models.DownloadJob
+	found := false
+	r.mu.Lock()
+	if j, ok := r.jobs[id]; ok {
+		j.Status = status
+		j.Message = text
+		j.UpdatedAt = time.Now().Unix()
+		snap = *j
+		found = true
+	}
+	r.mu.Unlock()
+	if found {
+		r.publish(snap)
 	}
 }
 

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"syscall"
 	"time"
 
@@ -139,6 +140,9 @@ func serveHTTP(d serveDeps) {
 			// would recreate the amplification we just fixed.
 			fmt.Fprintf(tlsErrLog, "conn limit reached for %s: %d active\n", ip, active)
 		}
+
+		// Return temporary startup allocations to the OS before serving.
+		debug.FreeOSMemory()
 
 		var serveErr error
 		if d.tlsConfig != nil {

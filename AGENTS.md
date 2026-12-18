@@ -1,7 +1,7 @@
 # WebKVM — Contexto para desarrollo (AGENTS)
 
 > Documento vivo para agentes y humanos. Actualizar al cerrar cada fase.
-> Última actualización: 2026-12-11. Rama `feature/ssh-machines` con `main` upstream mergeada (`v0.1.19`): F15–F15.5 commiteados (`8bbcb7a`, retiro de F15.6 en `a3a3f56`) + HA clusters (`nodeDispatch`/`remote_routes`/`cluster.go`), lista federada de VMs (`localFirst` + `pendingVms`), `hostScheduler`, CLI `firewall`/`ha_deps`, bind `0.0.0.0` por defecto; upstream `v0.1.13` añade OIDC SSO, web push y node drain/eviction; deuda de la review de acoplamiento (C1–C11 y C13) pagada y commiteada, con la review de 5 dimensiones cerrada en `22cc1e0` (ver §6).
+> Última actualización: 2026-12-18. Rama `feature/ssh-machines` con `main` upstream mergeada (`v0.1.23-fix01`): F15–F15.5 commiteados (`8bbcb7a`, retiro de F15.6 en `a3a3f56`) + HA clusters (`nodeDispatch`/`remote_routes`/`cluster.go`), lista federada de VMs (`localFirst` + `pendingVms`), `hostScheduler`, CLI `firewall`/`ha_deps`, bind `0.0.0.0` por defecto; upstream `v0.1.13` añade OIDC SSO, web push y node drain/eviction; deuda de la review de acoplamiento (C1–C11 y C13) pagada y commiteada, con la review de 5 dimensiones cerrada en `22cc1e0` (ver §6).
 
 ## 1. Qué es
 
@@ -9,7 +9,7 @@ WebKVM convierte cualquier Linux (Ubuntu/Debian/Fedora/Arch/Alma/Rocky) en nube 
 Binario único Go ~14 MB, ~15 MB RAM en idle. Gestiona **QEMU/KVM + Incus/LXC** bajo un solo dashboard.
 
 - Web UI: Svelte 5 (runes) + Tailwind v4 + xterm WebGL + noVNC, servida **embebida** en el binario.
-- Server: Go 1.26 + CGO libvirt + chi + JWT + WebSocket + SSE.
+- Server: Go 1.27 + CGO libvirt + chi + JWT + WebSocket + SSE.
 - CLI: `webkvm-cli` (Go puro, sin CGO), zero-token como root.
 - Instalación: `scripts/install-webkvm.sh` → `packaging/standalone/install.sh` (nativo systemd) o Docker (`docker-compose.yml`).
 - Docs usuario en `docs/` (cada `.md` tiene espejo `.es.md`; excepción: `docs/releases/`, solo EN). No duplicar aquí guías de uso; esto es contexto técnico.
@@ -105,6 +105,12 @@ Los monolitos históricos **ya están descompuestos**: `api/vms.go` (494L + 5 `v
 - Datadir `/opt/webkvm` es única fuente de estado (users, jwt.key, config, pools-meta). Backup sin qcow2/iso.
 
 ## 6. Estado actual
+
+- **Seguridad 0.1.23-fix01 (2026-12-18)**: parche de mantenimiento sobre v0.1.23; sube Go y los módulos `golang.org/x/*` (`x/net` 0.64.0) para corregir los HIGH de Trivy que bloquearon Docker Publish. Sin cambios de API, UI, almacenamiento ni HA. La rama mantiene Go 1.27.0 como toolchain mínimo.
+- **Estabilidad 0.1.23 (2026-12-15)**: migración en vivo abortada antes de QEMU si la CPU no es compatible (`migration_dest_cpu_incompatible`), migración en frío rechazada con VM encendida (`migration_offline_running`), refresco de volúmenes de pools compartidos, repaso periódico de propiedad de discos, recuperación ante pánicos en la sincronización de usuarios/equipos y tombstones de equipos sin registro activo. La release `v0.1.23` se publicó el 2026-12-18.
+- **Interfaz (2026-12-12)**: inventario compacto con métricas y acciones secundarias plegables, consola directa y barras por defecto. Redes y Multiconsola se adaptan al ancho disponible.
+- **Cloud-init (2026-12-12)**: si el reloj repite una marca de tiempo, el almacén de snippets busca el siguiente ID libre bajo bloqueo.
+- **v0.1.21 / v0.1.20 (2026-12-11)**: formación de clúster sin pasos manuales, nodos exentos del jail SSH, preflight de red al evacuar, verificación de restauración a demanda y programada, copias sin éxitos falsos, guardarraíl 3D y reintento de la comprobación de versión. Detalle completo en `CHANGELOG.md`.
 
 Detalle completo por fase en `CHANGELOG.md` (`[Unreleased]` = F15–F15.5, trabajo de rama sin publicar; el merge de upstream v0.1.13 vive bajo su release `[0.1.13]`). F1–F15.5 cerradas y commiteadas en `feature/ssh-machines` (`8bbcb7a` F15–F15.5; `a3a3f56` retiro de F15.6).
 

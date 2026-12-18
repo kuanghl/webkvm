@@ -1,6 +1,8 @@
 package libvirt
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"math"
@@ -9,11 +11,13 @@ import (
 	"regexp"
 	"strings"
 	"syscall"
+	"time"
 
 	"libvirt.org/go/libvirt"
 
 	"webkvm/internal/fsutil"
 	"webkvm/internal/models"
+	"webkvm/internal/sysutil"
 )
 
 // Storage relocation between libvirt pools.
@@ -155,6 +159,7 @@ func (c *Connector) MoveDomainStorage(id, destPool string, onProgress func(pct f
 	if err != nil {
 		return fmt.Errorf("destination pool %q: %w", destPool, err)
 	}
+	destShared := c.isNetfsPool(destPool)
 
 	xmlDesc, err := dom.GetXMLDesc(0)
 	if err != nil {
@@ -263,6 +268,19 @@ func (c *Connector) MoveDomainStorage(id, destPool string, onProgress func(pct f
 			_ = os.Remove(newPath)
 			rollback()
 			return fmt.Errorf("copy %s: %w", filepath.Base(d.path), cerr)
+		}
+		// A shared netfs pool must not depend on a local backing file that
+		// other cluster nodes cannot see.
+		if destShared && (d.format == "qcow2" || strings.EqualFold(ext, ".qcow2")) {
+			ferr := flattenQcow2IfBacked(newPath)
+			if ferr == nil {
+				_, ferr = sysutil.DefaultRunner.RunWithTimeout("qemu-img", 30*time.Minute, "compare", "-f", "qcow2", "-F", "qcow2", d.path, newPath)
+			}
+			if ferr != nil {
+				_ = os.Remove(newPath)
+				rollback()
+				return fmt.Errorf("flatten %s: %w", filepath.Base(newPath), ferr)
+			}
 		}
 
 		// Repoint before touching the source: if this fails, the VM is
@@ -530,5 +548,47 @@ func (c *Connector) MoveVolume(srcPool, volName, destPool string, opts MoveVolum
 
 	c.refreshPoolsFor([]string{srcDir, destDir})
 	report(100, "move_done")
+	return nil
+}
+
+func (c *Connector) isNetfsPool(name string) bool {
+	if err := c.ensureConnected(); err != nil {
+		return false
+	}
+	pool, err := c.conn.LookupStoragePoolByName(name)
+	if err != nil {
+		return false
+	}
+	defer pool.Free()
+	xmlStr, err := pool.GetXMLDesc(0)
+	if err != nil {
+		return false
+	}
+	return strings.Contains(xmlStr, "type='netfs'") || strings.Contains(xmlStr, `type="netfs"`)
+}
+
+func flattenQcow2IfBacked(path string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	defer cancel()
+	info, err := sysutil.DefaultRunner.Run(ctx, "qemu-img", "info", "-f", "qcow2", "--output=json", path)
+	if err != nil {
+		return err
+	}
+	var meta struct {
+		Base string `json:"backing-filename"`
+	}
+	if err = json.Unmarshal(info, &meta); err != nil {
+		return err
+	}
+	if meta.Base == "" {
+		return nil
+	}
+	if !filepath.IsAbs(meta.Base) {
+		return fmt.Errorf("cannot safely relocate a relative backing chain")
+	}
+	out, err := sysutil.DefaultRunner.Run(ctx, "qemu-img", "rebase", "-f", "qcow2", "-b", "", path)
+	if err != nil {
+		return fmt.Errorf("qemu-img rebase: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
 	return nil
 }

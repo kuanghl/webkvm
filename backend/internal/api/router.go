@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"log/slog"
 	"net/http"
 	"slices"
@@ -207,6 +208,9 @@ func newHandler(deps RouterDeps) *Handler {
 	if deps.HostScheduler != nil {
 		deps.HostScheduler.SetRun(h.runScheduledUpgrade)
 	}
+	if deps.BackupRunner != nil {
+		deps.BackupRunner.SetScheduleSuccessHook(h.verifyScheduledRun)
+	}
 
 	h.EnsureMediaDirs()
 	// Record volume ownership from the evidence libvirt already has. It
@@ -215,6 +219,15 @@ func newHandler(deps RouterDeps) *Handler {
 	// scanned.
 	go h.migrateVolumeOwnership()
 	go h.migrateTeams()
+	if h.userStore != nil {
+		h.userStore.SetNodeID(localNodeName())
+	}
+	if h.teams != nil {
+		h.teams.SetNodeID(localNodeName())
+	}
+	if h.nodes != nil && h.userStore != nil {
+		go h.clusterUserSyncLoop(context.Background())
+	}
 	return h
 }
 
@@ -310,6 +323,8 @@ func NewRouter(deps RouterDeps) (*chi.Mux, *Handler) {
 	r.With(auth.RequireRole(modelsRoleAdmin())).Delete("/api/alerts/incidents/resolved", h.ClearResolvedIncidents)
 	r.Get("/api/tags", h.ListAllTags)
 	r.Get("/api/teams", h.ListTeams)
+	r.With(auth.RequireRole(modelsRoleAdmin())).Post("/api/teams/sync", h.SyncTeams)
+	r.With(auth.RequireRole(modelsRoleAdmin())).Post("/api/teams/sync/promote", h.PromoteTeams)
 	r.With(auth.RequireRole(modelsRoleAdmin())).Put("/api/teams/{name}", h.PutTeam)
 	r.With(auth.RequireRole(modelsRoleAdmin())).Delete("/api/teams/{name}", h.DeleteTeam)
 	r.Get("/api/events", h.EventsSSE)
@@ -469,6 +484,7 @@ func NewRouter(deps RouterDeps) (*chi.Mux, *Handler) {
 	r.Group(func(r chi.Router) {
 		r.Use(auth.RequireRole(modelsRoleAdmin()))
 		r.Get("/api/backup/jobs", h.ListBackupJobs)
+		r.Get("/api/backup/verify-results", h.VerifyResults)
 	})
 	registerFirewallClusterRoutes(r, h, deps)
 

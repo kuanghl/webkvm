@@ -177,9 +177,42 @@ Rocky 10 and Alma 9 (see the matrix above).
 
 ## 4. Create the cluster from the panel
 
-Status: the wizard is **not tested live**. Its plan checks and the host/package
-probes are unit-tested; the `pcs` commands of the setup were not run end to
-end on a real cluster. Review the plan before confirming.
+Status: the wizard **was tested live on 2026-12-11** on two three-node clusters:
+Debian 13 (against 0.1.20) and Ubuntu 26.04.1 with the next version's binary.
+API formation (`/api/modules/ha/cluster/{auth,plan,setup}`) reached `3/3` nodes
+with quorum and `stonith enabled` on both. On 0.1.20 Debian 13 still needs two
+manual steps the preview cannot do for you: move the distro's factory
+`corosync.conf` aside and authenticate each node to itself
+(`pcs host auth <node>`); both are fixed in the next release's tree. Review the
+plan before confirming.
+
+### 4.0 Fresh Debian 13 and Ubuntu 26.04 nodes
+
+Both distributions ship a factory `corosync.conf` with `cluster_name` and no
+real nodelist. On 0.1.20 that makes the cluster state read `degraded` and stops
+`pcsd` from saving `known-hosts`, so run this on **every** node before opening
+the wizard:
+
+```bash
+sudo mv /etc/corosync/corosync.conf /etc/corosync/corosync.conf.dist
+printf '<hacluster password>\n' | sudo pcs host auth "$(hostname)" -u hacluster
+```
+
+Since 0.1.21 the authentication step parks the placeholder for you (keeping a
+`.webkvm-backup` copy) and bootstraps the local `known-hosts` entry, so fresh
+nodes need none of the above.
+If the plan blocks with `self_resolution` because cloud-init left the hostname on
+`127.0.1.1`, the plan step shows a **Fix this node's hostname** button (or, via
+the API):
+
+```bash
+curl -k -X POST https://NODE:8080/api/modules/ha/cluster/hosts-fix -b cookie -H 'X-CSRF-Token: ...'
+# returns backup_dir; to undo:
+curl -k -X POST https://NODE:8080/api/modules/ha/cluster/hosts-fix/revert -d '{"backup_dir":"..."}'
+```
+
+Cluster members are also exempted from the SSH jail when the cluster is formed,
+so failed SSH logins between nodes no longer cut corosync or drop the quorum.
 
 ### 4.1 The 4-step wizard
 
@@ -1089,7 +1122,7 @@ the UI/accessibility pass. Nothing in `backend/internal/ha`,
 router contract test that follows the new handler wiring.
 
 Environment: development host (Debian 13, Go 1.26.9, Node 20.19.2) and the lab
-host `192.168.1.4` running the 0.1.19 build.
+host `192.0.2.10` running the 0.1.19 build.
 
 | Check | Result | Evidence |
 |---|---|---|
@@ -1102,6 +1135,78 @@ host `192.168.1.4` running the 0.1.19 build.
 Limitations: no new live HA slice was run for this version because the HA paths
 are untouched; the last live cluster run remains §10.10 (v0.1.17-fix01).
 Automatic failover is still **not validated**.
+
+### 10.14 Scope of v0.1.20 (2026-12-11)
+
+Scope: no HA code paths are touched. 0.1.20 makes backups stop reporting
+success for work they did not do (an NFS/SMB target whose share is not mounted,
+a partial SFTP/S3 upload, a restore missing files of the run, an incremental run
+that silently dropped containers, a VM whose disk was skipped), refuses 3D
+acceleration when the host cannot load `libEGL.so.1`, and retries the release
+check behind the System status update card. `git diff` over
+`backend/internal/ha`, `backend/internal/hainstall` and
+`backend/internal/hostsched` is empty.
+
+Environment: development host (Debian 13, Go 1.26.9, Node 20.19.2) and the
+disposable lab instance `pw-ui-020` (Incus container on `192.0.2.10`, built
+from this tree with `make build VERSION=0.1.20`).
+
+| Check | Result | Evidence |
+|---|---|---|
+| Backend tests | **PASS** | `go test -p 1 -race ./...` ok for every package; `go vet` clean |
+| Frontend unit and DOM tests | **PASS** | 452 unit, 473 DOM; ESLint, Prettier, i18n, hardcoded-Spanish and undefined-components checks clean |
+| Installer and updater checks | **PASS** | `test-installer.sh`, `test-updater.sh` and `test-ha-stack.sh` |
+| Deployment on the lab host | **PASS** | health and SPA answer 200 over TLS; System status reports `v0.1.20` |
+| Backup target guard (B-07) | **PASS** | an NFS target pointing at an unmounted path fails the job with `mount nfs at "…" before running the backup` |
+| In-app updater (release mode) | **PASS** | published `v0.1.17-fix01` → `POST /api/system/update` → `0.1.19` with the published SHA-256; rollback via `webkvm.previous` and re-update; a forged `SHA256SUMS` aborts and leaves the binary untouched |
+| HA release gate | **PASS** | `check-ha-evidence.sh 0.1.20` finds this section in both runbooks |
+
+Limitations: no new live HA slice was run because the HA paths are untouched;
+the last live cluster run remains §10.10 (v0.1.17-fix01). Automatic failover is
+still **not validated**. SFTP, S3 and PBS were not exercised against real
+servers in this version; their paths are covered by tests with fake clients.
+
+### 10.15 Scope of v0.1.21 (2026-12-11)
+
+Scope: no HA code paths changed beyond the cluster-formation fixes: the state
+probe ignores the distro's placeholder `corosync.conf` and the empty CIB, the
+authentication step parks the placeholder (keeping a `.webkvm-backup` copy) and
+bootstraps a node's own `known-hosts`, cluster members are exempt from the SSH
+jail (and legacy bans are removed at startup), and formation parks the
+placeholder on registered members over the managed SSH channel. `git diff` over
+`backend/internal/ha` is limited to those files.
+
+Environment: two three-node labs on the lab host (`192.0.2.10`, nested KVM,
+watchdog `i6300esb`): Debian 13 (`192.0.2.11`–`192.0.2.13`) and Ubuntu 26.04.1
+(`192.0.2.21`–`192.0.2.23`), WebKVM `0.1.21`.
+
+| Check | Result | Evidence |
+|---|---|---|
+| Formation on Debian 13 via API | **PASS** | `3/3` nodes, quorum, `stonith enabled`; no manual steps |
+| Formation on Ubuntu 26.04.1 via API | **PASS** | `3/3`; `parked the distro corosync.conf on wk-u2, wk-u3` |
+| Upgrade from a broken node (0.1.20 state) | **PASS** | 0.1.20 answered `pcsd_local_unavailable`; after updating, auth + `hosts-fix` + setup formed the cluster and parked both peers |
+| Legacy peer ban | **PASS** | an nftables ban inserted by hand disappeared after restarting WebKVM; cluster stayed quorate; the API now refuses to ban a member |
+| Live migration over NFS | **PASS** | `virsh migrate --live` in 1.8 s, domain `running` on the target |
+| Node loss (kernel panic) | **PASS** | watchdog reset, node back in ~60 s, quorum kept |
+| Restore verification | **PASS** | restored archive booted and `qemu-guest-agent` answered in 24 s (`passed`), throwaway domain removed |
+| HA release gate | **PASS** | `check-ha-evidence.sh 0.1.21` finds this section in both runbooks |
+
+Limitations: workload HA still requires DRBD (a node crash does not restart a
+VM whose disks live on NFS/iSCSI); fencing was exercised with the virtual
+watchdog only; automatic failover remains **not validated**; dnf/pacman were not
+exercised.
+
+### 10.16 Scope of v0.1.22 (2026-12-13)
+
+No HA code paths changed in this release (`git diff v0.1.21..HEAD -- backend/internal/ha` is empty). The v0.1.21 cut above still applies; this release covers UI, audit chaining, ISO download controls, the host terminal PTY and Incus guest/clone support.
+
+### 10.17 Scope of v0.1.23 (2026-12-15)
+
+No HA code paths changed in this release (`git diff v0.1.22..HEAD -- backend/internal/ha` is empty). The v0.1.21 cut above still applies; this release covers the cluster move page, KVM migration dialog and remote MultiView consoles, actionable migration/start errors, cluster-wide user account replication with offline merge and tombstones, migration owner/disk ownership carry, netfs qcow2 flattening, and updater CLI installation.
+
+### 10.18 Scope of v0.1.23-fix01 (2026-12-18)
+
+No HA code paths changed in this patch (`git diff v0.1.23..v0.1.23-fix01 -- backend/internal/ha` is empty). This is a security refresh of the Go toolchain and `golang.org/x/*` modules; the v0.1.23 scope above and the v0.1.21 cut still apply.
 
 ## 11. Troubleshooting
 

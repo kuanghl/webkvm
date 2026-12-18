@@ -691,6 +691,9 @@ func (j *Jail) Unban(ipStr string) error {
 	}
 	j.mu.Unlock()
 
+	if parsed.To4() == nil {
+		return nil
+	}
 	return j.liftBan(cleanIP)
 }
 

@@ -10,7 +10,7 @@ import { api } from './auth.svelte.js';
 import { events } from './events.svelte.js';
 import { upsertTask, updateTask, finishTask } from './tasks.svelte.js';
 import { t } from '../i18n.svelte.js';
-import { formatRate, formatBytes, formatETA } from '$lib/utils/format.js';
+import { formatRate, formatBytes, formatETA, formatTransferSummary } from '$lib/utils/format.js';
 
 /** @type {SvelteMap<string, {timer: ReturnType<typeof setInterval>, off: () => void}>} */
 const timers = new SvelteMap();
@@ -46,23 +46,38 @@ export function trackImageJob({ jobId, taskId, title, kind = 'download' }) {
     status: 'running',
   });
   stopTimer(taskId);
+  // Keep the last byte figures around: the final status arrives with
+  // progress=100 and no speed, so finishing with the bare "completed"
+  // text used to throw away the size the operator just watched.
+  const startedAt = Date.now();
+  let lastDone = 0;
+  let lastTotal = 0;
 
   const settle = (job) => {
+    if (job.bytes_done > 0) lastDone = job.bytes_done;
+    if (job.bytes_total > 0) lastTotal = job.bytes_total;
     const pct = Math.min(100, Math.max(0, Math.round(job.progress || 0)));
     if (job.status === 'completed') {
       stopTimer(taskId);
-      finishTask(taskId, 'success', t('imagehub.taskComplete'), 100);
+      const size = job.bytes_total || lastTotal || job.bytes_done || lastDone;
+      const seconds = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
+      const summary = formatTransferSummary(size, seconds) || t('imagehub.taskComplete');
+      finishTask(taskId, 'success', summary, 100);
       for (const fn of doneListeners) fn();
       return true;
     }
-    if (job.status === 'error') {
+    if (job.status === 'error' || job.status === 'cancelled') {
       stopTimer(taskId);
-      finishTask(taskId, 'error', job.error || t('imagehub.taskFailed'), pct);
+      finishTask(taskId, 'error', job.error || job.message || t('imagehub.taskFailed'), pct);
       for (const fn of doneListeners) fn();
       return true;
     }
     if (job.status === 'queued') {
       updateTask(taskId, { message: t('imagehub.taskQueued') });
+      return false;
+    }
+    if (job.status === 'paused') {
+      updateTask(taskId, { pct, message: job.message || t('storage.downloadPaused') });
       return false;
     }
     let msg = t('imagehub.taskRunning', { pct });

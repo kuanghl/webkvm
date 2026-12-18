@@ -1,10 +1,6 @@
 <script>
   /**
    * OsPresetPicker — one-click hardware profiles for KVM guests.
-   *
-   * The five tiles (Linux / Win11 / Win10 / BSD / Legacy) used to be
-   * five near-identical 20-line blocks. They are data now; the parent
-   * still owns what each preset actually applies to the form.
    */
   import Icon from '$lib/components/Icon.svelte';
   import { t } from '$lib/i18n.svelte.js';
@@ -27,16 +23,9 @@
       desc: t('vmCreate.osPresetWin11Desc'),
     },
     {
-      id: 'win10',
-      icon: '/os/windows.svg',
-      alt: 'Windows 10',
-      label: t('vmCreate.osPresetWin10'),
-      desc: t('vmCreate.osPresetWin10Desc'),
-    },
-    {
       id: 'bsd',
       icon: '/os/freebsd.svg',
-      alt: 'BSD',
+      alt: 'FreeBSD',
       label: t('vmCreate.osPresetBsd'),
       desc: t('vmCreate.osPresetBsdDesc'),
     },
@@ -61,7 +50,9 @@
     </span>
   </div>
   <div
-    class="grid grid-cols-2 sm:grid-cols-5 gap-2"
+    class="grid gap-2 {presets.length > 1
+      ? 'grid-cols-2 sm:grid-cols-4'
+      : 'grid-cols-1 sm:max-w-xs'}"
     role="radiogroup"
     aria-label={t('vmCreate.osProfileTitle')}
   >

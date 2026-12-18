@@ -9,6 +9,13 @@ import (
 // registerNetworkRoutes owns the /api/networks routes.
 func registerNetworkRoutes(r chi.Router, h *Handler, deps RouterDeps) {
 	r.Route("/api/networks", func(r chi.Router) {
+		r.Group(func(r chi.Router) {
+			r.Use(auth.RequireRole(modelsRoleAdmin()))
+			r.Get("/profiles", h.listNetworkProfiles)
+			r.Post("/profiles", h.saveNetworkProfile)
+			r.Put("/profiles/{name}", h.saveNetworkProfile)
+			r.Delete("/profiles/{name}", h.deleteNetworkProfile)
+		})
 		r.Get("/", h.withNodeSelector(func(x *Handler) http.HandlerFunc { return x.ListNetworks }))
 		r.Get("/{id}/leases", h.ListNetworkLeases)
 		r.Group(func(r chi.Router) {

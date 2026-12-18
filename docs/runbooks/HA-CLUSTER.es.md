@@ -173,10 +173,42 @@ Arch: solo se ejecutó `check` en una VM real.
 
 ## 4. Crear el clúster desde el panel
 
-Estado: el asistente **no está probado en vivo**. Sus comprobaciones del plan y
-las sondas de host/paquetes tienen tests unitarios; los comandos `pcs` de la
-creación no se ejecutaron de extremo a extremo en un clúster real. Revisa el
-plan antes de confirmar.
+Estado: el asistente **se probó en vivo el 2026-12-11** en dos clústeres de tres
+nodos: Debian 13 (contra la 0.1.20) y Ubuntu 26.04.1 con el binario de la
+siguiente versión. La formación por la API (`/api/modules/ha/cluster/{auth,plan,setup}`)
+llegó a `3/3` nodos con quórum y `stonith enabled` en ambos. En 0.1.20 la
+formación en Debian 13 aún exige dos pasos manuales que la vista previa no
+puede hacer por ti: apartar el `corosync.conf` de fábrica y autenticar cada nodo
+consigo mismo (`pcs host auth <nodo>`); están corregidos en el árbol de la
+próxima versión. Revisa el plan antes de confirmar.
+
+### 4.0 Nodos nuevos en Debian 13 y Ubuntu 26.04
+
+Ambas distribuciones instalan un `corosync.conf` de fábrica con `cluster_name` y
+sin nodelist real. En 0.1.20 eso hace que el estado del clúster lea `degraded` y
+que `pcsd` no guarde `known-hosts`, así que hay que:
+
+```bash
+sudo mv /etc/corosync/corosync.conf /etc/corosync/corosync.conf.dist
+printf '<contraseña de hacluster>\n' | sudo pcs host auth "$(hostname)" -u hacluster
+```
+
+en **cada** nodo antes de abrir el asistente. Desde la 0.1.21 el paso 2 de
+autenticación aparta el placeholder por ti (deja una copia `.webkvm-backup`) y
+crea la entrada local de `known-hosts`, así que en nodos nuevos no hace falta
+nada de lo anterior. Si el plan se bloquea con
+`self_resolution` porque cloud-init dejó el hostname en `127.0.1.1`, el paso
+«Revisar el plan» muestra un botón **Corregir el hostname de este nodo** (o, por
+API):
+
+```bash
+curl -k -X POST https://NODO:8080/api/modules/ha/cluster/hosts-fix -b cookie -H 'X-CSRF-Token: …'
+# devuelve backup_dir; para deshacer:
+curl -k -X POST https://NODO:8080/api/modules/ha/cluster/hosts-fix/revert -d '{"backup_dir":"…"}'
+```
+
+Los nodos del clúster quedan además exentos del jail SSH al formarse el clúster:
+unos intentos SSH fallidos entre nodos ya no cortan corosync ni tumban el quórum.
 
 ### 4.1 El asistente de 4 pasos
 
@@ -1139,7 +1171,7 @@ sobre esas rutas está vacío); el único cambio cercano a HA es el test de
 contrato del router, que sigue el nuevo cableado del handler.
 
 Entorno: host de desarrollo (Debian 13, Go 1.26.9, Node 20.19.2) y el host de
-laboratorio `192.168.1.4` con la build 0.1.19.
+laboratorio `192.0.2.10` con la build 0.1.19.
 
 | Comprobación | Resultado | Evidencia |
 |---|---|---|
@@ -1152,6 +1184,78 @@ laboratorio `192.168.1.4` con la build 0.1.19.
 Límites: no se ejecutó un corte de laboratorio nuevo porque las rutas HA no
 cambian; el último corte real sigue siendo el §10.10 (v0.1.17-fix01). El
 failover automático sigue **sin validar**.
+
+### 10.14 Alcance de v0.1.20 (2026-12-11)
+
+Alcance: no se toca ninguna ruta HA. La 0.1.20 hace que las copias dejen de
+reportar éxito por trabajo que no hicieron (destino NFS/SMB cuya unidad no está
+montada, subida SFTP/S3 parcial, restauración a la que le faltan ficheros de la
+ejecución, ejecución incremental que descartaba contenedores en silencio, VM
+cuyo disco se omitía), rechaza la aceleración 3D cuando el host no puede cargar
+`libEGL.so.1` y reintenta la comprobación de versión de la tarjeta de
+actualización del panel. `git diff` sobre `backend/internal/ha`,
+`backend/internal/hainstall` y `backend/internal/hostsched` está vacío.
+
+Entorno: host de desarrollo (Debian 13, Go 1.26.9, Node 20.19.2) y la instancia
+desechable `pw-ui-020` (contenedor Incus en `192.0.2.10`, construida desde este
+árbol con `make build VERSION=0.1.20`).
+
+| Comprobación | Resultado | Evidencia |
+|---|---|---|
+| Tests de backend | **PASS** | `go test -p 1 -race ./...` ok en todos los paquetes; `go vet` limpio |
+| Tests unitarios y DOM del frontend | **PASS** | 452 unitarios, 473 DOM; ESLint, Prettier, i18n, cadenas en español incrustadas y componentes indefinidos limpios |
+| Comprobaciones de instalador y actualizador | **PASS** | `test-installer.sh`, `test-updater.sh` y `test-ha-stack.sh` |
+| Despliegue en el host de laboratorio | **PASS** | health y SPA responden 200 por TLS; Estado del sistema informa `v0.1.20` |
+| Guardarraíl del destino de copia (B-07) | **PASS** | un destino NFS sobre una ruta sin montar falla el trabajo con `mount nfs at "…" before running the backup` |
+| Actualizador del panel (modo release) | **PASS** | `v0.1.17-fix01` publicada → `POST /api/system/update` → `0.1.19` con el SHA-256 publicado; rollback con `webkvm.previous` y re-actualización; un `SHA256SUMS` falseado aborta sin tocar el binario |
+| Puerta de release HA | **PASS** | `check-ha-evidence.sh 0.1.20` encuentra esta sección en los dos runbooks |
+
+Límites: no se ejecutó un corte de laboratorio nuevo porque las rutas HA no
+cambian; el último corte real sigue siendo el §10.10 (v0.1.17-fix01). El
+failover automático sigue **sin validar**. SFTP, S3 y PBS no se han probado
+contra servidores reales en esta versión; sus caminos quedan cubiertos por tests
+con clientes falsos.
+
+### 10.15 Alcance de v0.1.21 (2026-12-11)
+
+Alcance: no se toca ninguna ruta HA más allá de los arreglos de formación del
+clúster: la sonda de estado ignora el `corosync.conf` de fábrica y el CIB vacío,
+la autenticación aparta el placeholder (con copia `.webkvm-backup`) y crea la
+entrada propia de `known-hosts`, los nodos del clúster quedan exentos del jail
+SSH (y los baneos heredados se retiran al arrancar), y la formación aparta el
+placeholder en los miembros registrados por la SSH gestionada. El `git diff`
+sobre `backend/internal/ha` se limita a esos ficheros.
+
+Entorno: dos laboratorios de tres nodos en el host de laboratorio (`192.0.2.10`, KVM anidado,
+watchdog `i6300esb`): Debian 13 (`192.0.2.11`–`192.0.2.13`) y Ubuntu 26.04.1
+(`192.0.2.21`–`192.0.2.23`), WebKVM `0.1.21`.
+
+| Comprobación | Resultado | Evidencia |
+|---|---|---|
+| Formación en Debian 13 por API | **PASS** | `3/3` nodos, quórum, `stonith enabled`; sin pasos manuales |
+| Formación en Ubuntu 26.04.1 por API | **PASS** | `3/3`; `parked the distro corosync.conf on wk-u2, wk-u3` |
+| Actualización desde un nodo roto (estado 0.1.20) | **PASS** | 0.1.20 respondía `pcsd_local_unavailable`; tras actualizar, auth + `hosts-fix` + setup formaron el clúster y aparcaron los dos peers |
+| Ban heredado de un peer | **PASS** | un ban insertado a mano en nftables desapareció al reiniciar WebKVM; el clúster siguió con quórum; el API ya rechaza banear a un miembro |
+| Migración en caliente sobre NFS | **PASS** | `virsh migrate --live` en 1,8 s, dominio `running` en destino |
+| Pérdida de nodo (kernel panic) | **PASS** | reinicio por watchdog, nodo de vuelta en ~60 s, quórum mantenido |
+| Verificación de restauración | **PASS** | la copia restaurada arrancó y `qemu-guest-agent` respondió en 24 s (`passed`), dominio desechable eliminado |
+| Puerta de release HA | **PASS** | `check-ha-evidence.sh 0.1.21` encuentra esta sección en los dos runbooks |
+
+Límites: la HA por carga sigue exigiendo DRBD (una caída de nodo no reinicia una
+VM con discos en NFS/iSCSI); el fencing se probó solo con el watchdog virtual;
+el failover automático sigue **sin validar**; dnf/pacman no se ejercitaron.
+
+### 10.16 Alcance de v0.1.22 (2026-12-13)
+
+Esta versión no toca rutas de HA (`git diff v0.1.21..HEAD -- backend/internal/ha` está vacío). Sigue vigente el corte de v0.1.21 de arriba; esta versión cubre interfaz, cadena de auditoría, controles de descarga de ISOs, PTY del terminal del host y soporte de invitado/clonado en Incus.
+
+### 10.17 Alcance de v0.1.23 (2026-12-15)
+
+Esta versión no toca rutas de HA (`git diff v0.1.22..HEAD -- backend/internal/ha` está vacío). Sigue vigente el corte de v0.1.21 de arriba; esta versión cubre la página de movimiento de clúster, el diálogo de migración KVM y consolas remotas en Multiconsola, errores accionables de migración/arranque, replicación de usuarios de clúster con fusión offline y tombstones, traspaso de propiedad de VM/discos al migrar, aplanado qcow2 en netfs e instalación de la CLI desde el actualizador.
+
+### 10.18 Alcance de v0.1.23-fix01 (2026-12-18)
+
+Este parche no toca rutas de HA (`git diff v0.1.23..v0.1.23-fix01 -- backend/internal/ha` está vacío). Es una actualización de seguridad del toolchain Go y de los módulos `golang.org/x/*`; siguen vigentes el alcance de v0.1.23 y el corte de v0.1.21 de arriba.
 
 ## 11. Resolución de problemas
 

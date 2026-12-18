@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"webkvm/internal/fsutil"
 )
 
 // HostsFixResult describes what ApplyHostsFix did. BackupDir is the directory
@@ -104,8 +106,17 @@ func (e ClusterEnv) ApplyHostsFix(backupRoot string) (HostsFixResult, error) {
 	return res, nil
 }
 
-// RevertHostsFix restores the files saved by ApplyHostsFix from backupDir.
-func (e ClusterEnv) RevertHostsFix(backupDir string) error {
+// RevertHostsFix restores the files saved by ApplyHostsFix. The directory
+// comes from the API, so its resolved path must be inside this node's backup root.
+func (e ClusterEnv) RevertHostsFix(backupRoot, backupDir string) error {
+	real, err := filepath.EvalSymlinks(filepath.Clean(backupDir))
+	if err != nil {
+		return fmt.Errorf("backup directory %q: %w", backupDir, err)
+	}
+	if !fsutil.InRoots(real, []string{backupRoot}) {
+		return fmt.Errorf("backup directory %q is not inside %q", backupDir, backupRoot)
+	}
+	backupDir = real
 	saved, err := os.ReadFile(filepath.Join(backupDir, hostsFixBackupFile))
 	if err != nil {
 		return fmt.Errorf("read hosts backup: %w", err)

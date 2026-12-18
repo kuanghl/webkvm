@@ -42,6 +42,69 @@ Work on `feature/ssh-machines`, not yet released.
 - **The running count and the event stream survive a disconnect**: after a single network or server hiccup, the SSE event stream used to settle into a silent loop that tore the connection down and re-established it about once a second — and every event broadcast in the gaps was lost for good. A lost "VM stopped" update is exactly what could leave the sidebar badge and the Virtual Machines "N running" count stale until a full page reload, and the constant connection churn left the interface sluggish. A replaced or closed connection can no longer schedule a new reconnect (and a live connection cancels any pending one), and every view that builds state from the stream — the running badge, the VM list, the VM detail page — re-reads its data whenever the stream (re)opens, so a missed update heals itself on the next reconnect.
 - **Saving a machine (or the Local card) can no longer claim credentials the disk does not hold**: the record and the credentials are two separate files, and when the credentials write failed the machine record was left claiming new credentials that were never stored — every connection afterwards died with a confusing authentication error even though the account was fine, and the UI still reported a password as stored. An update (or a Local-card account change) that cannot persist its credentials now rolls the record back to the state it served before the request, and every credentials write is read back and verified before it is trusted.
 - **The Local card's transfers stay admin-only on every surface**: the host card's jobs were hidden from the global queue and the event stream, but a copy aimed *at* the Local card was still visible — and cancelable, removable and clearable — through the other machine's transfer list, because the id in the path was a plain machine. Every per-machine transfer route now applies the same rule as the global queue: for anyone below admin a job that touches the Local card reads as absent, and a non-admin's **Clear finished** no longer unloads an admin's finished host download (or its spool file).
+
+## [0.1.23-fix01] — 2026-12-18
+
+- **Security refresh**: rebuild with Go 1.26.12 and updated `golang.org/x/*` modules (`x/net` 0.64.0, `x/crypto` 0.60.0, `x/sys` 0.50.0, `x/term` 0.48.0, `x/text` 0.44.0). Fixes the fixable HIGH findings that blocked the Docker Publish gate: `CVE-2026-97044`, `CVE-2026-97047`, `CVE-2026-97048`, `CVE-2026-97049` and `CVE-2026-97053` in Go stdlib 1.26.11 and `golang.org/x/net` 0.62.0.
+- **Frontend dependency**: bump Vite 6.4.5 → 6.4.6 for `CVE-2026-140097` / `GHSA-p4f5-76q4-ffq7` (critical RCE in the development server when exposed to the network).
+- **Toolchain**: CI, Release, Docker Publish and the Dockerfile now use Go 1.26.12. No API, UI, storage or HA behaviour changes.
+
+## [0.1.23] — 2026-12-15
+
+**Mixed-version clusters.** Upgrade every node in the same maintenance window. Avoid normal operation with mixed versions. WebKVM 0.1.22 returns HTTP 405 for `POST /api/users/sync`, which also prevents team changes from being sent in that cycle. Apply urgent revocations manually on every older node or restrict access until all nodes are updated. Verify users and teams on each node before reopening access.
+
+### Migration and backup recovery
+
+- Install GNU tar, zstd and qemu-img on the host. Live KVM migration requires compatible CPUs, shared storage visible at the same paths and SSH access to the participating nodes. Testing in this validation round used a single physical host. Migration between different physical CPU generations remains unverified for this candidate.
+- Install and start qemu-guest-agent inside the guest and enable its channel for filesystem freezing. If freezing fails, the backup can continue without quiescing. Freezing alone does not ensure database transaction consistency. Use application-specific backup procedures.
+- A failed thaw raises a local critical warning in Backups. Check guest-fsfreeze-status immediately. Only local reporting was verified. External delivery and automatic verification of privileged containers remain untested.
+- Migration conflicts can identify a stopped definition alongside a running guest. Check both nodes before retrying. WebKVM preserves both definitions. Free-space checks estimate requirements without reserving space.
+
+### Other changes
+
+- **Cluster move page**: new admin-only `#/cluster-move` view with one compact status bar, per-node KVM/Incus availability, shared `netfs` pool detection, batch move of local KVM disks to the shared pool (backing files are flattened before publishing) and per-VM migration with destination selection.
+- **KVM migration from VM Detail**: new Migrate VM dialog with shared-storage detection, live/offline handling, 3D-acceleration warning and guard against offline migration of a running VM; the UI navigates to the VM on its destination node. Remote VMs in MultiView use the remote VNC console with node-bound tickets and pop-out support.
+- **Incus move improvements**: move dialog detects shared root pools, enables live migration only for supported shared-pool VMs, and offers optional stop → move → start for running instances.
+- **Actionable errors**: specific migration, Incus cluster and VM start error codes (video 3D/SPICE, CPU, machine type, firmware/TPM, bridges, storage/ISO paths, permissions/lock, cache, space, RAM, passthrough, SELinux/AppArmor, SSH/transport, busy, transfer interrupted) translated in `en`/`es`/`ca`, instead of raw libvirt/QEMU text.
+- **Cluster-wide user accounts**: account changes replicate across enabled libvirt nodes over the managed cluster SSH channel, with Lamport revisions plus node tie-breaker, persistent tombstones in a separate `users-tombstones.json` (rollback-safe for older binaries), bidirectional merge after downtime, immediate and periodic sync, and protection against leaving no active admin. Legacy diverging accounts are kept as conflicts and can be resolved explicitly with `webkvm-cli users promote <user...>`; APIs `POST /api/users/sync`, `/sync/now`, `/sync/promote` and CLI `users export|import|sync-state|apply|sync|promote` are available. WebAuthn passkeys, OIDC subject, avatar and last-login time stay node-local.
+- **Cluster-wide teams**: teams and their member lists replicate across nodes with the same Lamport revision, tombstone and offline-merge rules as users (separate `teams-tombstones.json`), so group-based access and legacy retired names stay consistent on every node.
+- **VM migration ownership**: migrating a VM carries its owner account to the destination without overwriting existing local accounts, and the destination re-registers disk ownership from VM metadata after the move. Shared-pool volume listings refresh libvirt's cache, and a periodic ownership rescan reconciles files created or deleted by another node after remote migrations and deletes.
+- **Migration safety**: live migration now checks guest CPU compatibility against the destination host before starting QEMU and returns `migration_dest_cpu_incompatible` instead of a misleading transfer error; host-model CPU mismatches map to the same code. Offline migration of a running VM is rejected with `migration_offline_running` (translated in `en`/`es`/`ca`) so it cannot leave two copies of the same domain.
+- **Cluster sync resilience**: the user/team replication loop recovers from panics without taking the server down, and team tombstone files keep retired names hidden even when `teams.json` has no record of them.
+- **Updater**: `update.sh` now installs the matching `webkvm-cli` release asset (with backup and rollback) alongside the server, and source mode rebuilds both binaries.
+- **UI presets**: OS preset picker offers Linux, Windows 11, FreeBSD and legacy Windows profiles again.
+- **Documentation**: new cluster migration guide (`docs/CLUSTER-MIGRATION.md` / `.es.md`) covering shared storage, node migration, cluster user directory and conflict resolution.
+
+## [0.1.22] — 2026-12-13
+
+- The VM inventory now offers direct console access and collapsible fleet charts. Network cards, console columns, settings and storage navigation adapt to smaller screens.
+- Cloud-init now assigns distinct IDs to snippets created at the same clock tick. Explicit duplicate IDs are still rejected.
+- ISO downloads support pause, resume, and cancel (`POST /api/storage/jobs/{id}/pause|resume|cancel`) with live speed, size, and ETA in the UI, and the task drawer filters persisted history by tab (`Running`, `Completed`, `Errors`).
+- Audit log entries are chained with SHA-256 (`seq`, `prev`, `hash`) plus a periodic `audit.log.seal` and a `GET /api/audit/verify` integrity check in the UI.
+- Host terminal PTY attaches a controlling terminal (`Setctty` via `pty.StartWithSize`) so `/bin/login` and interactive shells stay connected after authentication.
+- Incus containers now support automatic force-stop before deletion (`DeleteDomain`), password reset via `chpasswd` (`SetUserPassword`, defaulting to `root` when no `ci_user` is set), guest telemetry and command execution (`GetGuestInfo` / `GuestExec`), and the Clone / Batch Clone dialogs in VM Detail.
+- Graceful shutdown in VM Detail offers an immediate force-off confirmation if the guest OS does not confirm shutdown within the timeout, and the noVNC console attempts direct clipboard writes (`navigator.clipboard.writeText`) with automatic fallback to the Copy banner when blocked by the browser.
+- Runtime memory footprint tuned in `cmd/server` (`SetGCPercent(40)`, `SetMemoryLimit(48 MiB)` when unset, and `FreeOSMemory()` after startup).
+- UI polish across `VmOverviewCard`, `BulkActionBar` (removed bulk autostart/snapshot), `AppStore`, `Settings`/`SettingsTab`, `Media`, `MultiView`, `InitDiskDialog`, `AuditLog`, `ImageHub`, `Users`, the `/console/{id}` viewer (`noVNC`/`spice-html5`), and unified panel-config backup (`/opt/webkvm`) under the Backup page.
+
+## [0.1.21] — 2026-12-11
+
+- Restoring (and therefore verifying) an archive whose disk keeps a backing file outside the pool is refused by the import guard with `backing chain leaves the pool`; flatten the disk or keep its base inside the pool.
+- Backup schedules can verify themselves: `verify: true` (or `PUT {verify:true}`) makes every successful scheduled run restore and boot its VMs automatically, and `POST /api/backup/schedules/{id}/run` runs one schedule on demand with the same effects as a cron tick. Verified live: a scheduled backup at 17:33 produced its restore-verification record seconds later and the throwaway domain was removed.
+- A backup can now be verified by restoring it: `POST /api/backup/targets/{id}/verify-restore` restores the newest successful archive of a VM as a throwaway domain on an isolated network, boots it, waits for the guest agent and removes it, recording `passed`, `partial` (domain stayed up but the agent never answered) or `failed` with the reason. Results are listed at `GET /api/backup/verify-results`. Scheduling and the panel badge are not wired yet. A `passed` result requires `qemu-guest-agent` running in the guest; without it the verification stays `partial` and is never presented as correct.
+- Cluster formation on Debian 13 and Ubuntu 26.04 no longer needs manual steps: the distro's placeholder `corosync.conf` and the empty CIB left by the package install are ignored by the cluster-state probe, the placeholder is moved aside (keeping a `.webkvm-backup` copy) when the operator authenticates the hosts, and a node whose pcsd has not written `known-hosts` yet (pcs 0.12) bootstraps its own entry instead of failing with `pcsd_local_unavailable`.
+- Cluster member addresses are exempted from the SSH jail and unbanned when the cluster is formed, so a few failed SSH logins between nodes can no longer cut corosync and drop the quorum.
+- The cluster plan can fix the cloud-init `127.0.1.1` hostname mapping from the API (`POST /api/modules/ha/cluster/hosts-fix`, reversible), which used to block formation with `self_resolution` and no way to repair it.
+
+## [0.1.20] — 2026-12-11
+
+- Backups to an NFS or SMB target now verify that the configured path really is that mount before writing a byte, so an unmounted share fails the job with the mount instruction instead of filling the system disk and reporting success.
+- Backup uploads keep a per-run inventory of the files they wrote: a failed SFTP or S3 upload removes its partial objects and leaves the job failed, and a restore refuses to run when any file of that run is missing instead of restoring fewer VMs and reporting success.
+- Incremental backups refuse to start when the selection contains containers, which incremental mode cannot capture, instead of producing a config-only archive with a successful status.
+- A backup that skips a disk (absent from the domain, or over the size limit) now records the VM, disk and reason in the job, and the restore rejects that incomplete archive.
+- 3D acceleration (egl-headless/virgl) now fails with an actionable message when the host cannot load `libEGL.so.1`, instead of accepting the VM and leaving one that dies with "Couldn't open libEGL.so.1"; the standalone installer, `.deb` and `.rpm` ship the graphics libraries (`libegl1` / `libglvnd-egl`) so it works out of the box.
+- The System status update card retries the release check a couple of times, so a slow first lookup against the GitHub API no longer leaves "Could not check for updates" on screen until Refresh is pressed.
+
 ## [0.1.17-fix01] — 2026-12-07
 
 - Prevent missing `/etc/webkvm` or libvirt directories from blocking service startup, and recreate the configuration directory before standalone updates.
@@ -749,6 +812,7 @@ virtualisation host.
 
 ---
 
+[0.1.23-fix01]: https://github.com/Slaker19/webkvm/releases/tag/v0.1.23-fix01
 [0.1.11]: https://github.com/Slaker19/webkvm/releases/tag/v0.1.11
 [0.1.12]: https://github.com/Slaker19/webkvm/releases/tag/v0.1.12
 [0.1.19]: https://github.com/Slaker19/webkvm/releases/tag/v0.1.19

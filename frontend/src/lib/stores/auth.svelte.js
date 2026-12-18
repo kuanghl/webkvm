@@ -781,6 +781,13 @@ export const api = {
   },
 
   getDownloadJob: (jobId) => request(`/storage/jobs/${jobId}`),
+  verifyAudit: () => request('/audit/verify'),
+  pauseDownloadJob: (jobId) =>
+    request(`/storage/jobs/${encodeURIComponent(jobId)}/pause`, { method: 'POST' }),
+  resumeDownloadJob: (jobId) =>
+    request(`/storage/jobs/${encodeURIComponent(jobId)}/resume`, { method: 'POST' }),
+  cancelDownloadJob: (jobId) =>
+    request(`/storage/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' }),
   getJob: (jobId) => request(`/jobs/${encodeURIComponent(jobId)}`),
   listJobs: () => request('/jobs'),
   getJobHistory: (limit = 50) => request(`/jobs/history?limit=${limit}`),
@@ -1499,6 +1506,13 @@ export const api = {
   haClusterStatus: () => request('/modules/ha/cluster/status'),
   haClusterAuth: (body) =>
     request('/modules/ha/cluster/auth', { method: 'POST', body: JSON.stringify(body) }),
+  // Maps the hostname to the node's real address (cloud-init leaves 127.0.1.1).
+  haClusterHostsFix: () => request('/modules/ha/cluster/hosts-fix', { method: 'POST' }),
+  haClusterHostsRevert: (backupDir) =>
+    request('/modules/ha/cluster/hosts-fix/revert', {
+      method: 'POST',
+      body: JSON.stringify({ backup_dir: backupDir }),
+    }),
   haClusterAddNode: (body) =>
     request('/modules/ha/cluster/nodes', { method: 'POST', body: JSON.stringify(body) }),
   haClusterRemoveNode: (name, body) =>
@@ -1752,6 +1766,7 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   listBackupSchedules: () => request('/backup/schedules'),
+  backupVerifyResults: () => request('/backup/verify-results'),
   createBackupSchedule: (data) =>
     request('/backup/schedules', { method: 'POST', body: JSON.stringify(data) }),
   updateBackupSchedule: (id, data) =>

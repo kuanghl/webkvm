@@ -172,9 +172,15 @@ func wireSchedulers(d schedulerDeps) *schedulerStack {
 		// empty while the jail still lists those IPs as banned.
 		fwMgr.SetJailBans(jail.ActiveBans)
 		fwMgr.SetJailWebBans(jail.ActiveWebBans)
+		if err := ha.ProtectClusterJail(eventCtx, "/etc/corosync/corosync.conf", jail); err != nil {
+			logger.Warn("jail_cluster_sync_failed", "err", err)
+		}
 		if n := jail.ReapplyBans(); n > 0 {
 			logger.Info("jail_bans_restored", "count", n)
 		}
+		go ha.WatchClusterJail(eventCtx, "/etc/corosync/corosync.conf", jail, func(err error) {
+			logger.Warn("jail_cluster_sync_failed", "err", err)
+		})
 	}
 	// The nftables table belongs to the firewall: route ban add/remove through
 	// it instead of having netguard fork nft against a table it does not own.

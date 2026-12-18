@@ -11,5 +11,6 @@ func registerAuditRoutes(r chi.Router, h *Handler, deps RouterDeps) {
 		r.Use(auth.RequireRole(modelsRoleAdmin()))
 		r.Get("/", h.ListAudit)
 		r.Get("/export", h.ExportAudit)
+		r.Get("/verify", h.VerifyAudit)
 	})
 }

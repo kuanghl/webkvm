@@ -25,6 +25,8 @@ func registerHAPluginRoutes(r chi.Router, h *Handler, deps RouterDeps) {
 			r.Post("/setup", h.SetupHACluster)
 			r.Get("/status", h.GetHAClusterStatus)
 			r.Post("/auth", h.AuthHAClusterHosts)
+			r.Post("/hosts-fix", h.ApplyHAHostsFix)
+			r.Post("/hosts-fix/revert", h.RevertHAHostsFix)
 			r.Post("/nodes", h.AddHAClusterNode)
 			r.Delete("/nodes/{name}", h.RemoveHAClusterNode)
 		})

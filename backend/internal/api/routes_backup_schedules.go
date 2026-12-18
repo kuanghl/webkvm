@@ -14,6 +14,7 @@ func registerBackupScheduleRoutes(r chi.Router, h *Handler, deps RouterDeps) {
 			r.Post("/", h.CreateBackupSchedule)
 			r.Put("/{id}", h.UpdateBackupSchedule)
 			r.Delete("/{id}", h.DeleteBackupSchedule)
+			r.Post("/{id}/run", h.RunBackupSchedule)
 		})
 	})
 }

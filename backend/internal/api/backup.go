@@ -60,6 +60,7 @@ type backupTargetCreateRequest struct {
 	// VerifyOnWrite (V13-BCK-04): verify the uploaded archive after a
 	// successful upload; the job fails and the corrupt copy is purged
 	// on a checksum mismatch.
+	VolumeUUID    *string                     `json:"volume_uuid"`
 	VerifyOnWrite bool                        `json:"verify_on_write"`
 	Retention     backupstore.RetentionPolicy `json:"retention"`
 	// Compression ("zstd"/"gzip") and ZstdLevel (1..22, 0=default)
@@ -112,10 +113,10 @@ func (h *Handler) CreateBackupTarget(w http.ResponseWriter, r *http.Request) {
 			AccessKey:     req.AccessKey,
 			SecretKey:     req.SecretKey,
 			KnownHosts:    &req.KnownHosts,
-			VerifyOnWrite: &req.VerifyOnWrite,
-			Retention:     req.Retention,
-			Compression:   req.Compression,
-			ZstdLevel:     req.ZstdLevel,
+			VolumeUUID:    req.VolumeUUID, VerifyOnWrite: &req.VerifyOnWrite,
+			Retention:   req.Retention,
+			Compression: req.Compression,
+			ZstdLevel:   req.ZstdLevel,
 		})
 	if err != nil {
 		jsonErr(w, http.StatusBadRequest, err.Error())
@@ -171,6 +172,7 @@ func (h *Handler) UpdateBackupTarget(w http.ResponseWriter, r *http.Request) {
 		AccessKey     *string                      `json:"access_key"`
 		SecretKey     *string                      `json:"secret_key"`
 		KnownHosts    *[]string                    `json:"known_hosts"`
+		VolumeUUID    *string                      `json:"volume_uuid"`
 		VerifyOnWrite *bool                        `json:"verify_on_write"`
 		ClearSecret   *bool                        `json:"clear_secret"`
 		Retention     *backupstore.RetentionPolicy `json:"retention"`
@@ -204,10 +206,10 @@ func (h *Handler) UpdateBackupTarget(w http.ResponseWriter, r *http.Request) {
 	var opts *backupstore.TargetOptions
 	if req.Host != nil || req.Port != nil || req.Username != nil || req.Password != nil || req.SSHKeyPath != nil ||
 		req.Bucket != nil || req.Region != nil || req.Endpoint != nil || req.AccessKey != nil || req.SecretKey != nil ||
-		req.KnownHosts != nil || req.VerifyOnWrite != nil || req.Retention != nil || clearSecret || req.VMTags != nil ||
+		req.VolumeUUID != nil || req.KnownHosts != nil || req.VerifyOnWrite != nil || req.Retention != nil || clearSecret || req.VMTags != nil ||
 		req.Compression != nil || req.ZstdLevel != nil || req.Repository != nil || req.Namespace != nil ||
 		req.Fingerprint != nil || req.AuthID != nil || req.BackupID != nil || req.EncryptionKey != nil {
-		o := backupstore.TargetOptions{ClearSecret: clearSecret}
+		o := backupstore.TargetOptions{VolumeUUID: req.VolumeUUID, ClearSecret: clearSecret}
 		o.Repository, o.Namespace, o.Fingerprint, o.AuthID, o.BackupID = current.Repository, current.Namespace, current.Fingerprint, current.AuthID, current.BackupID
 		if req.Repository != nil {
 			o.Repository = *req.Repository
@@ -334,6 +336,8 @@ type backupScheduleCreateRequest struct {
 	Cron     string `json:"cron"`
 	TargetID string `json:"target_id"`
 	Mode     string `json:"mode,omitempty"`
+	// Verify restores each successful run once and boots it.
+	Verify bool `json:"verify,omitempty"`
 }
 
 func (h *Handler) ListBackupSchedules(w http.ResponseWriter, r *http.Request) {
@@ -359,11 +363,16 @@ func (h *Handler) CreateBackupSchedule(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if req.Verify {
+		if sc2, verr := h.backupStore.SetScheduleVerify(sc.ID, true); verr == nil {
+			sc = sc2
+		}
+	}
 	if h.backupRunner != nil {
 		h.backupRunner.Reload()
 	}
 	if h.audit != nil {
-		h.audit.Log(auditFor(r, "backup.schedule.create", sc.ID, map[string]any{"name": sc.Name, "mode": sc.Mode}))
+		h.audit.Log(auditFor(r, "backup.schedule.create", sc.ID, map[string]any{"name": sc.Name, "mode": sc.Mode, "verify": sc.Verify}))
 	}
 	jsonResp(w, http.StatusCreated, sc)
 }
@@ -384,6 +393,7 @@ func (h *Handler) UpdateBackupSchedule(w http.ResponseWriter, r *http.Request) {
 		TargetID *string `json:"target_id"`
 		Mode     *string `json:"mode"`
 		Enabled  *bool   `json:"enabled"`
+		Verify   *bool   `json:"verify"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		jsonErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
@@ -395,10 +405,38 @@ func (h *Handler) UpdateBackupSchedule(w http.ResponseWriter, r *http.Request) {
 		jsonResp(w, status, map[string]any{"error": err.Error(), "code": code})
 		return
 	}
+	if req.Verify != nil {
+		sc, _ = h.backupStore.SetScheduleVerify(id, *req.Verify)
+	}
 	if h.backupRunner != nil {
 		h.backupRunner.Reload()
 	}
 	jsonResp(w, http.StatusOK, sc)
+}
+
+// RunBackupSchedule runs one schedule now, with the same effects as a cron tick
+// (including restore verification when the schedule asks for it).
+func (h *Handler) RunBackupSchedule(w http.ResponseWriter, r *http.Request) {
+	if h.backupStore == nil || h.backupRunner == nil {
+		jsonErr(w, http.StatusServiceUnavailable, "backup subsystem not initialized")
+		return
+	}
+	id := chiURLParam(r, "id")
+	sc, ok := h.backupStore.GetSchedule(id)
+	if !ok {
+		jsonErr(w, http.StatusNotFound, "schedule not found")
+		return
+	}
+	job, err := h.backupRunner.RunOnceAsync(sc.TargetID, sc.ID)
+	if err != nil {
+		status, code := backupErrorStatus(err)
+		jsonResp(w, status, map[string]any{"job": job, "error": err.Error(), "code": code})
+		return
+	}
+	if h.audit != nil {
+		h.audit.Log(auditFor(r, "backup.schedule.run", sc.ID, map[string]any{"job_id": job.ID}))
+	}
+	jsonResp(w, http.StatusAccepted, map[string]any{"job": job})
 }
 
 func (h *Handler) DeleteBackupSchedule(w http.ResponseWriter, r *http.Request) {
@@ -819,19 +857,19 @@ func (h *Handler) RestoreBackup(w http.ResponseWriter, r *http.Request) {
 			}
 			return backupstore.RestoreResult{Destination: restoredPath}, nil
 		case req.Run != "":
-			return backupstore.RestoreRun(context.Background(), t, req.Run, h.cfg.DataDir, nil, onProg)
+			return h.backupStore.RestoreIndexedRun(context.Background(), t, req.Run, h.cfg.DataDir, onProg)
 		case req.Config:
 			// Restore the stable config snapshot: extract from
 			// the config/ subdirectory using its basename.
 			cfgTarget := t
 			cfgTarget.Path = filepath.Join(t.Path, "config")
-			return backupstore.RestoreRun(context.Background(), cfgTarget, "", h.cfg.DataDir,
+			return h.backupStore.RestoreFiles(context.Background(), cfgTarget, "", h.cfg.DataDir,
 				[]string{"webkvm-config-latest.tar.zst"}, onProg)
 		case req.Filename != "":
-			return backupstore.RestoreRun(context.Background(), t, "", h.cfg.DataDir,
+			return h.backupStore.RestoreFiles(context.Background(), t, "", h.cfg.DataDir,
 				[]string{req.Filename}, onProg)
 		default:
-			return backupstore.RestoreRun(context.Background(), t, "", h.cfg.DataDir, req.Files, onProg)
+			return h.backupStore.RestoreFiles(context.Background(), t, "", h.cfg.DataDir, req.Files, onProg)
 		}
 	}
 

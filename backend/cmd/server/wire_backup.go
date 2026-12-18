@@ -65,7 +65,13 @@ func wireBackup(d backupDeps) *backupStack {
 		// backup time. A failure here aborts the run rather
 		// than silently writing an empty archive. The combined
 		// backend merges KVM VMs and LXD containers (v1.4).
-		func() ([]models.VM, error) { return d.compute().ListDomains() },
+		func() ([]models.VM, error) {
+			be := d.compute()
+			if inventory, ok := any(be).(interface{ ListBackupDomains() ([]models.VM, error) }); ok {
+				return inventory.ListBackupDomains()
+			}
+			return be.ListDomains()
+		},
 		// VMXMLSource returns the libvirt <domain> XML for
 		// each in-scope VM, used to populate domain.xml in
 		// the per-VM archive. Without this the per-VM tars
