@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -168,7 +169,13 @@ func TestPingNodeUnknownIs404ButFailedProbeIs200(t *testing.T) {
 	if res := f.do(http.MethodPost, "/api/nodes/missing/ping", "", models.RoleAdmin); res.Code != http.StatusNotFound {
 		t.Fatalf("unknown id: %d %s", res.Code, res.Body.String())
 	}
-	n, _ := f.reg.Create("down", "https://127.0.0.1:1")
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	n, _ := f.reg.Create("down", "https://"+addr)
 	res := f.do(http.MethodPost, "/api/nodes/"+n.ID+"/ping", "", models.RoleAdmin)
 	if res.Code != http.StatusOK || bodyJSON(t, res)["status"] != "offline" {
 		t.Fatalf("failed probe: %d %s", res.Code, res.Body.String())

@@ -1123,6 +1123,10 @@ func getPhysicalDisk(device string) string {
 	return device
 }
 
+// sysBlockRoot is the sysfs block directory; tests point it at a temp dir so
+// disk sizing does not depend on the host's real devices.
+var sysBlockRoot = "/sys/block"
+
 // getPhysicalDiskSize reads the actual physical disk size from sysfs.
 // Returns size in bytes. Falls back to 0 if unable to read.
 func getPhysicalDiskSize(device string) uint64 {
@@ -1130,7 +1134,7 @@ func getPhysicalDiskSize(device string) uint64 {
 	diskName := strings.TrimPrefix(device, "/dev/")
 
 	// Read size from /sys/block/{disk}/size (in 512-byte sectors)
-	path := fmt.Sprintf("/sys/block/%s/size", diskName)
+	path := fmt.Sprintf("%s/%s/size", sysBlockRoot, diskName)
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return 0

@@ -873,7 +873,15 @@ func TestGetPhysicalDisk(t *testing.T) {
 	}
 }
 
+func withoutHostSysfsSizes(t *testing.T) {
+	t.Helper()
+	prev := sysBlockRoot
+	sysBlockRoot = filepath.Join(t.TempDir(), "missing")
+	t.Cleanup(func() { sysBlockRoot = prev })
+}
+
 func TestGroupDisksByPhysicalDevice(t *testing.T) {
+	withoutHostSysfsSizes(t)
 	disks := []models.HostDiskInfo{
 		{Device: "/dev/sda1", Mount: "/boot", FSType: "ext4", TotalBytes: 1024, UsedBytes: 512, UsagePercent: 50},
 		{Device: "/dev/sda2", Mount: "/", FSType: "ext4", TotalBytes: 10240, UsedBytes: 5120, UsagePercent: 50},
@@ -951,6 +959,7 @@ func TestGroupDisksByPhysicalDevice(t *testing.T) {
 // TestGroupDisksBindMounts verifies that bind mounts (same device, multiple mount points)
 // do not cause double-counting of UsedBytes.
 func TestGroupDisksBindMounts(t *testing.T) {
+	withoutHostSysfsSizes(t)
 	// Simulate a system where /dev/sda2 is mounted at / and also bind-mounted to /bin, /etc, /usr
 	// All these mounts report the same UsedBytes because they share the same filesystem
 	disks := []models.HostDiskInfo{
